@@ -7,9 +7,9 @@
 
 use std::ffi::{CStr, CString};
 use std::ptr;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
-use crate::nss::zeroize_bytes;
+use crate::nss::{zeroize_bytes, ZeroizingCString};
 
 // Linux-PAM constants (`<security/_pam_types.h>`).
 const PAM_SUCCESS: libc::c_int = 0;
@@ -80,7 +80,12 @@ pub(crate) struct PamApi {
     pub(crate) end: PamEndFn,
 }
 
-static PAM_API: OnceLock<Option<PamApi>> = OnceLock::new();
+/// Cached successful PAM dynamic resolution. Failures are intentionally NOT
+/// cached so transient `dlopen` errors (e.g. fd pressure or package upgrades)
+/// recover on the next authentication attempt instead of permanently downgrading
+/// `PamOrShadow` to `/etc/shadow`.
+static PAM_API: OnceLock<PamApi> = OnceLock::new();
+static PAM_LOAD_LOCK: Mutex<()> = Mutex::new(());
 
 pub(crate) fn load_pam_from(candidates: &[&CStr]) -> Option<PamApi> {
     for lib in candidates {
@@ -112,8 +117,26 @@ pub(crate) fn load_pam_from(candidates: &[&CStr]) -> Option<PamApi> {
     None
 }
 
+pub(crate) fn load_pam_cached_with<F>(cache: &OnceLock<PamApi>, loader: F) -> Option<PamApi>
+where
+    F: FnOnce() -> Option<PamApi>,
+{
+    if let Some(&api) = cache.get() {
+        return Some(api);
+    }
+    let api = loader()?;
+    let _ = cache.set(api);
+    cache.get().copied().or(Some(api))
+}
+
 fn load_pam_api() -> Option<PamApi> {
-    *PAM_API.get_or_init(|| load_pam_from(&[c"libpam.so.0", c"libpam.so"]))
+    if let Some(&api) = PAM_API.get() {
+        return Some(api);
+    }
+    let _guard = PAM_LOAD_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    load_pam_cached_with(&PAM_API, || load_pam_from(&[c"libpam.so.0", c"libpam.so"]))
 }
 
 /// Outcome of a PAM authentication attempt.
@@ -316,15 +339,15 @@ pub(crate) fn run_pam_with_api(api: PamApi, service: &str, user: &str, pass: &st
     if service.is_empty() || user.is_empty() || pass.is_empty() {
         return PamOutcome::Denied(PAM_CONV_ERR);
     }
-    let (Ok(c_service), Ok(c_user), Ok(c_pass)) = (
+    let (Ok(c_service), Some(c_user), Some(c_pass)) = (
         CString::new(service),
-        CString::new(user),
-        CString::new(pass),
+        ZeroizingCString::new(user),
+        ZeroizingCString::new(pass),
     ) else {
         return PamOutcome::Denied(PAM_CONV_ERR);
     };
 
-    let mut conv_data = ConvData::new(&c_user, &c_pass);
+    let mut conv_data = ConvData::new(c_user.as_c_str(), c_pass.as_c_str());
     let conv = PamConv {
         conv: Some(pam_conv_cb),
         appdata_ptr: (&raw mut conv_data).cast::<libc::c_void>(),
@@ -336,7 +359,7 @@ pub(crate) fn run_pam_with_api(api: PamApi, service: &str, user: &str, pass: &st
     let start_rc = unsafe {
         (api.start)(
             c_service.as_ptr(),
-            c_user.as_ptr(),
+            c_user.as_c_str().as_ptr(),
             &raw const conv,
             &raw mut handle,
         )

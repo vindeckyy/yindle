@@ -5,8 +5,8 @@
 use std::ffi::{CStr, CString};
 use std::io;
 use std::ptr;
-use std::sync::OnceLock;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Initial scratch buffer size for reentrant `*_r` NSS calls.
 const INITIAL_BUF_LEN: usize = 1024;
@@ -16,8 +16,8 @@ const MAX_BUF_LEN: usize = 4 * 1024 * 1024;
 /// Comfortably exceeds glibc (~131 KiB), libxcrypt (32 KiB), and musl (260 B).
 const CRYPT_DATA_WORDS: usize = 32_768;
 
-/// Valid SHA-512 crypt setting used to equalize timing when a user is unknown,
-/// locked, expired, or `/etc/shadow` cannot be read.
+/// Fallback SHA-512 crypt setting used when `crypt_gensalt_rn` is unavailable
+/// or rejects all host-configured prefixes.
 const DUMMY_SHADOW_HASH: &CStr = c"$6$yindledummy00001$5nQ8xK2vR9mL4pW7jT1yC6bH3fD0sA8eG2kN5uV9wX1zM4qP7rS0tB3vY6nJ8cL2mK5pQ8rT1wX4yZ7aB0cD1eF/";
 
 /// Function signature of `crypt_r(3)`.
@@ -27,10 +27,22 @@ type CryptRFn = unsafe extern "C" fn(
     data: *mut libc::c_void,
 ) -> *mut libc::c_char;
 
-/// Cached dynamic lookup result for `crypt_r`.
+/// Function signature of libxcrypt `crypt_gensalt_rn(3)`.
+#[cfg(target_os = "linux")]
+type CryptGensaltRnFn = unsafe extern "C" fn(
+    prefix: *const libc::c_char,
+    count: libc::c_ulong,
+    rbytes: *const libc::c_char,
+    nrbytes: libc::c_int,
+    output: *mut libc::c_char,
+    output_size: libc::c_int,
+) -> *mut libc::c_char;
+
+/// Cached dynamic lookup result for `crypt_r` (only caches successful loads).
 /// The `dlopen` handle is intentionally leaked for process lifetime so the
 /// resolved function pointer remains valid across all threads.
-static CRYPT_R_SYM: OnceLock<Option<CryptRFn>> = OnceLock::new();
+static CRYPT_R_SYM: OnceLock<CryptRFn> = OnceLock::new();
+static CRYPT_R_LOCK: Mutex<()> = Mutex::new(());
 
 /// Resolve `sym_name` by probing each library in `candidates` via `dlopen`,
 /// then falling back to `RTLD_DEFAULT` (covers musl / static / preloaded libc).
@@ -67,13 +79,31 @@ pub(crate) fn resolve_sym_dynamic(
 
 /// Resolve `crypt_r` dynamically at runtime without linking a hardcoded soname.
 /// Search order: `libcrypt.so.2` -> `libcrypt.so.1` -> `libcrypt.so` -> `RTLD_DEFAULT`.
-fn resolve_crypt_r() -> Option<CryptRFn> {
-    *CRYPT_R_SYM.get_or_init(|| {
-        const CANDIDATES: &[&CStr] = &[c"libcrypt.so.2", c"libcrypt.so.1", c"libcrypt.so"];
-        let ptr = resolve_sym_dynamic(CANDIDATES, c"crypt_r")?;
-        // SAFETY: `crypt_r` matches the C ABI signature `CryptRFn`.
-        Some(unsafe { std::mem::transmute::<*mut libc::c_void, CryptRFn>(ptr) })
-    })
+/// Only successful resolutions are cached so transient `dlopen` errors recover.
+pub(crate) fn resolve_crypt_r() -> Option<CryptRFn> {
+    const CANDIDATES: &[&CStr] = &[c"libcrypt.so.2", c"libcrypt.so.1", c"libcrypt.so"];
+    if let Some(&f) = CRYPT_R_SYM.get() {
+        return Some(f);
+    }
+    let _guard = CRYPT_R_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(&f) = CRYPT_R_SYM.get() {
+        return Some(f);
+    }
+    let ptr = resolve_sym_dynamic(CANDIDATES, c"crypt_r")?;
+    // SAFETY: `crypt_r` matches the C ABI signature `CryptRFn`.
+    let f = unsafe { std::mem::transmute::<*mut libc::c_void, CryptRFn>(ptr) };
+    let _ = CRYPT_R_SYM.set(f);
+    Some(f)
+}
+
+#[cfg(target_os = "linux")]
+fn resolve_crypt_gensalt_rn() -> Option<CryptGensaltRnFn> {
+    const CANDIDATES: &[&CStr] = &[c"libcrypt.so.2", c"libcrypt.so.1", c"libcrypt.so"];
+    let ptr = resolve_sym_dynamic(CANDIDATES, c"crypt_gensalt_rn")?;
+    // SAFETY: `crypt_gensalt_rn` matches the C ABI signature `CryptGensaltRnFn`.
+    Some(unsafe { std::mem::transmute::<*mut libc::c_void, CryptGensaltRnFn>(ptr) })
 }
 
 /// Zeroize a byte slice using volatile writes so the compiler cannot elide it.
@@ -98,6 +128,41 @@ fn zeroize_words(buf: &mut [u64]) {
     std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
 }
 
+/// Owned C string whose heap allocation is scrubbed with volatile zero writes
+/// before deallocation.
+pub(crate) struct ZeroizingCString(Option<CString>);
+
+impl ZeroizingCString {
+    pub(crate) fn new(s: &str) -> Option<Self> {
+        CString::new(s).ok().map(|c| Self(Some(c)))
+    }
+
+    pub(crate) fn as_c_str(&self) -> &CStr {
+        self.0.as_deref().unwrap_or(c"")
+    }
+
+    #[cfg(test)]
+    pub(crate) fn into_zeroized_bytes(mut self) -> Vec<u8> {
+        match self.0.take() {
+            Some(c) => {
+                let mut bytes = c.into_bytes_with_nul();
+                zeroize_bytes(&mut bytes);
+                bytes
+            }
+            None => Vec::new(),
+        }
+    }
+}
+
+impl Drop for ZeroizingCString {
+    fn drop(&mut self) {
+        if let Some(c) = self.0.take() {
+            let mut bytes = c.into_bytes_with_nul();
+            zeroize_bytes(&mut bytes);
+        }
+    }
+}
+
 /// Constant-time byte-slice equality check (evaluates every byte even when
 /// lengths differ, avoiding early-exit timing side channels).
 #[must_use]
@@ -120,9 +185,9 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 #[must_use]
 pub fn crypt_r_hash(password: &str, setting: &str) -> Option<String> {
     let crypt_fn = resolve_crypt_r()?;
-    let c_pass = CString::new(password).ok()?;
-    let c_salt = CString::new(setting).ok()?;
-    crypt_r_cstr(crypt_fn, &c_pass, &c_salt)
+    let c_pass = ZeroizingCString::new(password)?;
+    let c_salt = ZeroizingCString::new(setting)?;
+    crypt_r_cstr(crypt_fn, c_pass.as_c_str(), c_salt.as_c_str())
 }
 
 fn crypt_r_cstr(crypt_fn: CryptRFn, c_pass: &CStr, c_salt: &CStr) -> Option<String> {
@@ -381,7 +446,9 @@ pub(crate) fn groups_of_with_cap(user: &str, initial_cap: libc::c_int) -> Vec<St
 /// - Placeholder `"x"`
 /// - Accounts whose `sp_expire` date (`>= 0`) is on or before `today_days`
 /// - Accounts forced to change password (`sp_lstchg == 0`)
-/// - Accounts expired via password max-age + inactivity (`sp_lstchg > 0 && sp_max >= 0 && sp_inact >= 0 && today_days > sp_lstchg + sp_max + sp_inact`)
+/// - Accounts whose password has exceeded maximum age (`sp_lstchg > 0 && sp_max >= 0 && today_days > sp_lstchg + sp_max`),
+///   regardless of `sp_inact`: HTTP Basic authentication is non-interactive and cannot
+///   perform a password rotation during the `sp_inact` grace window, matching `pam_acct_mgmt`.
 #[must_use]
 pub fn is_shadow_entry_usable(
     pwdp: &str,
@@ -407,14 +474,11 @@ pub fn is_shadow_entry_usable(
     if lstchg == 0 {
         return false;
     }
-    // Inactivity lock after password max age.
-    if lstchg > 0 && max >= 0 && inact >= 0 {
-        let deadline = lstchg.saturating_add(max).saturating_add(inact);
-        if today_days > deadline {
-            return false;
-        }
-    }
-    true
+    // Maximum password age (`sp_max`); non-interactive HTTP Basic auth cannot update
+    // expired passwords during any `sp_inact` grace window, so `sp_max` alone governs
+    // denial here (which also subsumes `sp_lstchg + sp_max + sp_inact` for `sp_inact >= 0`).
+    let _ = inact;
+    !(lstchg > 0 && max >= 0 && today_days > lstchg.saturating_add(max))
 }
 
 /// Current UTC day number since 1970-01-01 (matches `shadow(5)` day fields).
@@ -494,22 +558,198 @@ fn lookup_shadow_with_buf(user: &CStr, initial_buf_len: usize) -> Option<ShadowE
     }
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) struct DummyCryptSetting {
+    pub(crate) setting: CString,
+    pub(crate) min_duration: Duration,
+}
+
+#[cfg(target_os = "linux")]
+const MAX_TIMING_FLOOR: Duration = Duration::from_millis(250);
+
+#[cfg(target_os = "linux")]
+static DUMMY_CRYPT_SETTING: OnceLock<DummyCryptSetting> = OnceLock::new();
+#[cfg(target_os = "linux")]
+static DUMMY_INIT_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(target_os = "linux")]
+pub(crate) fn parse_login_defs_crypt_config(
+    contents: &str,
+) -> Option<(&'static CStr, libc::c_ulong)> {
+    let mut method: Option<String> = None;
+    let mut yescrypt_cost: Option<libc::c_ulong> = None;
+    let mut bcrypt_cost: Option<libc::c_ulong> = None;
+    let mut sha_min_rounds: Option<libc::c_ulong> = None;
+    let mut sha_max_rounds: Option<libc::c_ulong> = None;
+
+    for raw_line in contents.lines() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let (Some(key), Some(val)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        match key {
+            "ENCRYPT_METHOD" => method = Some(val.to_ascii_uppercase()),
+            "YESCRYPT_COST_FACTOR" => yescrypt_cost = val.parse().ok(),
+            "BCRYPT_WORK_FACTOR" => bcrypt_cost = val.parse().ok(),
+            "SHA_CRYPT_MIN_ROUNDS" => sha_min_rounds = val.parse().ok(),
+            "SHA_CRYPT_MAX_ROUNDS" => sha_max_rounds = val.parse().ok(),
+            _ => {}
+        }
+    }
+
+    match method.as_deref()? {
+        "YESCRYPT" => Some((c"$y$", yescrypt_cost.unwrap_or(0))),
+        "BCRYPT" => Some((c"$2b$", bcrypt_cost.unwrap_or(0))),
+        "SHA512" => Some((c"$6$", sha_max_rounds.max(sha_min_rounds).unwrap_or(0))),
+        "SHA256" => Some((c"$5$", sha_max_rounds.max(sha_min_rounds).unwrap_or(0))),
+        _ => None,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn gensalt_setting(
+    gensalt_fn: CryptGensaltRnFn,
+    prefix: Option<&CStr>,
+    count: libc::c_ulong,
+) -> Option<CString> {
+    const FALLBACK_RBYTES: &[u8; 32] = b"yindle-dummy-crypt-salt-entropy!";
+    let prefix_ptr = prefix.map_or(ptr::null(), CStr::as_ptr);
+    let mut out = [0u8; 512];
+    let out_len = libc::c_int::try_from(out.len()).unwrap_or(512);
+
+    // Prefer OS randomness (`NULL, 0`), falling back to deterministic salt
+    // bytes if `/dev/urandom` / `getentropy` is unavailable in a sandbox.
+    for (rbytes_ptr, nrbytes) in [
+        (ptr::null(), 0),
+        (
+            FALLBACK_RBYTES.as_ptr().cast::<libc::c_char>(),
+            libc::c_int::try_from(FALLBACK_RBYTES.len()).unwrap_or(32),
+        ),
+    ] {
+        out.fill(0);
+        // SAFETY: `prefix_ptr` is NULL or a valid NUL-terminated C string;
+        // `rbytes_ptr` is NULL (with `nrbytes == 0`) or valid for `nrbytes` bytes;
+        // `out` has `out_len` writable bytes.
+        let res = unsafe {
+            gensalt_fn(
+                prefix_ptr,
+                count,
+                rbytes_ptr,
+                nrbytes,
+                out.as_mut_ptr().cast::<libc::c_char>(),
+                out_len,
+            )
+        };
+        if res.is_null() {
+            continue;
+        }
+        // SAFETY: on non-null return `crypt_gensalt_rn` wrote a NUL-terminated
+        // salt setting into `out`.
+        let candidate = unsafe { CStr::from_ptr(out.as_ptr().cast::<libc::c_char>()) };
+        let bytes = candidate.to_bytes();
+        if !bytes.is_empty() && !bytes.starts_with(b"*") {
+            return Some(candidate.to_owned());
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn select_dummy_crypt_setting(crypt_fn: CryptRFn) -> DummyCryptSetting {
+    let mut candidates: Vec<CString> = Vec::new();
+    if let Some(gensalt_fn) = resolve_crypt_gensalt_rn() {
+        if let Ok(login_defs) = std::fs::read_to_string("/etc/login.defs") {
+            if let Some((prefix, count)) = parse_login_defs_crypt_config(&login_defs) {
+                if let Some(s) = gensalt_setting(gensalt_fn, Some(prefix), count) {
+                    candidates.push(s);
+                }
+                if count != 0 {
+                    if let Some(s) = gensalt_setting(gensalt_fn, Some(prefix), 0) {
+                        candidates.push(s);
+                    }
+                }
+            }
+        }
+        if let Some(s) = gensalt_setting(gensalt_fn, None, 0) {
+            candidates.push(s);
+        }
+    }
+    candidates.push(DUMMY_SHADOW_HASH.to_owned());
+
+    for cand in candidates {
+        let t0 = Instant::now();
+        if crypt_r_cstr(crypt_fn, c"yindle-dummy-probe", &cand).is_some() {
+            let d1 = t0.elapsed();
+            let t1 = Instant::now();
+            let _ = crypt_r_cstr(crypt_fn, c"yindle-dummy-probe", &cand);
+            let d2 = t1.elapsed();
+            return DummyCryptSetting {
+                setting: cand,
+                min_duration: d1.min(d2).min(MAX_TIMING_FLOOR),
+            };
+        }
+    }
+
+    DummyCryptSetting {
+        setting: DUMMY_SHADOW_HASH.to_owned(),
+        min_duration: Duration::ZERO,
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn dummy_crypt_setting(crypt_fn: CryptRFn) -> &'static DummyCryptSetting {
+    if let Some(cached) = DUMMY_CRYPT_SETTING.get() {
+        return cached;
+    }
+    let _guard = DUMMY_INIT_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    DUMMY_CRYPT_SETTING.get_or_init(|| select_dummy_crypt_setting(crypt_fn))
+}
+
 /// Verify `pass` against an already-fetched optional `ShadowEntry` at day `today`.
-/// Always runs `crypt_r` (with a dummy SHA-512 setting when entry is absent or
-/// unusable) and compares hashes in constant time.
+///
+/// Always executes `crypt_r` (falling back to a host-matched dummy setting via
+/// `/etc/login.defs` and `crypt_gensalt_rn` when the entry is absent, unusable,
+/// or rejected by `crypt_r`) and enforces a calibrated timing floor matching
+/// that dummy setting before comparing hashes in constant time. Accounts with
+/// an unusually high per-entry cost above the host default remain bounded by
+/// their own `crypt_r` runtime.
 #[cfg(target_os = "linux")]
 pub(crate) fn verify_shadow_entry(entry: Option<ShadowEntry>, pass: &str, today: i64) -> bool {
+    let started = Instant::now();
     let Some(crypt_fn) = resolve_crypt_r() else {
         return false;
     };
-    let dummy_salt = DUMMY_SHADOW_HASH;
-    let Ok(cp) = CString::new(pass) else {
+    let dummy = dummy_crypt_setting(crypt_fn);
+    let matched = verify_shadow_entry_inner(crypt_fn, &dummy.setting, entry, pass, today);
+    if let Some(remaining) = dummy.min_duration.checked_sub(started.elapsed()) {
+        if !remaining.is_zero() {
+            std::thread::sleep(remaining);
+        }
+    }
+    matched
+}
+
+#[cfg(target_os = "linux")]
+fn verify_shadow_entry_inner(
+    crypt_fn: CryptRFn,
+    dummy_salt: &CStr,
+    entry: Option<ShadowEntry>,
+    pass: &str,
+    today: i64,
+) -> bool {
+    let Some(cp) = ZeroizingCString::new(pass) else {
         let _ = crypt_r_cstr(crypt_fn, c"", dummy_salt);
         return false;
     };
 
     let Some(entry) = entry else {
-        let _ = crypt_r_cstr(crypt_fn, &cp, dummy_salt);
+        let _ = crypt_r_cstr(crypt_fn, cp.as_c_str(), dummy_salt);
         return false;
     };
 
@@ -524,16 +764,17 @@ pub(crate) fn verify_shadow_entry(entry: Option<ShadowEntry>, pass: &str, today:
         );
 
     if !usable {
-        let _ = crypt_r_cstr(crypt_fn, &cp, dummy_salt);
+        let _ = crypt_r_cstr(crypt_fn, cp.as_c_str(), dummy_salt);
         return false;
     }
 
-    let Ok(stored_cstr) = CString::new(entry.pwdp.as_str()) else {
-        let _ = crypt_r_cstr(crypt_fn, &cp, dummy_salt);
+    let Some(stored_cstr) = ZeroizingCString::new(entry.pwdp.as_str()) else {
+        let _ = crypt_r_cstr(crypt_fn, cp.as_c_str(), dummy_salt);
         return false;
     };
 
-    let Some(mut hashed) = crypt_r_cstr(crypt_fn, &cp, &stored_cstr) else {
+    let Some(mut hashed) = crypt_r_cstr(crypt_fn, cp.as_c_str(), stored_cstr.as_c_str()) else {
+        let _ = crypt_r_cstr(crypt_fn, cp.as_c_str(), dummy_salt);
         return false;
     };
     let matched = constant_time_eq(hashed.as_bytes(), entry.pwdp.as_bytes());
@@ -548,10 +789,13 @@ pub(crate) fn verify_shadow_entry(entry: Option<ShadowEntry>, pass: &str, today:
 /// and dynamically resolved `crypt_r`.
 ///
 /// Security properties:
-/// - Rejects empty/locked (`!`, `*`, `!!`) and expired accounts (`sp_expire`, etc.).
-/// - Always executes `crypt_r` (using a dummy SHA-512 setting when the user is
-///   unknown, locked, expired, or `/etc/shadow` is unreadable) so callers cannot
-///   enumerate valid usernames via response timing.
+/// - Rejects empty/locked (`!`, `*`, `!!`) and expired accounts (`sp_expire`, `sp_max`, `sp_lstchg == 0`).
+/// - Always executes `crypt_r` (using a dummy setting matched to the host's
+///   configured/preferred crypt scheme when the user is unknown, locked,
+///   expired, malformed, or `/etc/shadow` is unreadable) and enforces a timing
+///   floor calibrated to that dummy setting to mitigate username/account-state
+///   enumeration. (Entries using a custom cost higher than the host default run
+///   for their own `crypt_r` cost.)
 /// - Compares password hashes in constant time.
 #[must_use]
 pub fn check_password(user: &str, pass: &str) -> bool {

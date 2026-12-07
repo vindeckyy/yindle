@@ -156,6 +156,35 @@ mod tests {
             "bad\0pass",
             20_000
         ));
+
+        // L-1 regression: expired `sp_max` must reject even when `sp_inact = -1`,
+        // and non-interactive auth also rejects past `sp_max` when `sp_inact >= 0`.
+        let mut aging_entry = make_entry(&real_hash, -1);
+        aging_entry.lstchg = 19_000;
+        aging_entry.max = 90;
+        aging_entry.inact = -1;
+        assert!(nss::verify_shadow_entry(
+            Some(nss::ShadowEntry {
+                pwdp: aging_entry.pwdp.clone(),
+                ..aging_entry
+            }),
+            "CorrectHorse99!",
+            19_090
+        ));
+        assert!(!nss::verify_shadow_entry(
+            Some(nss::ShadowEntry {
+                pwdp: aging_entry.pwdp.clone(),
+                ..aging_entry
+            }),
+            "CorrectHorse99!",
+            19_091
+        ));
+        aging_entry.inact = 10;
+        assert!(!nss::verify_shadow_entry(
+            Some(aging_entry),
+            "CorrectHorse99!",
+            19_091
+        ));
     }
 
     #[test]
@@ -225,13 +254,30 @@ mod tests {
         assert!(!is_shadow_entry_usable(
             valid_hash, 0, 99_999, -1, -1, 20_000
         ));
-        // Password max-age + inactivity expired
+        // Password max-age (`sp_max`) expires regardless of `sp_inact`
+        assert!(is_shadow_entry_usable(
+            valid_hash, 19_000, 90, -1, -1, 19_090
+        ));
+        assert!(!is_shadow_entry_usable(
+            valid_hash, 19_000, 90, -1, -1, 19_091
+        ));
+        assert!(is_shadow_entry_usable(
+            valid_hash, 19_000, 90, 10, -1, 19_090
+        ));
+        assert!(!is_shadow_entry_usable(
+            valid_hash, 19_000, 90, 10, -1, 19_091
+        ));
+        assert!(!is_shadow_entry_usable(
+            valid_hash, 19_000, 90, 10, -1, 19_100
+        ));
         assert!(!is_shadow_entry_usable(
             valid_hash, 19_000, 90, 10, -1, 19_101
         ));
+        // Aging disabled when `sp_max < 0` or `sp_lstchg < 0`
         assert!(is_shadow_entry_usable(
-            valid_hash, 19_000, 90, 10, -1, 19_100
+            valid_hash, 19_000, -1, -1, -1, 25_000
         ));
+        assert!(is_shadow_entry_usable(valid_hash, -1, 90, -1, -1, 25_000));
 
         // Unknown / NUL / empty inputs fail cleanly without panicking
         assert!(!check_password("definitely-not-a-user-xyz", "wrong"));
@@ -337,6 +383,124 @@ mod tests {
             PamOutcome::Denied(26)
         );
         assert_eq!(END_CALLS.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn pam_transient_load_failure_is_not_cached() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::OnceLock;
+
+        unsafe extern "C" fn stub_start(
+            _s: *const libc::c_char,
+            _u: *const libc::c_char,
+            _c: *const pam::PamConv,
+            _h: *mut *mut pam::PamHandle,
+        ) -> libc::c_int {
+            0
+        }
+        unsafe extern "C" fn stub_auth(_h: *mut pam::PamHandle, _f: libc::c_int) -> libc::c_int {
+            0
+        }
+        unsafe extern "C" fn stub_acct(_h: *mut pam::PamHandle, _f: libc::c_int) -> libc::c_int {
+            0
+        }
+        unsafe extern "C" fn stub_end(_h: *mut pam::PamHandle, _s: libc::c_int) -> libc::c_int {
+            0
+        }
+
+        let cache: OnceLock<pam::PamApi> = OnceLock::new();
+        let calls = AtomicUsize::new(0);
+        let api = pam::PamApi {
+            start: stub_start,
+            authenticate: stub_auth,
+            acct_mgmt: stub_acct,
+            end: stub_end,
+        };
+
+        // First call returns None (simulates transient dlopen failure) -> must NOT cache None.
+        let r1 = pam::load_pam_cached_with(&cache, || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            None
+        });
+        assert!(r1.is_none());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Second call succeeds -> caches PamApi.
+        let r2 = pam::load_pam_cached_with(&cache, || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Some(api)
+        });
+        assert!(r2.is_some());
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        // Third call hits cache without calling loader again.
+        let r3 = pam::load_pam_cached_with(&cache, || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            panic!("loader must not be invoked once PamApi is cached");
+        });
+        assert!(r3.is_some());
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn dummy_crypt_selection_login_defs_and_zeroize_cstring() {
+        let z = nss::ZeroizingCString::new("s3cr3t-pass").expect("valid password");
+        assert_eq!(z.as_c_str(), c"s3cr3t-pass");
+        let zeroed = z.into_zeroized_bytes();
+        assert_eq!(zeroed.len(), "s3cr3t-pass".len() + 1);
+        assert!(zeroed.iter().all(|&b| b == 0));
+
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(
+                nss::parse_login_defs_crypt_config(
+                    "# comment\nENCRYPT_METHOD YESCRYPT\nYESCRYPT_COST_FACTOR 7\n"
+                ),
+                Some((c"$y$", 7))
+            );
+            assert_eq!(
+                nss::parse_login_defs_crypt_config(
+                    "ENCRYPT_METHOD SHA512\nSHA_CRYPT_MIN_ROUNDS 20000\nSHA_CRYPT_MAX_ROUNDS 10000\n"
+                ),
+                Some((c"$6$", 20_000))
+            );
+            assert_eq!(
+                nss::parse_login_defs_crypt_config(
+                    "ENCRYPT_METHOD BCRYPT\nBCRYPT_WORK_FACTOR 10\n"
+                ),
+                Some((c"$2b$", 10))
+            );
+            assert_eq!(
+                nss::parse_login_defs_crypt_config("ENCRYPT_METHOD SHA256\n"),
+                Some((c"$5$", 0))
+            );
+            assert_eq!(
+                nss::parse_login_defs_crypt_config("ENCRYPT_METHOD DES\n"),
+                None
+            );
+
+            let crypt_fn = nss::resolve_crypt_r().expect("crypt_r available");
+            let dummy = nss::dummy_crypt_setting(crypt_fn);
+            let dummy_str = dummy.setting.to_str().expect("valid UTF-8 setting");
+            assert!(
+                dummy_str.starts_with('$'),
+                "expected valid crypt setting, got {dummy_str}"
+            );
+            // Verify `crypt_r_hash` accepts the selected dummy setting.
+            assert!(crypt_r_hash("probe-pass", dummy_str).is_some());
+            // On hosts configured with YESCRYPT (like modern Debian/Ubuntu/Fedora/Arch),
+            // verify the dummy setting upgrades past legacy `$6$` to `$y$`.
+            if let Ok(defs) = std::fs::read_to_string("/etc/login.defs") {
+                if let Some((prefix, _)) = nss::parse_login_defs_crypt_config(&defs) {
+                    if let Ok(p) = prefix.to_str() {
+                        assert!(
+                            dummy_str.starts_with(p),
+                            "expected dummy setting {dummy_str} to match login.defs prefix {p}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]
