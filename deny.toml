@@ -43,7 +43,11 @@ highlight = "all"
 # `publish = false`.
 wildcards = "warn"
 allow-wildcard-paths = true
-deny = []
+deny = [
+    # I-4: enforce a single aws-lc-rs crypto/TLS stack across the workspace;
+    # forbid reintroducing ring via default features or transitive crates.
+    { crate = "ring", reason = "I-4: single aws-lc-rs crypto stack across workspace" },
+]
 skip = []
 
 [sources]

@@ -1888,6 +1888,7 @@ async fn dispatch_ipp_async(
     ctx.client_addr = conn.client_addr;
     ctx.username.clone_from(&auth_user);
     ctx.user_groups = auth_groups;
+    ctx.auth_method = Some(auth_method.to_string());
 
     // Wire Wave-2b daemon hooks: cancel_job, audit, event (D-Bus + DNS-SD + scheduler wakeup).
     ctx.on_cancel_job = Some(state.scheduler.cancel_hook());
@@ -3401,13 +3402,26 @@ DefaultAuthType Bearer
 ";
         let state = test_state(&dir, conf);
 
-        // Install an optional client CA in `dir/ssl/client-ca.pem` using a generated self-signed cert.
-        let ca_seed_dir = dir.join("ca_seed");
-        let _ = cups_tls::load_or_create(&ca_seed_dir, "client.local").unwrap();
-        let cli_crt_pem = std::fs::read(ca_seed_dir.join("server.crt")).unwrap();
-        let cli_key_pem = std::fs::read(ca_seed_dir.join("server.key")).unwrap();
+        // Install an optional client CA in `dir/ssl/client-ca.pem` and issue a
+        // proper `ClientAuth` client certificate signed by that CA (`load_or_create`
+        // issues `ServerAuth`-only certs per I-1).
+        let mut ca_params = rcgen::CertificateParams::new(vec!["Test Client CA".into()]).unwrap();
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let ca_kp = rcgen::KeyPair::generate().unwrap();
+        let ca_cert = ca_params.self_signed(&ca_kp).unwrap();
+        let ca_issuer = rcgen::Issuer::new(ca_params, ca_kp);
+
+        let mut cli_params = rcgen::CertificateParams::new(vec!["client.local".into()]).unwrap();
+        cli_params.key_usages = vec![rcgen::KeyUsagePurpose::DigitalSignature];
+        cli_params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
+        let cli_kp = rcgen::KeyPair::generate().unwrap();
+        let cli_cert = cli_params.signed_by(&cli_kp, &ca_issuer).unwrap();
+
+        let ca_crt_pem = ca_cert.pem();
+        let cli_crt_pem = cli_cert.pem();
+        let cli_key_pem = cli_kp.serialize_pem();
         let ssl_dir = dir.join("ssl");
-        std::fs::write(ssl_dir.join("client-ca.pem"), &cli_crt_pem).unwrap();
+        std::fs::write(ssl_dir.join("client-ca.pem"), ca_crt_pem.as_bytes()).unwrap();
 
         let cfg = state.current_cfg();
         let tls_cfg = build_tls_config(&cfg.cupsd.tls_options, &ssl_dir).unwrap();
@@ -3422,10 +3436,12 @@ DefaultAuthType Bearer
         let srv_task = tokio::spawn(accept_tcp_loop(ssl_listener, true, Arc::clone(&state), rx));
 
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-        let cli_certs: Vec<_> = rustls::pki_types::CertificateDer::pem_slice_iter(&cli_crt_pem)
-            .map(Result::unwrap)
-            .collect();
-        let cli_key = rustls::pki_types::PrivateKeyDer::from_pem_slice(&cli_key_pem).unwrap();
+        let cli_certs: Vec<_> =
+            rustls::pki_types::CertificateDer::pem_slice_iter(cli_crt_pem.as_bytes())
+                .map(Result::unwrap)
+                .collect();
+        let cli_key =
+            rustls::pki_types::PrivateKeyDer::from_pem_slice(cli_key_pem.as_bytes()).unwrap();
         let cli_cfg = rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
             .with_safe_default_protocol_versions()
             .unwrap()
@@ -3524,5 +3540,343 @@ DefaultAuthType Bearer
         assert!(init_tls_with_mtls(&cfg, &dir, &log, parse_mtls_env(None, Some("true"))).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn build_ipp_body(op_code: u16, printer_uri: Option<&str>) -> Vec<u8> {
+        let mut ipp = IppMessage::new(op_code);
+        ipp.version = (2, 0);
+        ipp.request_id = 42;
+        let g = ipp.group_mut(tags::OPERATION);
+        g.attributes.push(Attribute::new(
+            "attributes-charset",
+            tags::CHARSET,
+            vec![Value::Charset(Text::from("utf-8"))],
+        ));
+        g.attributes.push(Attribute::new(
+            "attributes-natural-language",
+            tags::LANGUAGE,
+            vec![Value::NaturalLanguage(Text::from("en"))],
+        ));
+        if let Some(uri) = printer_uri {
+            g.attributes.push(Attribute::new(
+                "printer-uri",
+                tags::URI,
+                vec![Value::Uri(uri.into())],
+            ));
+        }
+        ipp_codec::encode(&ipp).unwrap()
+    }
+
+    #[allow(clippy::too_many_lines)]
+    #[tokio::test]
+    async fn end_to_end_ipp_policy_auth_type_via_ctx_auth_method() {
+        let dir = tmp_dir("e2e_policy_auth_method");
+        let conf = "\
+DefaultAuthType Basic
+<Location />
+  Order allow,deny
+  Allow from 127.0.0.1
+</Location>
+<Policy default>
+  <Limit Validate-Job>
+    AuthType Basic
+    Require valid-user
+    Order deny,allow
+  </Limit>
+  <Limit Pause-Printer>
+    AuthType Bearer
+    Require valid-user
+    Order deny,allow
+  </Limit>
+  <Limit Resume-Printer>
+    AuthType Negotiate
+    Require valid-user
+    Order deny,allow
+  </Limit>
+  <Limit All>
+    Order deny,allow
+  </Limit>
+</Policy>
+";
+        let state = test_state(&dir, conf);
+        state
+            .registry
+            .write()
+            .unwrap()
+            .add(printer::Printer::new("p1", "ipp://printer.local/ipp/print"));
+
+        let tls_peer_conn = ConnContext {
+            local: true,
+            port: 631,
+            client_addr: "127.0.0.1".parse().unwrap(),
+            peer_host: Some("localhost".into()),
+            peer_uid: Some(0),
+            encrypted: true,
+        };
+        let tls_no_peer_conn = ConnContext {
+            peer_uid: None,
+            ..tls_peer_conn.clone()
+        };
+
+        let validate_body =
+            build_ipp_body(op::VALIDATE_JOB, Some("ipp://localhost:631/printers/p1"));
+        let pause_body = build_ipp_body(op::PAUSE_PRINTER, Some("ipp://localhost:631/printers/p1"));
+        let resume_body =
+            build_ipp_body(op::RESUME_PRINTER, Some("ipp://localhost:631/printers/p1"));
+        let gpa_body = build_ipp_body(
+            op::GET_PRINTER_ATTRIBUTES,
+            Some("ipp://localhost:631/printers/p1"),
+        );
+
+        // 1. Bearer credentials sent to anonymous `<Location />` for IPP op whose
+        //    `<Policy>` `<Limit>` requires `AuthType Basic` (`Validate-Job`) ->
+        //    `401 Unauthorized` + `WWW-Authenticate: Basic`, while `AuthType Bearer`
+        //    (`Pause-Printer`) succeeds (`200` + IPP `OK`).
+        let r_bearer_on_basic_op = dispatch_http_request(
+            Arc::clone(&state),
+            tls_no_peer_conn.clone(),
+            make_req(
+                Method::Post,
+                "/printers/p1",
+                &[
+                    ("Content-Type", "application/ipp"),
+                    ("Authorization", "Bearer good-token"),
+                ],
+                validate_body.clone(),
+            ),
+        )
+        .await;
+        assert_eq!(r_bearer_on_basic_op.status, StatusCode::UNAUTHORIZED);
+        assert!(r_bearer_on_basic_op
+            .headers
+            .get("www-authenticate")
+            .unwrap()
+            .starts_with("Basic "));
+        let (ipp_resp, _) = ipp_codec::decode(&r_bearer_on_basic_op.body).unwrap();
+        assert_eq!(
+            ipp_resp.code,
+            ipp_codec::ops::status::ERROR_NOT_AUTHENTICATED
+        );
+
+        let r_bearer_on_bearer_op = dispatch_http_request(
+            Arc::clone(&state),
+            tls_no_peer_conn.clone(),
+            make_req(
+                Method::Post,
+                "/printers/p1",
+                &[
+                    ("Content-Type", "application/ipp"),
+                    ("Authorization", "Bearer good-token"),
+                ],
+                pause_body.clone(),
+            ),
+        )
+        .await;
+        assert_eq!(r_bearer_on_bearer_op.status, StatusCode::OK);
+        let (ipp_resp, _) = ipp_codec::decode(&r_bearer_on_bearer_op.body).unwrap();
+        assert_eq!(ipp_resp.code, ipp_codec::ops::status::OK);
+
+        // 2. `SO_PEERCRED` (`peercred`) sent to anonymous `<Location />` for `AuthType Bearer`
+        //    (`Pause-Printer`) -> `401 Unauthorized` + `WWW-Authenticate: Bearer`, while
+        //    `AuthType Basic` (`Validate-Job`) succeeds (`200` + IPP `OK`).
+        let r_peer_on_bearer_op = dispatch_http_request(
+            Arc::clone(&state),
+            tls_peer_conn.clone(),
+            make_req(
+                Method::Post,
+                "/printers/p1",
+                &[("Content-Type", "application/ipp")],
+                pause_body.clone(),
+            ),
+        )
+        .await;
+        assert_eq!(r_peer_on_bearer_op.status, StatusCode::UNAUTHORIZED);
+        assert!(r_peer_on_bearer_op
+            .headers
+            .get("www-authenticate")
+            .unwrap()
+            .starts_with("Bearer "));
+        let (ipp_resp, _) = ipp_codec::decode(&r_peer_on_bearer_op.body).unwrap();
+        assert_eq!(
+            ipp_resp.code,
+            ipp_codec::ops::status::ERROR_NOT_AUTHENTICATED
+        );
+
+        let r_peer_on_basic_op = dispatch_http_request(
+            Arc::clone(&state),
+            tls_peer_conn.clone(),
+            make_req(
+                Method::Post,
+                "/printers/p1",
+                &[("Content-Type", "application/ipp")],
+                validate_body.clone(),
+            ),
+        )
+        .await;
+        assert_eq!(r_peer_on_basic_op.status, StatusCode::OK);
+        let (ipp_resp, _) = ipp_codec::decode(&r_peer_on_basic_op.body).unwrap();
+        assert_eq!(ipp_resp.code, ipp_codec::ops::status::OK);
+
+        // 3. `dispatch_ipp_async` with `auth_method = "basic"` enforces `ctx.auth_method`:
+        //    `AuthType Bearer` (`Pause-Printer`) -> `401` + `WWW-Authenticate: Bearer`;
+        //    `AuthType Basic` (`Validate-Job`) -> `200` + IPP `OK`.
+        let cfg = state.current_cfg();
+        let r_basic_on_bearer_op = dispatch_ipp_async(
+            &state,
+            &cfg,
+            &tls_no_peer_conn,
+            &make_req(
+                Method::Post,
+                "/printers/p1",
+                &[("Content-Type", "application/ipp")],
+                pause_body,
+            ),
+            Some("alice".into()),
+            vec!["users".into()],
+            "basic",
+            "127.0.0.1",
+            (1, 1),
+        )
+        .await;
+        assert_eq!(r_basic_on_bearer_op.status, StatusCode::UNAUTHORIZED);
+        assert!(r_basic_on_bearer_op
+            .headers
+            .get("www-authenticate")
+            .unwrap()
+            .starts_with("Bearer "));
+        let (ipp_resp, _) = ipp_codec::decode(&r_basic_on_bearer_op.body).unwrap();
+        assert_eq!(
+            ipp_resp.code,
+            ipp_codec::ops::status::ERROR_NOT_AUTHENTICATED
+        );
+
+        let r_basic_on_basic_op = dispatch_ipp_async(
+            &state,
+            &cfg,
+            &tls_no_peer_conn,
+            &make_req(
+                Method::Post,
+                "/printers/p1",
+                &[("Content-Type", "application/ipp")],
+                validate_body,
+            ),
+            Some("alice".into()),
+            vec!["users".into()],
+            "basic",
+            "127.0.0.1",
+            (1, 1),
+        )
+        .await;
+        assert_eq!(r_basic_on_basic_op.status, StatusCode::OK);
+        let (ipp_resp, _) = ipp_codec::decode(&r_basic_on_basic_op.body).unwrap();
+        assert_eq!(ipp_resp.code, ipp_codec::ops::status::OK);
+
+        // 4. `AuthType Negotiate` (`Resume-Printer`) fails closed without a Basic challenge.
+        for (conn, hdrs) in [
+            (
+                tls_no_peer_conn.clone(),
+                vec![("Content-Type", "application/ipp")],
+            ),
+            (
+                tls_peer_conn.clone(),
+                vec![("Content-Type", "application/ipp")],
+            ),
+            (
+                tls_no_peer_conn.clone(),
+                vec![
+                    ("Content-Type", "application/ipp"),
+                    ("Authorization", "Bearer good-token"),
+                ],
+            ),
+        ] {
+            let r_neg = dispatch_http_request(
+                Arc::clone(&state),
+                conn,
+                make_req(Method::Post, "/printers/p1", &hdrs, resume_body.clone()),
+            )
+            .await;
+            assert!(r_neg.headers.get("www-authenticate").is_none());
+            let (ipp_resp, _) = ipp_codec::decode(&r_neg.body).unwrap();
+            assert_eq!(ipp_resp.code, ipp_codec::ops::status::ERROR_FORBIDDEN);
+        }
+
+        // 5. `DefaultAuthType Negotiate` preserves anonymous `<Limit All>` (`Get-Printer-Attributes`)
+        //    while failing closed on auth-requiring `<Limit Cancel-Job>` (`AuthType Default`).
+        let dir_neg = tmp_dir("e2e_default_neg");
+        let conf_neg = "\
+DefaultAuthType Negotiate
+<Location />
+  Order allow,deny
+  Allow from 127.0.0.1
+</Location>
+<Policy default>
+  <Limit Cancel-Job>
+    Require user @OWNER @SYSTEM
+    Order deny,allow
+  </Limit>
+  <Limit All>
+    Order deny,allow
+  </Limit>
+</Policy>
+";
+        let state_neg = test_state(&dir_neg, conf_neg);
+        state_neg
+            .registry
+            .write()
+            .unwrap()
+            .add(printer::Printer::new("p1", "ipp://printer.local/ipp/print"));
+
+        let r_anon_gpa = dispatch_http_request(
+            Arc::clone(&state_neg),
+            tls_no_peer_conn.clone(),
+            make_req(
+                Method::Post,
+                "/printers/p1",
+                &[("Content-Type", "application/ipp")],
+                gpa_body,
+            ),
+        )
+        .await;
+        assert_eq!(r_anon_gpa.status, StatusCode::OK);
+        let (ipp_gpa, _) = ipp_codec::decode(&r_anon_gpa.body).unwrap();
+        assert_eq!(ipp_gpa.code, ipp_codec::ops::status::OK);
+
+        let mut cancel_ipp = IppMessage::new(op::CANCEL_JOB);
+        cancel_ipp.version = (2, 0);
+        cancel_ipp.request_id = 43;
+        let cg = cancel_ipp.group_mut(tags::OPERATION);
+        cg.attributes.push(Attribute::new(
+            "attributes-charset",
+            tags::CHARSET,
+            vec![Value::Charset(Text::from("utf-8"))],
+        ));
+        cg.attributes.push(Attribute::new(
+            "attributes-natural-language",
+            tags::LANGUAGE,
+            vec![Value::NaturalLanguage(Text::from("en"))],
+        ));
+        cg.attributes.push(Attribute::new(
+            "job-uri",
+            tags::URI,
+            vec![Value::Uri("ipp://localhost:631/jobs/1".into())],
+        ));
+        let cancel_body = ipp_codec::encode(&cancel_ipp).unwrap();
+        let r_neg_cancel = dispatch_http_request(
+            Arc::clone(&state_neg),
+            tls_peer_conn,
+            make_req(
+                Method::Post,
+                "/jobs/1",
+                &[("Content-Type", "application/ipp")],
+                cancel_body,
+            ),
+        )
+        .await;
+        assert!(r_neg_cancel.headers.get("www-authenticate").is_none());
+        let (ipp_cancel, _) = ipp_codec::decode(&r_neg_cancel.body).unwrap();
+        assert_eq!(ipp_cancel.code, ipp_codec::ops::status::ERROR_FORBIDDEN);
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir_neg);
     }
 }

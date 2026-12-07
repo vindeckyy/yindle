@@ -1,8 +1,8 @@
 //! Authorization, privacy redaction (`JobPrivate*` / `SubscriptionPrivate*`),
 //! user ACL (`AllowUser` / `DenyUser`), and job quota/limit enforcement.
 
-use authz::{AccessDecision, Subject};
-use cups_config::{AuthLevel, AuthType, Location, Policy};
+use authz::{AccessDecision, AuthScheme, Subject};
+use cups_config::{AuthLevel, AuthType, Location, Policy, Satisfy};
 use ipp_codec::{ops::op, ops::status, tags, IppMessage};
 use printer::{Printer, ValidationError};
 
@@ -72,36 +72,6 @@ pub fn authz_subject<'a>(ctx: &'a Ctx<'_>) -> Subject<'a> {
     }
 }
 
-/// Resolve `AuthType::Default` against `default_auth` (and normalize any
-/// doubly-defaulted config to `AuthType::Auto`).
-const fn resolve_auth_type(loc_auth: AuthType, default_auth: AuthType) -> AuthType {
-    let eff = match loc_auth {
-        AuthType::Default => default_auth,
-        other => other,
-    };
-    match eff {
-        AuthType::Default => AuthType::Auto,
-        other => other,
-    }
-}
-
-/// True when an authenticated session `method` (`"basic"`, `"bearer"`,
-/// `"peercred"`) satisfies `effective_auth`.
-fn auth_method_satisfies(effective_auth: AuthType, method: &str) -> bool {
-    match effective_auth {
-        AuthType::Basic => {
-            method.eq_ignore_ascii_case("basic") || method.eq_ignore_ascii_case("peercred")
-        }
-        AuthType::Bearer => method.eq_ignore_ascii_case("bearer"),
-        AuthType::Auto => {
-            method.eq_ignore_ascii_case("basic")
-                || method.eq_ignore_ascii_case("peercred")
-                || method.eq_ignore_ascii_case("bearer")
-        }
-        AuthType::Negotiate | AuthType::None | AuthType::Default => false,
-    }
-}
-
 /// Resolve the effective `(policy_op_code, Location)` for `op_code` in
 /// `policy_name`, honoring `fallback_policy_op` before `<Limit All>`.
 fn resolved_policy_op<'a>(
@@ -125,7 +95,8 @@ fn resolved_policy_op<'a>(
 }
 
 /// Evaluate an IPP operation against the resolved `<Policy>` using fail-closed
-/// `authz::check_op` plus `<Limit>` `AuthType` scheme enforcement (M-2).
+/// `authz::check_op_for_auth` / `authz::check_op` plus `<Limit>` `AuthType`
+/// scheme enforcement (M-2).
 #[must_use]
 pub fn evaluate_op_decision(
     ctx: &Ctx<'_>,
@@ -139,67 +110,60 @@ pub fn evaluate_op_decision(
         return AccessDecision::Forbidden;
     };
 
-    let base = authz::check_op(
-        ctx.policy_defs,
-        Some(policy_name),
-        effective_op,
-        &subj,
-        owner,
-    );
-    if matches!(
-        base,
-        AccessDecision::UpgradeRequired | AccessDecision::Forbidden
-    ) {
-        return base;
-    }
+    let requires_auth = loc.auth_level != AuthLevel::Anon || !loc.names.is_empty();
+    let effective_auth = authz::resolve_auth_type(loc.auth_type, ctx.default_auth_type);
 
-    if loc.auth_type == AuthType::Negotiate {
-        // Explicit Negotiate is unimplemented; fail closed unconditionally instead
-        // of inviting Basic auth.
-        return AccessDecision::Forbidden;
-    }
-
-    let needs_auth = loc.auth_level != AuthLevel::Anon
-        || !loc.names.is_empty()
-        || matches!(loc.auth_type, AuthType::Basic | AuthType::Bearer);
-    if !needs_auth {
-        return base;
-    }
-
-    let effective_auth = resolve_auth_type(loc.auth_type, ctx.default_auth_type);
-    if effective_auth == AuthType::Negotiate {
-        // Negotiate is unimplemented; fail closed when authentication is required.
-        return AccessDecision::Forbidden;
-    }
-
-    let anon_allowed = || {
-        let anon_subj = Subject { user: None, ..subj };
-        authz::check_access(loc, &anon_subj, owner) == AccessDecision::Allowed
-    };
-
-    if effective_auth == AuthType::None {
-        return if anon_allowed() {
-            AccessDecision::Allowed
-        } else {
-            AccessDecision::Forbidden
-        };
-    }
-
-    match base {
-        AccessDecision::AuthRequired(_) => AccessDecision::AuthRequired(effective_auth),
-        AccessDecision::Allowed => {
-            if ctx.username.is_some() {
-                if let Some(method) = ctx.auth_method.as_deref() {
-                    if !auth_method_satisfies(effective_auth, method) {
-                        return if anon_allowed() {
-                            AccessDecision::Allowed
-                        } else {
-                            AccessDecision::AuthRequired(effective_auth)
-                        };
+    // Delegate ACL + scheme enforcement to `authz::check_op_for_auth` whenever
+    // `ctx.auth_method` is supplied or the caller is unauthenticated. When a
+    // legacy caller/test sets `ctx.username` without `ctx.auth_method`, fall
+    // back to `authz::check_op` while still enforcing `DefaultAuthType`.
+    let decision = match (ctx.username.is_some(), ctx.auth_method.as_deref()) {
+        (true, None) => {
+            let base = authz::check_op(
+                ctx.policy_defs,
+                Some(policy_name),
+                effective_op,
+                &subj,
+                owner,
+            );
+            match base {
+                AccessDecision::UpgradeRequired | AccessDecision::Forbidden => base,
+                AccessDecision::AuthRequired(_) => AccessDecision::AuthRequired(effective_auth),
+                AccessDecision::Allowed => {
+                    let host_ok = authz::host_allowed(loc, subj.addr, subj.host);
+                    if (loc.satisfy == Satisfy::All || !host_ok)
+                        && (loc.auth_type == AuthType::Negotiate
+                            || (requires_auth
+                                && matches!(effective_auth, AuthType::Negotiate | AuthType::None)))
+                    {
+                        AccessDecision::Forbidden
+                    } else {
+                        AccessDecision::Allowed
                     }
                 }
             }
-            AccessDecision::Allowed
+        }
+        (_, method_opt) => {
+            let scheme = method_opt.map_or(AuthScheme::None, AuthScheme::parse);
+            authz::check_op_for_auth(
+                ctx.policy_defs,
+                Some(policy_name),
+                effective_op,
+                &subj,
+                owner,
+                scheme,
+                ctx.default_auth_type,
+            )
+        }
+    };
+
+    // Policy IPP responses have no HTTP 501 mapping inside `ops`; fail closed as
+    // `Forbidden` whenever `Negotiate` would otherwise challenge.
+    match decision {
+        AccessDecision::AuthRequired(at)
+            if authz::resolve_auth_type(at, ctx.default_auth_type) == AuthType::Negotiate =>
+        {
+            AccessDecision::Forbidden
         }
         other => other,
     }
@@ -463,7 +427,7 @@ pub fn enforce_printer_user_allowed(
     printer: &Printer,
     op_code: u16,
 ) -> bool {
-    let effective_default = resolve_auth_type(AuthType::Default, ctx.default_auth_type);
+    let effective_default = authz::resolve_auth_type(AuthType::Default, ctx.default_auth_type);
     let allow_all = !printer.deny_users
         && printer
             .users
@@ -486,7 +450,7 @@ pub fn enforce_printer_user_allowed(
             return false;
         }
         if let Some(method) = ctx.auth_method.as_deref() {
-            if !auth_method_satisfies(effective_default, method) {
+            if !authz::scheme_matches_auth_type(effective_default, AuthScheme::parse(method)) {
                 outcome.need_auth = true;
                 outcome.auth_type = Some(AuthType::Default);
                 send_status(
