@@ -302,9 +302,9 @@ fn resolve_printer_for_read(
         return None;
     };
     let printer = {
-        let reg = ctx.reg();
-        let Some((p, _)) = reg.validate_dest(&uri) else {
-            drop(reg);
+        let registry = ctx.reg();
+        let Some((p, _)) = registry.validate_dest(&uri) else {
+            drop(registry);
             let policy = ctx.effective_policy_for_dest(None);
             if !authorize_op(ctx, outcome, &policy, op_code, None, Some(&uri)) {
                 return None;

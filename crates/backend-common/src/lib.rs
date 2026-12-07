@@ -1632,19 +1632,15 @@ mod tests {
         assert_eq!(addr.port(), port);
         drop(stream);
         drop(listener);
-        let closed = (0..4)
-            .find_map(|_| {
-                let p = TcpListener::bind("127.0.0.1:0")
-                    .ok()?
-                    .local_addr()
-                    .ok()?
-                    .port();
-                let res = allow.connect_checked("127.0.0.1", p, Duration::from_secs(1));
-                (!matches!(res, Ok((ref s, _)) if s.local_addr().ok() == s.peer_addr().ok()))
-                    .then_some(res)
-            })
-            .expect("closed loopback probe");
-        assert!(closed.is_err());
+        // Hold `127.0.0.1:p` open so no concurrent test can reuse `p`, and
+        // probe `127.0.0.2:p` (still loopback, no listener) so `connect_checked`
+        // deterministically exercises the connection-error path.
+        let guard = TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead_port = guard.local_addr().unwrap().port();
+        assert!(allow
+            .connect_checked("127.0.0.2", dead_port, Duration::from_secs(1))
+            .is_err());
+        drop(guard);
         let _ = SsrfPolicy::from_env();
     }
 

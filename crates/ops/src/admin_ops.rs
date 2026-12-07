@@ -606,8 +606,8 @@ pub fn delete_printer(
     else {
         return;
     };
-    let mut reg = ctx.reg_write();
-    if reg.printers.get(&name).is_none_or(Printer::is_class) {
+    let mut registry = ctx.reg_write();
+    if registry.printers.get(&name).is_none_or(Printer::is_class) {
         send_status(
             &mut outcome.response,
             status::ERROR_NOT_FOUND,
@@ -615,8 +615,8 @@ pub fn delete_printer(
         );
         return;
     }
-    reg.remove(&name);
-    drop(reg);
+    registry.remove(&name);
+    drop(registry);
 
     let _ = std::fs::remove_file(ctx.server_root.join("ppd").join(format!("{name}.ppd")));
     ctx.save_all_destinations();
@@ -762,8 +762,8 @@ pub fn delete_class(
     else {
         return;
     };
-    let mut reg = ctx.reg_write();
-    if !reg.printers.get(&name).is_some_and(Printer::is_class) {
+    let mut registry = ctx.reg_write();
+    if !registry.printers.get(&name).is_some_and(Printer::is_class) {
         send_status(
             &mut outcome.response,
             status::ERROR_NOT_FOUND,
@@ -771,8 +771,8 @@ pub fn delete_class(
         );
         return;
     }
-    reg.remove(&name);
-    drop(reg);
+    registry.remove(&name);
+    drop(registry);
 
     ctx.save_all_destinations();
     ctx.dnssd_unpublish(&name);
@@ -796,8 +796,8 @@ pub fn set_default(
     let Some(name) = prepare_admin_dest(outcome, ctx, uri_attr, None, op::CUPS_SET_DEFAULT) else {
         return;
     };
-    let mut reg = ctx.reg_write();
-    if !reg.printers.contains_key(&name) {
+    let mut registry = ctx.reg_write();
+    if !registry.printers.contains_key(&name) {
         send_status(
             &mut outcome.response,
             status::ERROR_NOT_FOUND,
@@ -805,8 +805,8 @@ pub fn set_default(
         );
         return;
     }
-    reg.default = Some(name.clone());
-    drop(reg);
+    registry.default = Some(name.clone());
+    drop(registry);
 
     ctx.save_all_destinations();
     ctx.audit("CUPS-Set-Default", Some(&name), "allowed", "set default");
@@ -956,8 +956,8 @@ pub fn hold_new_jobs(
     let Some(name) = prepare_admin_dest(outcome, ctx, uri_attr, None, op::HOLD_NEW_JOBS) else {
         return;
     };
-    let mut reg = ctx.reg_write();
-    let Some(p) = reg.printers.get_mut(&name) else {
+    let mut registry = ctx.reg_write();
+    let Some(p) = registry.printers.get_mut(&name) else {
         send_status(
             &mut outcome.response,
             status::ERROR_NOT_FOUND,
@@ -973,7 +973,7 @@ pub fn hold_new_jobs(
     }
     p.state_time = printer::now();
     let is_class = p.is_class();
-    drop(reg);
+    drop(registry);
 
     if is_class {
         ctx.save_classes();
@@ -1002,8 +1002,8 @@ pub fn release_held_new_jobs(
     else {
         return;
     };
-    let mut reg = ctx.reg_write();
-    let Some(p) = reg.printers.get_mut(&name) else {
+    let mut registry = ctx.reg_write();
+    let Some(p) = registry.printers.get_mut(&name) else {
         send_status(
             &mut outcome.response,
             status::ERROR_NOT_FOUND,
@@ -1015,7 +1015,7 @@ pub fn release_held_new_jobs(
     p.reasons.retain(|r| r != "hold-new-jobs");
     p.state_time = printer::now();
     let is_class = p.is_class();
-    drop(reg);
+    drop(registry);
 
     // Release ONLY jobs held due to `hold-new-jobs` (never jobs explicitly held
     // by users via `Hold-Job` or `job-hold-until`).

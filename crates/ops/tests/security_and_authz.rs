@@ -871,8 +871,10 @@ fn unknown_and_sensitive_job_attrs_filtered_from_job_attrs_and_options() {
     );
     let pj_resp = dispatch(&pj_req, &alice);
     assert_eq!(pj_resp.code, status::OK_IGNORED_OR_SUBSTITUTED);
-    assert!(pj_resp.find(tags::UNSUPPORTED, "job-password").is_some());
-    assert!(pj_resp.find(tags::UNSUPPORTED, "auth-info").is_some());
+    assert!(pj_resp
+        .find(tags::UNSUPPORTED_GROUP, "job-password")
+        .is_some());
+    assert!(pj_resp.find(tags::UNSUPPORTED_GROUP, "auth-info").is_some());
     let pj_id = find_attr_int(&pj_resp, tags::JOB, "job-id").expect("Print-Job job-id");
     assert_clean_job(pj_id);
     let pj_ctrl = std::fs::read(job::Job::control_path(&h.request_root, pj_id)).unwrap();
@@ -895,7 +897,9 @@ fn unknown_and_sensitive_job_attrs_filtered_from_job_attrs_and_options() {
     ));
     let resub_resp = dispatch(&resub_req, &alice);
     assert_eq!(resub_resp.code, status::OK_IGNORED_OR_SUBSTITUTED);
-    assert!(resub_resp.find(tags::UNSUPPORTED, "job-password").is_some());
+    assert!(resub_resp
+        .find(tags::UNSUPPORTED_GROUP, "job-password")
+        .is_some());
     let resub_id = find_attr_int(&resub_resp, tags::JOB, "job-id").expect("Resubmit-Job job-id");
     assert_clean_job(resub_id);
 

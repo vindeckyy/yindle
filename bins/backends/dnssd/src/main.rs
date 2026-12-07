@@ -452,4 +452,29 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn forward_returns_failed_when_ipp_backend_unexecutable() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Place a non-executable stub at `$CUPS_SERVERBIN/backend/ipp` so
+        // `forward()` resolves it before any system `/usr/lib/cups/backend/ipp`
+        // and returns `FAILED` cleanly on hosts with or without CUPS installed.
+        let dir = std::env::temp_dir().join(format!("pw-dnssd-fwd-{}", std::process::id()));
+        let bin_dir = dir.join("backend");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let fake_ipp = bin_dir.join("ipp");
+        std::fs::write(&fake_ipp, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&fake_ipp, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let exe = std::env::current_exe().unwrap();
+        assert!(!exe.parent().unwrap().join("ipp").is_file());
+        std::env::set_var("CUPS_SERVERBIN", &dir);
+        let rc = forward(
+            &["dnssd".to_string(), "arg".to_string()],
+            "ipp://10.0.0.1/ipp/print",
+        );
+        std::env::remove_var("CUPS_SERVERBIN");
+        assert_eq!(rc, bc::code::FAILED);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
