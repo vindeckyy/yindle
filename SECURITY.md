@@ -102,10 +102,21 @@ architectural security controls:
 ### 3. Transport Security (TLS / mTLS)
 - TLS is provided by `rustls` (`crates/cups-tls`), supporting `SSLListen`,
   `SSLPort`, and RFC 2817 HTTP Upgrade with configurable `SSLOptions`
-  (`MinTLS`/`MaxTLS`), optional mutual TLS (mTLS) client certificate
-  verification, and strict `0700`/`0600` certificate/key permissions.
+  (`MinTLS`/`MaxTLS`; `DenyCBC` is accepted as a compatibility no-op because
+  `rustls` only negotiates AEAD cipher suites), optional or required mutual TLS
+  (mTLS) client certificate verification, and strict `0700`/`0600`
+  certificate/key permissions.
+- **mTLS & revocation semantics:** mTLS (`YINDLE_MTLS_CA` / `client-ca.pem`)
+  provides **transport-layer PKI gating only** — verified client certificate
+  CN/SAN fields are **not** mapped into user principals (`Subject`), so
+  endpoints requiring user identity still require HTTP `Basic`/`Bearer` or
+  `SO_PEERCRED`. `rustls` / `WebPkiClientVerifier` does not perform CRL or
+  OCSP revocation checks; revoke client access by rotating/removing the issuing
+  CA in `client-ca.pem` and reloading (`SIGHUP`).
 - Outbound `ipps://` backends verify server certificates against system trust
-  roots and explicitly configured CA bundles.
+  roots; `CUPS_CA_BUNDLE` / `SSL_CERT_FILE` add CA certificates additively on
+  top of system roots (never exclusive trust pinning) and fall back to system
+  roots with a warning if unreadable.
 
 ### 4. Authentication & Authorization
 - Local Unix domain socket clients are authenticated via kernel-verified
@@ -117,11 +128,11 @@ architectural security controls:
 - Sensitive spool files (`c*`, `d*`) and `printers.conf` are written atomically
   with restricted permissions (`0600` / `ConfigFilePerm`, `O_NOFOLLOW`).
 
-### 5. Cryptographic Modules & FIPS 140-3 Note (`aws-lc-sys` / `ring`)
-- Yindle's TLS stack (`rustls` 0.23) uses **`aws-lc-rs` / `aws-lc-sys`** as
-  its default cryptographic provider, which compiles native C and assembly
-  cryptographic primitives derived from AWS-LC. Self-signed certificate
-  generation (`rcgen`) additionally uses **`ring`** (native C/assembly).
+### 5. Cryptographic Modules & FIPS 140-3 Note (`aws-lc-rs` / `aws-lc-sys`)
+- Yindle's TLS and certificate stack (`rustls` 0.23 and `rcgen`) uses
+  **`aws-lc-rs` / `aws-lc-sys`** as its single native cryptographic provider,
+  which compiles native C and assembly cryptographic primitives derived from
+  AWS-LC.
 - **FIPS 140-3 notice:** Standard prebuilt Yindle releases and container
   images compile `aws-lc-sys` in its default (non-FIPS) configuration and are
   **not** FIPS 140-3 certified out of the box. Deployments subject to FIPS 140-3

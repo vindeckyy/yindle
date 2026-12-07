@@ -147,10 +147,15 @@ impl RunningDaemon {
         // Reload TLS certificates & SSLOptions atomically (rollback on error); if TLS was
         // disabled at startup, attempt initialization so newly deployed certs take effect.
         let ssl_dir = crate::server::effective_ssl_dir(&new_cfg, &new_server_root);
+        let cn = new_cfg
+            .cupsd
+            .server_name
+            .clone()
+            .unwrap_or_else(local_hostname);
         if let Some(tls_handle) = self.state.current_tls() {
-            match build_tls_config(&new_cfg.cupsd.tls_options, &ssl_dir)
-                .and_then(|tc| tls_handle.reload_with_config(tc))
-            {
+            match build_tls_config(&new_cfg.cupsd.tls_options, &ssl_dir).and_then(|tc| {
+                tls_handle.reload_from(&ssl_dir, &cn, new_cfg.files.create_self_signed_certs, tc)
+            }) {
                 Ok(()) => {
                     self.state
                         .log
@@ -1099,6 +1104,133 @@ mod tests {
         .unwrap();
         daemon.shutdown().await;
         assert!(parse_watchdog_usec_env().is_none() || std::env::var("WATCHDOG_USEC").is_ok());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    async fn try_tls_handshake_leaf(
+        addr: SocketAddr,
+        trusted_cert_pem: &[u8],
+        server_name: &str,
+    ) -> io::Result<Vec<u8>> {
+        use tokio_rustls::rustls::pki_types::pem::PemObject;
+        use tokio_rustls::rustls::pki_types::{CertificateDer, ServerName};
+        use tokio_rustls::rustls::{ClientConfig, RootCertStore};
+
+        let mut roots = RootCertStore::empty();
+        for cert in CertificateDer::pem_slice_iter(trusted_cert_pem) {
+            roots.add(cert.unwrap()).unwrap();
+        }
+        let provider = Arc::new(tokio_rustls::rustls::crypto::aws_lc_rs::default_provider());
+        let cfg = ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(cfg));
+        let tcp = tokio::net::TcpStream::connect(addr).await?;
+        let sn = ServerName::try_from(server_name.to_string()).unwrap();
+        let tls = connector.connect(sn, tcp).await?;
+        Ok(tls.get_ref().1.peer_certificates().unwrap()[0]
+            .as_ref()
+            .to_vec())
+    }
+
+    fn write_keychain_files_conf(base: &Path, keychain: &Path, create_self_signed: &str) {
+        let etc = base.join("etc");
+        let logs = base.join("logs");
+        let run = base.join("run");
+        std::fs::write(
+            etc.join("cups-files.conf"),
+            format!(
+                "ServerRoot {}\nServerKeychain {}\nCreateSelfSignedCerts {create_self_signed}\nRequestRoot {}\nCacheDir {}\nStateDir {}\nDataDir {}\nDocumentRoot {}\nErrorLog {}\nAccessLog {}\nPageLog {}\nFileDevice No\nPrintcap {}\n",
+                etc.display(),
+                keychain.display(),
+                base.join("spool").display(),
+                base.join("cache").display(),
+                run.display(),
+                base.join("data").display(),
+                base.join("doc-root").display(),
+                logs.join("error_log").display(),
+                logs.join("access_log").display(),
+                logs.join("page_log").display(),
+                run.join("printcap").display(),
+            ),
+        )
+        .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sighup_reload_changing_server_keychain_updates_served_certificate() {
+        let base = tmp_dir("keychain-reload");
+        let ssl1 = base.join("ssl1");
+        let ssl2 = base.join("ssl2");
+        let ssl_bad = base.join("ssl_bad");
+        std::fs::create_dir_all(&ssl_bad).unwrap();
+
+        let id1 = cups_tls::load_or_create(&ssl1, "localhost").unwrap();
+        let id2 = cups_tls::load_or_create(&ssl2, "localhost").unwrap();
+        let pem1 = std::fs::read(ssl1.join("server.crt")).unwrap();
+        let pem2 = std::fs::read(ssl2.join("server.crt")).unwrap();
+        let expected_der1 = id1.certs()[0].as_ref().to_vec();
+        let expected_der2 = id2.certs()[0].as_ref().to_vec();
+        assert_ne!(expected_der1, expected_der2);
+
+        let paths = write_test_tree(&base, "");
+        write_keychain_files_conf(&base, &ssl1, "No");
+        std::fs::write(
+            &paths.cupsd_conf,
+            "LogLevel info\nSSLListen 127.0.0.1:0\nBrowsing No\n<Location />\n  Order allow,deny\n  Allow from 127.0.0.1\n</Location>\n",
+        )
+        .unwrap();
+
+        let loaded = cups_config::load(&paths);
+        assert!(loaded.ok);
+
+        let daemon = start_daemon(
+            loaded.config,
+            &CliArgs::default(),
+            paths,
+            DaemonRuntimeOptions {
+                housekeeping_interval: Duration::from_millis(50),
+                drain_timeout: Duration::from_millis(300),
+                echo_stderr: false,
+                on_demand: false,
+                watchdog_usec: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        let addr = daemon.bound_tcp_addrs()[0];
+        let served1 = try_tls_handshake_leaf(addr, &pem1, "localhost")
+            .await
+            .unwrap();
+        assert_eq!(served1, expected_der1);
+        assert!(try_tls_handshake_leaf(addr, &pem2, "localhost")
+            .await
+            .is_err());
+
+        // Point ServerKeychain at ssl2 and SIGHUP reload -> served cert must switch to ssl2.
+        write_keychain_files_conf(&base, &ssl2, "No");
+        daemon.reload().unwrap();
+        let served2 = try_tls_handshake_leaf(addr, &pem2, "localhost")
+            .await
+            .unwrap();
+        assert_ne!(served2, served1);
+        assert_eq!(served2, expected_der2);
+        assert!(try_tls_handshake_leaf(addr, &pem1, "localhost")
+            .await
+            .is_err());
+
+        // Point ServerKeychain at empty ssl_bad with CreateSelfSignedCerts No -> rolls back cleanly.
+        write_keychain_files_conf(&base, &ssl_bad, "No");
+        daemon.reload().unwrap();
+        let served_after_err = try_tls_handshake_leaf(addr, &pem2, "localhost")
+            .await
+            .unwrap();
+        assert_eq!(served_after_err, expected_der2);
+
+        daemon.shutdown().await;
         let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -456,7 +456,7 @@ impl CupsFilesConfig {
             error_log: Some("/var/log/cups/error_log".to_string()),
             page_log: Some("/var/log/cups/page_log".to_string()),
             config_file_perm: 0o640,
-            log_file_perm: 0o644,
+            log_file_perm: 0o640,
             log_file_group: None,
             server_root: Some("/etc/cups".to_string()),
             server_bin: Some("/usr/lib/cups".to_string()),
@@ -852,7 +852,7 @@ pub fn read_cups_files_conf<R: BufRead>(
         } else if name.eq_ignore_ascii_case("ServerCertificate")
             || name.eq_ignore_ascii_case("ServerKey")
         {
-            info!(ln, "The \"{}\" directive on line {} of {} is no longer supported; this will become an error in a future release.", name, ln, filename);
+            info!(ln, "The \"{}\" directive on line {} of {} is deprecated and ignored (use ServerKeychain instead); this will become an error in a future release.", name, ln, filename);
         } else {
             let mut sink = diags.sink(filename);
             match parse_variable_files(cfg, server_root, name, value, ln, filename, &mut sink) {
@@ -1076,7 +1076,15 @@ pub fn read_cupsd_conf<R: BufRead>(
         } else if name.eq_ignore_ascii_case("DefaultEncryption") {
             let v = line.value.as_deref();
             match v {
-                None => cfg.default_encryption = Encryption::Never,
+                None => {
+                    err!(
+                        ln,
+                        "Missing value for DefaultEncryption directive on line {} of {}.",
+                        ln,
+                        filename
+                    );
+                    fatal_cfg!();
+                }
                 Some(v) if v.eq_ignore_ascii_case("never") => {
                     cfg.default_encryption = Encryption::Never;
                 }
@@ -1234,6 +1242,13 @@ pub fn read_cupsd_conf<R: BufRead>(
             }
         }
     }
+    // Apply the final `DefaultEncryption` uniformly to all locations that did
+    // not specify an explicit `Encryption` directive, regardless of file order.
+    for loc in &mut cfg.locations {
+        if !loc.explicit_encryption {
+            loc.encryption = cfg.default_encryption;
+        }
+    }
     true
 }
 
@@ -1256,23 +1271,31 @@ fn parse_ssl_options(
     let Some(v) = line.value.as_deref() else {
         return;
     };
+    let deny_floor = |deny_tls10: bool| {
+        if deny_tls10 {
+            TlsVersion::V1_1
+        } else {
+            TlsVersion::Ssl3
+        }
+    };
     for w in v.split_whitespace() {
-        // distinct directives can legitimately map to the same field
-        #[allow(clippy::match_same_arms)]
         match w.to_ascii_lowercase().as_str() {
             "allowrc4" => opts.allow_rc4 = true,
-            "allowssl3" => opts.min_version = TlsVersion::Ssl3,
+            "allowssl3" => opts.min_version = TlsVersion::Ssl3.max(deny_floor(opts.deny_tls10)),
             "allowdh" => opts.allow_dh = true,
             "denycbc" => opts.deny_cbc = true,
-            "denytls1.0" => opts.min_version = TlsVersion::V1_1,
+            "denytls1.0" => {
+                opts.deny_tls10 = true;
+                opts.min_version = opts.min_version.max(TlsVersion::V1_1);
+            }
             "maxtls1.0" => opts.max_version = TlsVersion::V1_0,
             "maxtls1.1" => opts.max_version = TlsVersion::V1_1,
             "maxtls1.2" => opts.max_version = TlsVersion::V1_2,
             "maxtls1.3" => opts.max_version = TlsVersion::V1_3,
-            "mintls1.0" => opts.min_version = TlsVersion::V1_0,
-            "mintls1.1" => opts.min_version = TlsVersion::V1_1,
-            "mintls1.2" => opts.min_version = TlsVersion::V1_2,
-            "mintls1.3" => opts.min_version = TlsVersion::V1_3,
+            "mintls1.0" => opts.min_version = TlsVersion::V1_0.max(deny_floor(opts.deny_tls10)),
+            "mintls1.1" => opts.min_version = TlsVersion::V1_1.max(deny_floor(opts.deny_tls10)),
+            "mintls1.2" => opts.min_version = TlsVersion::V1_2.max(deny_floor(opts.deny_tls10)),
+            "mintls1.3" => opts.min_version = TlsVersion::V1_3.max(deny_floor(opts.deny_tls10)),
             "none" => *opts = TlsOptions::default(),
             "nosystem" => opts.no_system = true,
             "noemptyfragments" => {}

@@ -9,6 +9,7 @@ fn security_defaults_and_prohibited_env() {
     assert_eq!(Satisfy::default(), Satisfy::All);
 
     let files = CupsFilesConfig::defaults();
+    assert_eq!(files.log_file_perm, 0o640);
     assert_eq!(
         files.document_root.as_deref(),
         Some("/usr/share/cups/doc-root")
@@ -635,4 +636,191 @@ fn load_and_paths_resolution_and_lexer_utf8() {
     assert!(!res4.ok);
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ssl_options_deny_tls10_preserves_stronger_minimum() {
+    // L-7: DenyTLS1.0 must act as a floor (TLS 1.1) and never downgrade MinTLS1.3.
+    let (c1, d1) = parse_cupsd_conf(
+        b"SSLOptions MinTLS1.3 DenyTLS1.0\n".as_slice(),
+        "cupsd.conf",
+    );
+    assert!(!d1.has_errors());
+    assert_eq!(c1.tls_options.min_version, TlsVersion::V1_3);
+    assert!(c1.tls_options.deny_tls10);
+
+    let audit_rep = audit_config(&Config {
+        cupsd: c1,
+        files: CupsFilesConfig::defaults(),
+    });
+    assert!(
+        !audit_rep
+            .findings
+            .iter()
+            .any(|f| f.code == "WEAK_TLS_OPTIONS"),
+        "MinTLS1.3 DenyTLS1.0 must not trigger WEAK_TLS_OPTIONS"
+    );
+
+    // Across multiple SSLOptions lines
+    let (c2, d2) = parse_cupsd_conf(
+        b"SSLOptions MinTLS1.3\nSSLOptions DenyTLS1.0\n".as_slice(),
+        "cupsd.conf",
+    );
+    assert!(!d2.has_errors());
+    assert_eq!(c2.tls_options.min_version, TlsVersion::V1_3);
+    assert!(c2.tls_options.deny_tls10);
+
+    // DenyTLS1.0 floor holds even if AllowSSL3 appears later
+    let (c3, _) = parse_cupsd_conf(
+        b"SSLOptions DenyTLS1.0\nSSLOptions AllowSSL3\n".as_slice(),
+        "cupsd.conf",
+    );
+    assert_eq!(c3.tls_options.min_version, TlsVersion::V1_1);
+    assert!(c3.tls_options.deny_tls10);
+
+    // None resets deny_tls10 before applying subsequent tokens
+    let (c4, _) = parse_cupsd_conf(
+        b"SSLOptions MinTLS1.3 None DenyTLS1.0\n".as_slice(),
+        "cupsd.conf",
+    );
+    assert_eq!(c4.tls_options.min_version, TlsVersion::V1_1);
+    assert!(c4.tls_options.deny_tls10);
+}
+
+#[test]
+fn default_encryption_missing_value_errors() {
+    // L-14a: Bare `DefaultEncryption` without a value must fail config validation (default FatalErrors::CONFIG).
+    let mut cfg_fatal = CupsdConfig::defaults();
+    let mut d_fatal = Diagnostics::default();
+    assert!(!read_cupsd_conf(
+        b"DefaultEncryption\n".as_slice(),
+        "cupsd.conf",
+        &mut cfg_fatal,
+        &mut d_fatal
+    ));
+    assert!(d_fatal.has_errors());
+
+    // Under FatalErrors::NONE, bare `DefaultEncryption` logs an error and does not overwrite prior value with Never.
+    let mut cfg_nonfatal = CupsdConfig::defaults();
+    cfg_nonfatal.fatal_errors = FatalErrors::NONE;
+    let mut d_nonfatal = Diagnostics::default();
+    assert!(read_cupsd_conf(
+        b"DefaultEncryption Required\nDefaultEncryption\n".as_slice(),
+        "cupsd.conf",
+        &mut cfg_nonfatal,
+        &mut d_nonfatal
+    ));
+    assert!(d_nonfatal.has_errors());
+    assert_eq!(cfg_nonfatal.default_encryption, Encryption::Required);
+}
+
+#[test]
+fn default_encryption_applies_independently_of_directive_order() {
+    // L-14b: Final DefaultEncryption applies uniformly to all locations lacking explicit Encryption.
+    let conf = br"
+DefaultEncryption Never
+<Location /early>
+  Order allow,deny
+  <Limit POST>
+    Order allow,deny
+  </Limit>
+</Location>
+<Location /explicit-never>
+  Encryption Never
+  <Limit POST>
+    Order allow,deny
+  </Limit>
+</Location>
+<Location /mixed>
+  Order allow,deny
+  <Limit POST>
+    Encryption IfRequested
+  </Limit>
+</Location>
+DefaultEncryption Required
+<Location /late>
+  Order allow,deny
+</Location>
+";
+    let (cfg, diags) = parse_cupsd_conf(&conf[..], "cupsd.conf");
+    assert!(!diags.has_errors());
+    assert_eq!(cfg.default_encryption, Encryption::Required);
+
+    let early_all = cfg
+        .locations
+        .iter()
+        .find(|l| l.path == "/early" && l.limit != limit::POST)
+        .unwrap();
+    let early_post = cfg
+        .locations
+        .iter()
+        .find(|l| l.path == "/early" && l.limit == limit::POST)
+        .unwrap();
+    assert_eq!(early_all.encryption, Encryption::Required);
+    assert!(!early_all.explicit_encryption);
+    assert_eq!(early_post.encryption, Encryption::Required);
+    assert!(!early_post.explicit_encryption);
+
+    let exp_all = cfg
+        .locations
+        .iter()
+        .find(|l| l.path == "/explicit-never" && l.limit != limit::POST)
+        .unwrap();
+    let exp_post = cfg
+        .locations
+        .iter()
+        .find(|l| l.path == "/explicit-never" && l.limit == limit::POST)
+        .unwrap();
+    assert_eq!(exp_all.encryption, Encryption::Never);
+    assert!(exp_all.explicit_encryption);
+    assert_eq!(exp_post.encryption, Encryption::Never);
+    assert!(exp_post.explicit_encryption);
+
+    let mixed_parent = cfg
+        .locations
+        .iter()
+        .find(|l| l.path == "/mixed" && l.limit != limit::POST)
+        .unwrap();
+    let mixed_post = cfg
+        .locations
+        .iter()
+        .find(|l| l.path == "/mixed" && l.limit == limit::POST)
+        .unwrap();
+    assert_eq!(mixed_parent.encryption, Encryption::Required);
+    assert!(!mixed_parent.explicit_encryption);
+    assert_eq!(mixed_post.encryption, Encryption::IfRequested);
+    assert!(mixed_post.explicit_encryption);
+
+    let late = cfg.locations.iter().find(|l| l.path == "/late").unwrap();
+    assert_eq!(late.encryption, Encryption::Required);
+
+    // Conversely, DefaultEncryption Never at end overrides earlier DefaultEncryption Required on non-explicit locations.
+    let conf_downgrade = br"
+DefaultEncryption Required
+<Location /a>
+  Order allow,deny
+</Location>
+<Location /b>
+  Encryption Required
+</Location>
+DefaultEncryption Never
+";
+    let (cfg2, d2) = parse_cupsd_conf(&conf_downgrade[..], "cupsd.conf");
+    assert!(!d2.has_errors());
+    assert_eq!(
+        cfg2.locations
+            .iter()
+            .find(|l| l.path == "/a")
+            .unwrap()
+            .encryption,
+        Encryption::Never
+    );
+    assert_eq!(
+        cfg2.locations
+            .iter()
+            .find(|l| l.path == "/b")
+            .unwrap()
+            .encryption,
+        Encryption::Required
+    );
 }

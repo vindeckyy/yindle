@@ -1,6 +1,8 @@
 # Evaluate or run Yindle cleanly without colliding with a host CUPS daemon.
-# Binds host loopback 127.0.0.1:8631 -> container 631 with least-privilege
-# non-root execution, persistent config/spool volumes, and healthchecks.
+# Binds host loopback 127.0.0.1:8631 -> container 631 with privilege separation
+# (cupsd runs as UID 0 with minimal capabilities so cups-exec drops filter/backend
+# children to lp 631:631 while /etc/cups/ssl and printers.conf stay root-only),
+# persistent config/spool volumes, and healthchecks.
 #
 # Quickstart:
 #   docker compose up --build -d
@@ -14,7 +16,7 @@ services:
       args:
         INSTALL_CUPS_FILTERS: ${INSTALL_CUPS_FILTERS:-false}
     restart: unless-stopped
-    user: "631:631"
+    user: "0:0"
     read_only: true
     security_opt:
       - no-new-privileges:true
@@ -22,8 +24,13 @@ services:
       - ALL
     cap_add:
       - NET_BIND_SERVICE
-    sysctls:
-      net.ipv4.ip_unprivileged_port_start: 631
+      - SETUID
+      - SETGID
+      - DAC_OVERRIDE
+      - DAC_READ_SEARCH
+      - CHOWN
+      - FOWNER
+      - KILL
     ports:
       - "127.0.0.1:8631:631"
     volumes:
@@ -32,8 +39,8 @@ services:
       - cups-log:/var/log/cups
       - cups-cache:/var/cache/cups
     tmpfs:
-      - /run/cups:uid=631,gid=631,mode=0755
-      - /tmp:uid=631,gid=631,mode=1777
+      - /run/cups:uid=0,gid=631,mode=0755
+      - /tmp:uid=0,gid=0,mode=1777
     healthcheck:
       test:
         - CMD

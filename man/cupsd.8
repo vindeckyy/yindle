@@ -39,7 +39,7 @@ cupsd \- Yindle CUPS-compatible print scheduler and IPP server
 is the Yindle print scheduler, a memory-safe Rust drop-in replacement for the
 OpenPrinting CUPS 2.x daemon.
 It implements the Internet Printing Protocol (IPP 1.0\(en2.2 and IPP Everywhere),
-HTTP/1.1 with RFC 2817 TLS upgrade and direct TLS/mTLS listeners, Unix domain
+HTTP/1.1 with RFC 2817 TLS upgrade and direct TLS / transport-gating mTLS listeners, Unix domain
 socket peer authentication
 .RB ( SO_PEERCRED ),
 PAM-first Basic authentication, fail-closed
@@ -195,11 +195,21 @@ When
 .B WebInterface Yes
 is enabled and no static files or stock CGI scripts exist in
 .BR DocumentRoot ,
-serves a built-in, read-only, XSS-escaped HTML status interface with security
-headers
+serves a built-in, read-only, XSS-escaped HTML status interface with no session
+cookies and security headers
 .RB ( X\-Content\-Type\-Options ,
 .BR X\-Frame\-Options ,
 .BR Content\-Security\-Policy ).
+If external state-changing CGIs are installed under
+.IR ServerBin/cgi\-bin ,
+.B cupsd
+strips
+.BR Authorization / Proxy\-Authorization / HTTP_PROXY
+and passes
+.BR REMOTE_USER ,
+but does not enforce
+.BR Origin / Referer
+CSRF checks.
 .SH SIGNALS
 .TP
 .B SIGHUP
@@ -263,13 +273,13 @@ Primary scheduler configuration file.
 Filesystem paths, permissions, user/group, and sandboxing configuration file.
 .TP
 .I /etc/cups/printers.conf
-Persisted printer queue definitions (mode 0640, root:lp).
+Persisted printer queue definitions (mode 0640, root:root when written by root cupsd; inaccessible to lp).
 .TP
 .I /etc/cups/classes.conf
-Persisted printer class definitions (mode 0640, root:lp).
+Persisted printer class definitions (mode 0640, root:root when written by root cupsd).
 .TP
 .I /etc/cups/subscriptions.conf
-Persisted RFC 3995 event subscriptions (mode 0640, root:lp).
+Persisted RFC 3995 event subscriptions (mode 0640, root:root when written by root cupsd).
 .TP
 .I /etc/cups/ppd/
 Per-queue PPD files.
@@ -279,7 +289,7 @@ TLS server certificate
 .RI ( server.crt )
 and private key
 .RI ( server.key ,
-directory mode 0700, key mode 0600).
+directory mode 0700 root:root, key mode 0600 root:root).
 .TP
 .I /usr/share/cups/mime/
 Standard MIME type and conversion rule database
@@ -290,7 +300,7 @@ Job control
 .RI ( c* )
 and document
 .RI ( d* )
-spool files (mode 0600, lp:lp).
+spool files (mode 0600 inside 0710 lp:lp directory).
 .TP
 .I /var/log/cups/
 Scheduler log files

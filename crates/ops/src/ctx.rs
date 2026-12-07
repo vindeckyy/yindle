@@ -107,6 +107,10 @@ pub struct Ctx<'a> {
     pub is_local: bool,
     /// Authenticated username if any (strictly used for authorization).
     pub username: Option<String>,
+    /// Verified HTTP/transport authentication method (`"basic"`, `"bearer"`,
+    /// `"peercred"`, `"none"`), if supplied by the server. `None` preserves
+    /// backward compatibility for callers/tests that set only `username`.
+    pub auth_method: Option<String>,
     /// Unauthenticated `requesting-user-name` fallback (display/metadata ONLY;
     /// NEVER used for authorization!).
     pub requesting_user: Option<String>,
@@ -116,6 +120,8 @@ pub struct Ctx<'a> {
     pub default_language: String,
     /// `DefaultPolicy` name from `cupsd.conf` (defaults to `"default"`).
     pub default_policy: Option<String>,
+    /// `DefaultAuthType` from `cupsd.conf` (resolves `AuthType::Default`).
+    pub default_auth_type: cups_config::AuthType,
     /// `uri-authentication-supported` for this listener/location.
     pub uri_authentication: String,
     /// `cups-version` string (`CUPS_SVERSION` tail).
@@ -613,6 +619,7 @@ impl<'a> Ctx<'a> {
             is_encrypted: false,
             is_local: true,
             username: None,
+            auth_method: None,
             requesting_user: None,
             language: cfg
                 .cupsd
@@ -625,6 +632,7 @@ impl<'a> Ctx<'a> {
                 .clone()
                 .unwrap_or_else(|| "en".into()),
             default_policy: cfg.cupsd.default_policy.clone(),
+            default_auth_type: cfg.cupsd.default_auth_type,
             uri_authentication: "none".into(),
             cups_version: format!("{}.{}", 2, 5),
             classification: cfg.cupsd.classification.clone().unwrap_or_default(),

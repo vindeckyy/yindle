@@ -63,16 +63,26 @@ Listen for direct TLS on all interfaces on TCP port
 .BI SSLOptions " [None] [MinTLS1.2|MinTLS1.3] [MaxTLS1.2|MaxTLS1.3] [DenyCBC]"
 Configure TLS protocol bounds for
 .BR rustls .
-Defaults to TLS 1.2+ with AEAD cipher suites only.
+Defaults to TLS 1.2+ with AEAD cipher suites only;
+.B DenyCBC
+is accepted as a compatibility no-op because
+.B rustls
+never negotiates CBC suites.
 Legacy protocol options
 .RB ( AllowSSL3 ,
 .BR MinTLS1.0 ,
 .BR MinTLS1.1 ,
 .BR AllowRC4 )
-are rejected or flagged as
+are clamped or flagged as
 .B WEAK_TLS_OPTIONS
 by
 .BR "cupsd \-\-check\-config" .
+Mutual TLS client certificates (configured via
+.B YINDLE_MTLS_CA
+or
+.IR client\-ca.pem )
+perform transport-layer PKI gating only (no CRL/OCSP checks and no CN/SAN
+mapping to user principals).
 .SS Server Identity
 .TP
 .BI ServerName " hostname"
@@ -317,11 +327,22 @@ Whether newly created queues are shared by default (shipped default:
 .BR No ).
 .SS Subscriptions, Auth & General
 .TP
-.BI DefaultAuthType " Basic|Auto|None"
+.BI DefaultAuthType " Basic|Bearer|Auto|None"
 Authentication scheme used when a block specifies
 .B AuthType Default
 (shipped default:
-.BR Basic ).
+.BR Basic ;
+code fallback:
+.BR Auto ,
+which accepts Basic, SO_PEERCRED, and Bearer if a verifier is wired, and
+challenges with Basic).
+Stock
+.B cupsd
+wires no
+.B TokenVerifier
+out of the box, so
+.B Bearer
+fails closed unless embedded with a verifier.
 .TP
 .BI DefaultEncryption " Never|IfRequested|Required"
 Default TLS policy when a location does not specify
@@ -439,8 +460,19 @@ Deny matching client peer addresses.
 .B "Deny from all"
 matches both IPv4 and IPv6 addresses.
 .TP
-.BI AuthType " None|Basic|Default|Negotiate"
-Authentication requirement for this block.
+.BI AuthType " None|Basic|Bearer|Default|Negotiate"
+Authentication requirement and enforced credential scheme for this block
+.RB ( Basic
+accepts Basic/SO_PEERCRED and rejects Bearer;
+.B Bearer
+accepts Bearer only and rejects Basic/SO_PEERCRED).
+.B Bearer
+fails closed in stock
+.B cupsd
+without a custom
+.BR TokenVerifier ;
+.B Negotiate
+is unimplemented and fails closed (HTTP 501/403 with no Basic fallback).
 .TP
 .BI Encryption " IfRequested|Required|Never"
 Require TLS

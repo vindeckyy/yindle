@@ -2,7 +2,7 @@
 //! user ACL (`AllowUser` / `DenyUser`), and job quota/limit enforcement.
 
 use authz::{AccessDecision, Subject};
-use cups_config::Policy;
+use cups_config::{AuthLevel, AuthType, Location, Policy};
 use ipp_codec::{ops::op, ops::status, tags, IppMessage};
 use printer::{Printer, ValidationError};
 
@@ -72,8 +72,60 @@ pub fn authz_subject<'a>(ctx: &'a Ctx<'_>) -> Subject<'a> {
     }
 }
 
+/// Resolve `AuthType::Default` against `default_auth` (and normalize any
+/// doubly-defaulted config to `AuthType::Auto`).
+const fn resolve_auth_type(loc_auth: AuthType, default_auth: AuthType) -> AuthType {
+    let eff = match loc_auth {
+        AuthType::Default => default_auth,
+        other => other,
+    };
+    match eff {
+        AuthType::Default => AuthType::Auto,
+        other => other,
+    }
+}
+
+/// True when an authenticated session `method` (`"basic"`, `"bearer"`,
+/// `"peercred"`) satisfies `effective_auth`.
+fn auth_method_satisfies(effective_auth: AuthType, method: &str) -> bool {
+    match effective_auth {
+        AuthType::Basic => {
+            method.eq_ignore_ascii_case("basic") || method.eq_ignore_ascii_case("peercred")
+        }
+        AuthType::Bearer => method.eq_ignore_ascii_case("bearer"),
+        AuthType::Auto => {
+            method.eq_ignore_ascii_case("basic")
+                || method.eq_ignore_ascii_case("peercred")
+                || method.eq_ignore_ascii_case("bearer")
+        }
+        AuthType::Negotiate | AuthType::None | AuthType::Default => false,
+    }
+}
+
+/// Resolve the effective `(policy_op_code, Location)` for `op_code` in
+/// `policy_name`, honoring `fallback_policy_op` before `<Limit All>`.
+fn resolved_policy_op<'a>(
+    policies: &'a [Policy],
+    policy_name: &str,
+    op_code: u16,
+) -> Option<(u32, &'a Location)> {
+    let pol = policies.iter().find(|p| p.name == policy_name)?;
+    let op_u32 = u32::from(op_code);
+    let effective_op = if let Some(fallback) = fallback_policy_op(op_code) {
+        if pol.ops.iter().any(|p| p.op == op_u32) {
+            op_u32
+        } else {
+            fallback
+        }
+    } else {
+        op_u32
+    };
+    let loc = authz::policy_op(pol, effective_op)?;
+    Some((effective_op, loc))
+}
+
 /// Evaluate an IPP operation against the resolved `<Policy>` using fail-closed
-/// `authz::check_op`.
+/// `authz::check_op` plus `<Limit>` `AuthType` scheme enforcement (M-2).
 #[must_use]
 pub fn evaluate_op_decision(
     ctx: &Ctx<'_>,
@@ -82,21 +134,75 @@ pub fn evaluate_op_decision(
     owner: Option<&str>,
 ) -> AccessDecision {
     let subj = authz_subject(ctx);
-    let op_u32 = u32::from(op_code);
+    let Some((effective_op, loc)) = resolved_policy_op(ctx.policy_defs, policy_name, op_code)
+    else {
+        return AccessDecision::Forbidden;
+    };
 
-    // If the resolved policy has no explicit `<Limit>` for this op, check
-    // whether a canonical fallback op applies (e.g. Cancel-Document -> Cancel-Job)
-    // before falling through to `<Limit All>`.
-    if let Some(fallback) = fallback_policy_op(op_code) {
-        if let Some(pol) = ctx.policy_defs.iter().find(|p| p.name == policy_name) {
-            let has_explicit = pol.ops.iter().any(|p| p.op == op_u32);
-            if !has_explicit {
-                return authz::check_op(ctx.policy_defs, Some(policy_name), fallback, &subj, owner);
-            }
-        }
+    let base = authz::check_op(
+        ctx.policy_defs,
+        Some(policy_name),
+        effective_op,
+        &subj,
+        owner,
+    );
+    if matches!(
+        base,
+        AccessDecision::UpgradeRequired | AccessDecision::Forbidden
+    ) {
+        return base;
     }
 
-    authz::check_op(ctx.policy_defs, Some(policy_name), op_u32, &subj, owner)
+    if loc.auth_type == AuthType::Negotiate {
+        // Explicit Negotiate is unimplemented; fail closed unconditionally instead
+        // of inviting Basic auth.
+        return AccessDecision::Forbidden;
+    }
+
+    let needs_auth = loc.auth_level != AuthLevel::Anon
+        || !loc.names.is_empty()
+        || matches!(loc.auth_type, AuthType::Basic | AuthType::Bearer);
+    if !needs_auth {
+        return base;
+    }
+
+    let effective_auth = resolve_auth_type(loc.auth_type, ctx.default_auth_type);
+    if effective_auth == AuthType::Negotiate {
+        // Negotiate is unimplemented; fail closed when authentication is required.
+        return AccessDecision::Forbidden;
+    }
+
+    let anon_allowed = || {
+        let anon_subj = Subject { user: None, ..subj };
+        authz::check_access(loc, &anon_subj, owner) == AccessDecision::Allowed
+    };
+
+    if effective_auth == AuthType::None {
+        return if anon_allowed() {
+            AccessDecision::Allowed
+        } else {
+            AccessDecision::Forbidden
+        };
+    }
+
+    match base {
+        AccessDecision::AuthRequired(_) => AccessDecision::AuthRequired(effective_auth),
+        AccessDecision::Allowed => {
+            if ctx.username.is_some() {
+                if let Some(method) = ctx.auth_method.as_deref() {
+                    if !auth_method_satisfies(effective_auth, method) {
+                        return if anon_allowed() {
+                            AccessDecision::Allowed
+                        } else {
+                            AccessDecision::AuthRequired(effective_auth)
+                        };
+                    }
+                }
+            }
+            AccessDecision::Allowed
+        }
+        other => other,
+    }
 }
 
 /// Authorize `op_code` against `policy_name` (and optional resource `owner`).
@@ -357,6 +463,48 @@ pub fn enforce_printer_user_allowed(
     printer: &Printer,
     op_code: u16,
 ) -> bool {
+    let effective_default = resolve_auth_type(AuthType::Default, ctx.default_auth_type);
+    let allow_all = !printer.deny_users
+        && printer
+            .users
+            .iter()
+            .any(|u| u.eq_ignore_ascii_case("@ALL") || u.eq_ignore_ascii_case("all"));
+
+    if !printer.users.is_empty() && !allow_all && ctx.username.is_some() {
+        if matches!(effective_default, AuthType::Negotiate | AuthType::None) {
+            send_status(
+                &mut outcome.response,
+                status::ERROR_FORBIDDEN,
+                "Authentication scheme is disabled or unsupported.",
+            );
+            ctx.audit(
+                op::name(op_code),
+                Some(&printer.name),
+                "denied",
+                format!("printer user ACL blocked under {effective_default:?}"),
+            );
+            return false;
+        }
+        if let Some(method) = ctx.auth_method.as_deref() {
+            if !auth_method_satisfies(effective_default, method) {
+                outcome.need_auth = true;
+                outcome.auth_type = Some(AuthType::Default);
+                send_status(
+                    &mut outcome.response,
+                    status::ERROR_NOT_AUTHENTICATED,
+                    format!("Authentication required to access \"{}\".", printer.name),
+                );
+                ctx.audit(
+                    op::name(op_code),
+                    Some(&printer.name),
+                    "auth-required",
+                    format!("auth_method={method} mismatches {effective_default:?}"),
+                );
+                return false;
+            }
+        }
+    }
+
     if check_printer_user_allowed(ctx, printer) {
         return true;
     }
@@ -375,9 +523,21 @@ pub fn enforce_printer_user_allowed(
             "denied",
             format!("user {auth_user} denied by printer ACL"),
         );
+    } else if matches!(effective_default, AuthType::Negotiate | AuthType::None) {
+        send_status(
+            &mut outcome.response,
+            status::ERROR_FORBIDDEN,
+            "Authentication scheme is disabled or unsupported.",
+        );
+        ctx.audit(
+            op::name(op_code),
+            Some(&printer.name),
+            "denied",
+            format!("printer user ACL failed closed under {effective_default:?}"),
+        );
     } else {
         outcome.need_auth = true;
-        outcome.auth_type = Some(cups_config::AuthType::Default);
+        outcome.auth_type = Some(AuthType::Default);
         send_status(
             &mut outcome.response,
             status::ERROR_NOT_AUTHENTICATED,

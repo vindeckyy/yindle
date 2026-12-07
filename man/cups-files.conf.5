@@ -293,15 +293,20 @@ Specify which configuration diagnostic classes abort startup.
 .BI OAuthScopes " scopes"
 .TQ
 .BI OAuthGroup " name filename"
-Parsed for CUPS 2.5 compatibility (built-in OIDC provider adapters are planned;
-custom
+Parsed for CUPS 2.5 compatibility only; stock
+.B cupsd
+does not wire an OAuth/OIDC
 .B TokenVerifier
-integrations use
+out of the box (custom embedders supply a
+.B TokenVerifier
+via
 .BR crates/authn ).
 .SH DEPRECATED DIRECTIVES
 .TP
 .BR ServerCertificate ", " ServerKey
-Deprecated upstream; use
+Deprecated upstream; parsed with an informational diagnostic and ignored
+(values have no effect).
+Use
 .B ServerKeychain
 instead (flagged by
 .BR "cupsd \-\-check\-config" ).

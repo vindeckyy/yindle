@@ -231,29 +231,465 @@ pub fn report(class_: &str, uri: &str, make_model: &str, info: &str, device_id: 
     let _ = report_to(&mut out, class_, uri, make_model, info, device_id);
 }
 
-/// Redact `user[:pass]@` credentials from a URI before logging it.
+/// Redact credentials from a URI before logging or displaying it.
 ///
-/// Leaves URIs without userinfo untouched, and ignores `@` characters that
-/// appear in the path, query, or fragment.
+/// Redacts authority `user[:pass]@` userinfo (including malformed userinfo with
+/// unescaped `/`, `?`, or `#`), `scheme:` URIs without `//`, credential-like
+/// query/fragment parameters (`password`, `passwd`, `pwd`, `secret`, `token`,
+/// `auth`, `api_key`, `apikey`, etc.), and falls back conservatively on
+/// unparseable URIs while leaving clean paths/queries with `@` intact.
 #[must_use]
 pub fn redact_uri(uri: &str) -> String {
-    let Some(scheme_end) = uri.find("://") else {
-        return uri.to_string();
+    if uri.is_empty() {
+        return String::new();
+    }
+    if uri
+        .bytes()
+        .any(|b| b < 0x20 || b == 0x7f || b.is_ascii_whitespace())
+    {
+        return redact_unparseable_with_scheme(uri);
+    }
+
+    let Some((scheme_raw, after_colon)) = uri.split_once(':') else {
+        return redact_schemeless(uri);
     };
-    let after_scheme = &uri[scheme_end + 3..];
-    let auth_end = after_scheme
-        .find(['/', '?', '#'])
-        .unwrap_or(after_scheme.len());
-    let authority = &after_scheme[..auth_end];
-    let Some((_, host_port)) = authority.rsplit_once('@') else {
-        return uri.to_string();
-    };
-    format!(
-        "{}://***@{}{}",
-        &uri[..scheme_end],
-        host_port,
-        &after_scheme[auth_end..]
+    if !is_valid_uri_scheme(scheme_raw) {
+        if parse_host_port(uri, 631).is_some() {
+            return uri.to_string();
+        }
+        return "<redacted>".to_string();
+    }
+
+    if let Some(rest) = after_colon.strip_prefix("//") {
+        redact_with_authority(scheme_raw, rest)
+    } else {
+        redact_schemed_no_slashes(scheme_raw, after_colon, uri)
+    }
+}
+
+fn is_valid_uri_scheme(scheme: &str) -> bool {
+    let bytes = scheme.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 64
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1..]
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+}
+
+fn is_known_uri_scheme(scheme: &str) -> bool {
+    matches!(
+        scheme.to_ascii_lowercase().as_str(),
+        "ipp"
+            | "ipps"
+            | "http"
+            | "https"
+            | "lpd"
+            | "socket"
+            | "smb"
+            | "dnssd"
+            | "usb"
+            | "serial"
+            | "parallel"
+            | "file"
+            | "ftp"
+            | "mailto"
+            | "ldap"
+            | "ldaps"
     )
+}
+
+fn redact_unparseable_with_scheme(uri: &str) -> String {
+    if let Some((scheme, after)) = uri.split_once(':') {
+        if is_valid_uri_scheme(scheme) && !scheme.bytes().any(|b| b.is_ascii_whitespace()) {
+            if after.starts_with("//") {
+                return format!("{scheme}://<redacted>");
+            }
+            if is_known_uri_scheme(scheme)
+                || scheme.eq_ignore_ascii_case("urn")
+                || scheme.eq_ignore_ascii_case("geo")
+            {
+                return format!("{scheme}:<redacted>");
+            }
+        }
+    }
+    "<redacted>".to_string()
+}
+
+fn redact_schemeless(uri: &str) -> String {
+    if uri.starts_with('/') {
+        return redact_tail(uri);
+    }
+    if uri.starts_with('?') || uri.starts_with('#') {
+        return if uri.contains('=') {
+            redact_tail(uri)
+        } else {
+            "<redacted>".to_string()
+        };
+    }
+    let delim_end = uri.find(['/', '?', '#']).unwrap_or(uri.len());
+    if let Some(at) = uri[..delim_end].rfind('@') {
+        let hp = &uri[at + 1..delim_end];
+        if parse_host_port(hp, 631).is_some() {
+            return format!("***@{}", redact_tail(&uri[at + 1..]));
+        }
+        return "<redacted>".to_string();
+    }
+    if uri.contains('=') {
+        return redact_kv_query(uri);
+    }
+    uri.to_string()
+}
+
+fn redact_with_authority(scheme: &str, rest: &str) -> String {
+    let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let cand_auth = &rest[..auth_end];
+    let tail = &rest[auth_end..];
+
+    if let Some((_, hp)) = cand_auth.rsplit_once('@') {
+        if parse_host_port(hp, 631).is_some() {
+            if let Some(later_at) = find_tail_userinfo_at(rest, auth_end) {
+                return format!("{scheme}://***@{}", redact_tail(&rest[later_at + 1..]));
+            }
+            return format!("{scheme}://***@{hp}{}", redact_tail(tail));
+        }
+        if let Some(at) = find_any_valid_at(rest) {
+            return format!("{scheme}://***@{}", redact_tail(&rest[at + 1..]));
+        }
+        return format!("{scheme}://<redacted>");
+    }
+
+    if cand_auth.is_empty() {
+        if tail.starts_with('/') {
+            if let Some(at) = find_path_colon_at(rest) {
+                let after_at = &rest[at + 1..];
+                let hp_cand = after_at.split(['/', '?', '#']).next().unwrap_or("");
+                if parse_host_port(hp_cand, 631).is_some() {
+                    return format!("{scheme}://***@{}", redact_tail(after_at));
+                }
+                return format!("{scheme}://<redacted>");
+            }
+            return format!("{scheme}://{}", redact_tail(tail));
+        }
+        if tail.is_empty() {
+            return format!("{scheme}://");
+        }
+        if let Some(at) = find_tail_userinfo_at(rest, auth_end) {
+            return format!("{scheme}://***@{}", redact_tail(&rest[at + 1..]));
+        }
+        if tail.contains('=') {
+            return format!("{scheme}://{}", redact_tail(tail));
+        }
+        return format!("{scheme}://<redacted>");
+    }
+
+    if parse_host_port(cand_auth, 631).is_none() {
+        if let Some(at) = find_any_valid_at(rest) {
+            return format!("{scheme}://***@{}", redact_tail(&rest[at + 1..]));
+        }
+        return format!("{scheme}://<redacted>");
+    }
+
+    if let Some(at) = find_tail_userinfo_at(rest, auth_end) {
+        return format!("{scheme}://***@{}", redact_tail(&rest[at + 1..]));
+    }
+    format!("{scheme}://{cand_auth}{}", redact_tail(tail))
+}
+
+fn redact_schemed_no_slashes(scheme: &str, rest: &str, full: &str) -> String {
+    if rest.is_empty() {
+        return if is_known_uri_scheme(scheme) {
+            format!("{scheme}:")
+        } else {
+            "<redacted>".to_string()
+        };
+    }
+
+    if rest.starts_with('/') {
+        if let Some(at) = find_path_colon_at(rest) {
+            let after_at = &rest[at + 1..];
+            let hp_cand = after_at.split(['/', '?', '#']).next().unwrap_or("");
+            if parse_host_port(hp_cand, 631).is_some() {
+                return format!("{scheme}:/***@{}", redact_tail(after_at));
+            }
+            return format!("{scheme}:<redacted>");
+        }
+        return format!("{scheme}:{}", redact_tail(rest));
+    }
+
+    if rest.contains('@') {
+        let first_delim = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let prefix = &rest[..first_delim];
+        if let Some((userinfo, hp)) = prefix.rsplit_once('@') {
+            if parse_host_port(hp, 631).is_some() {
+                let at = userinfo.len();
+                let after_at = &rest[at + 1..];
+                if userinfo.contains(':') || is_known_uri_scheme(scheme) {
+                    return format!("{scheme}:***@{}", redact_tail(after_at));
+                }
+                return format!("***@{}", redact_tail(after_at));
+            }
+        }
+        if let Some(at) = find_any_valid_at(rest) {
+            let after_at = &rest[at + 1..];
+            if rest[..at].contains(':') || is_known_uri_scheme(scheme) {
+                return format!("{scheme}:***@{}", redact_tail(after_at));
+            }
+            return format!("***@{}", redact_tail(after_at));
+        }
+        return if is_known_uri_scheme(scheme) {
+            format!("{scheme}:<redacted>")
+        } else {
+            "<redacted>".to_string()
+        };
+    }
+
+    // Bare `host:port` (e.g. `localhost:631`) with no path/query/userinfo.
+    if !rest.contains(['/', '?', '#', ':']) && parse_nonzero_port(rest).is_some() {
+        return full.to_string();
+    }
+
+    if scheme.eq_ignore_ascii_case("urn") || scheme.eq_ignore_ascii_case("geo") {
+        return format!("{scheme}:{}", redact_tail(rest));
+    }
+    if scheme.eq_ignore_ascii_case("file")
+        && !rest.split(['?', '#']).next().unwrap_or("").contains(':')
+    {
+        return format!("{scheme}:{}", redact_tail(rest));
+    }
+
+    if is_known_uri_scheme(scheme) {
+        format!("{scheme}:<redacted>")
+    } else {
+        "<redacted>".to_string()
+    }
+}
+
+fn find_path_colon_at(rest: &str) -> Option<usize> {
+    let path_end = rest.find(['?', '#']).unwrap_or(rest.len());
+    let path = &rest[..path_end];
+    let at = path.rfind('@')?;
+    path[..at].contains(':').then_some(at)
+}
+
+fn find_any_valid_at(rest: &str) -> Option<usize> {
+    for (at, _) in rest.rmatch_indices('@') {
+        let before = &rest[..at];
+        let after = &rest[at + 1..];
+        let hp_cand = after.split(['/', '?', '#']).next().unwrap_or("");
+        if parse_host_port(hp_cand, 631).is_none() {
+            continue;
+        }
+        if let Some(q) = before.rfind('?') {
+            let in_q = &before[q + 1..];
+            if !in_q.contains('#') && in_q.contains('=') {
+                let after_before_q = after.split(['?', '#']).next().unwrap_or("");
+                if before[..q].contains('@') || !after_before_q.contains('/') {
+                    continue;
+                }
+            }
+        }
+        return Some(at);
+    }
+    None
+}
+
+fn find_tail_userinfo_at(rest: &str, auth_end: usize) -> Option<usize> {
+    let cand_auth = &rest[..auth_end];
+    for (at, _) in rest.rmatch_indices('@') {
+        if at <= auth_end {
+            break;
+        }
+        let between = &rest[auth_end..at];
+        let after = &rest[at + 1..];
+        let hp_cand = after.split(['/', '?', '#']).next().unwrap_or("");
+        if parse_host_port(hp_cand, 631).is_none() {
+            continue;
+        }
+        let after_before_qf = after.split(['?', '#']).next().unwrap_or("");
+        let has_slash_after = after_before_qf.contains('/');
+        let suspicious = if let Some(hash_idx) = between.find('#') {
+            has_slash_after || between[hash_idx + 1..].contains(':')
+        } else if let Some(q_idx) = between.find('?') {
+            let in_q = &between[q_idx + 1..];
+            !in_q.contains('=') && (between.contains(':') || has_slash_after)
+        } else {
+            between.contains(':') || has_slash_after
+        };
+        if suspicious {
+            let _ = cand_auth;
+            return Some(at);
+        }
+    }
+    None
+}
+
+fn redact_tail(tail: &str) -> String {
+    let Some(delim_idx) = tail.find(['?', '#']) else {
+        return tail.to_string();
+    };
+    let (prefix, suffix) = tail.split_at(delim_idx);
+    let mut out = String::with_capacity(tail.len());
+    out.push_str(prefix);
+    if let Some(after_q) = suffix.strip_prefix('?') {
+        out.push('?');
+        match after_q.split_once('#') {
+            Some((query, frag)) => {
+                out.push_str(&redact_kv_query(query));
+                out.push('#');
+                out.push_str(&redact_fragment(frag));
+            }
+            None => out.push_str(&redact_kv_query(after_q)),
+        }
+    } else if let Some(frag) = suffix.strip_prefix('#') {
+        out.push('#');
+        out.push_str(&redact_fragment(frag));
+    }
+    out
+}
+
+fn redact_fragment(frag: &str) -> String {
+    if frag.contains('=') {
+        redact_kv_query(frag)
+    } else {
+        frag.to_string()
+    }
+}
+
+fn redact_kv_query(query: &str) -> String {
+    if query.is_empty() {
+        return String::new();
+    }
+    let mut out = String::with_capacity(query.len());
+    for (idx, part) in query.split('&').enumerate() {
+        if idx > 0 {
+            out.push('&');
+        }
+        redact_amp_segment(part, &mut out);
+    }
+    out
+}
+
+fn is_valid_param_key(key: &str) -> bool {
+    !key.is_empty()
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'%'))
+}
+
+fn find_next_kv_delim(s: &str, require_simple_value: bool) -> Option<usize> {
+    for (i, b) in s.bytes().enumerate() {
+        if b == b'+' || b == b';' {
+            let rest = &s[i + 1..];
+            if let Some((next_key, next_val)) = rest.split_once('=') {
+                if !is_valid_param_key(next_key) {
+                    continue;
+                }
+                if require_simple_value {
+                    let val_head = next_val.split(['+', ';']).next().unwrap_or("");
+                    if val_head.is_empty() || val_head.contains('=') {
+                        continue;
+                    }
+                }
+                return Some(i);
+            }
+        }
+    }
+    None
+}
+
+fn redact_amp_segment(seg: &str, out: &mut String) {
+    let mut pos = 0;
+    while pos < seg.len() {
+        let rem = &seg[pos..];
+        let Some((key_cand, after_eq)) = rem.split_once('=') else {
+            out.push_str(rem);
+            break;
+        };
+        let key = if let Some(sub_delim) = key_cand.rfind(['+', ';']) {
+            out.push_str(&key_cand[..=sub_delim]);
+            &key_cand[sub_delim + 1..]
+        } else {
+            key_cand
+        };
+        out.push_str(key);
+        out.push('=');
+        let eq_offset = key_cand.len() + 1;
+        if is_sensitive_query_key(key) {
+            out.push_str("***");
+            if let Some(delim_off) = find_next_kv_delim(after_eq, true) {
+                out.push(after_eq.as_bytes()[delim_off] as char);
+                pos += eq_offset + delim_off + 1;
+            } else {
+                break;
+            }
+        } else if let Some(delim_off) = find_next_kv_delim(after_eq, false) {
+            out.push_str(&after_eq[..=delim_off]);
+            pos += eq_offset + delim_off + 1;
+        } else {
+            out.push_str(after_eq);
+            break;
+        }
+    }
+}
+
+fn is_sensitive_query_key(raw_key: &str) -> bool {
+    let decoded = percent_decode(raw_key);
+    let norm: String = decoded
+        .chars()
+        .filter(|&c| c != '_' && c != '-')
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    if norm.is_empty() {
+        return false;
+    }
+    matches!(
+        norm.as_str(),
+        "password"
+            | "passwd"
+            | "pass"
+            | "pwd"
+            | "passphrase"
+            | "passcode"
+            | "pin"
+            | "pincode"
+            | "secret"
+            | "clientsecret"
+            | "sharedsecret"
+            | "secretkey"
+            | "token"
+            | "accesstoken"
+            | "refreshtoken"
+            | "idtoken"
+            | "authtoken"
+            | "bearertoken"
+            | "bearer"
+            | "jwt"
+            | "auth"
+            | "authorization"
+            | "authinfo"
+            | "credentials"
+            | "credential"
+            | "cred"
+            | "apikey"
+            | "accesskey"
+            | "privatekey"
+            | "signingkey"
+            | "encryptionkey"
+            | "session"
+            | "sessionid"
+            | "sid"
+            | "cookie"
+    ) || norm.ends_with("password")
+        || norm.ends_with("passwd")
+        || norm.ends_with("pwd")
+        || norm.ends_with("secret")
+        || norm.ends_with("token")
+        || norm.ends_with("apikey")
+        || norm.ends_with("passphrase")
+        || norm.ends_with("secretkey")
+        || norm.ends_with("accesskey")
+        || norm.ends_with("privatekey")
 }
 
 /// Percent-encode a string for URI path/query/authority components (RFC 3986 unreserved).
@@ -934,8 +1370,141 @@ mod tests {
             redact_uri("ipp://printer.local:631/printers/user@dept"),
             "ipp://printer.local:631/printers/user@dept"
         );
+        assert_eq!(
+            redact_uri("ipp://printer.local:631/printers/user@dept?waitjob=false"),
+            "ipp://printer.local:631/printers/user@dept?waitjob=false"
+        );
+        assert_eq!(
+            redact_uri("ipp://printer.local:631/ipp/print?email=user@dept.example"),
+            "ipp://printer.local:631/ipp/print?email=user@dept.example"
+        );
         assert_eq!(redact_uri("socket://[::1]:9100"), "socket://[::1]:9100");
+        assert_eq!(
+            redact_uri(
+                "dnssd://HP%20Office%20%40%20srv._ipps._tcp.local./printers/q?uuid=urn:uuid:1111"
+            ),
+            "dnssd://HP%20Office%20%40%20srv._ipps._tcp.local./printers/q?uuid=urn:uuid:1111"
+        );
+        assert_eq!(redact_uri("file:///dev/null"), "file:///dev/null");
         assert_eq!(redact_uri("not-a-uri"), "not-a-uri");
+
+        // Unescaped '/', '?', '#' in userinfo.
+        assert_eq!(
+            redact_uri("ipp://user:pa/ss@host/ipp/print"),
+            "ipp://***@host/ipp/print"
+        );
+        assert_eq!(
+            redact_uri("ipp://user:pa?ss@host/ipp/print"),
+            "ipp://***@host/ipp/print"
+        );
+        assert_eq!(
+            redact_uri("ipp://user:pa#ss@host/ipp/print"),
+            "ipp://***@host/ipp/print"
+        );
+        assert_eq!(
+            redact_uri("ipp://user:1234/56@host/ipp/print"),
+            "ipp://***@host/ipp/print"
+        );
+        assert_eq!(
+            redact_uri("smb://DOMAIN/user:pass@host/share"),
+            "smb://***@host/share"
+        );
+        assert_eq!(
+            redact_uri("ipp://user/pass@host/ipp/print"),
+            "ipp://***@host/ipp/print"
+        );
+        assert_eq!(
+            redact_uri("ipp://user?pass@host/ipp/print"),
+            "ipp://***@host/ipp/print"
+        );
+        assert_eq!(
+            redact_uri("ipp://user#pass@host/ipp/print"),
+            "ipp://***@host/ipp/print"
+        );
+        assert_eq!(
+            redact_uri("ipp://user:p@ss/word@host/ipp/print"),
+            "ipp://***@host/ipp/print"
+        );
+        assert_eq!(
+            redact_uri("ipp://user:pa/ss@[::1]:631/ipp/print?email=a@b"),
+            "ipp://***@[::1]:631/ipp/print?email=a@b"
+        );
+
+        // `scheme:` without `//`.
+        assert_eq!(redact_uri("parallel:/dev/lp0"), "parallel:/dev/lp0");
+        assert_eq!(
+            redact_uri("serial:/dev/ttyS0?baud=9600+bits=8"),
+            "serial:/dev/ttyS0?baud=9600+bits=8"
+        );
+        assert_eq!(
+            redact_uri("serial:/dev/ttyS0?baud=9600+password=s3cr3t+bits=8"),
+            "serial:/dev/ttyS0?baud=9600+password=***+bits=8"
+        );
+        assert_eq!(
+            redact_uri("ipp:alice:s3cr3t@printer.local:631/ipp/print"),
+            "ipp:***@printer.local:631/ipp/print"
+        );
+        assert_eq!(
+            redact_uri("ipp:alice:pa/ss@printer.local:631/ipp/print"),
+            "ipp:***@printer.local:631/ipp/print"
+        );
+        assert_eq!(
+            redact_uri("ipp:/alice:s3cr3t@printer.local:631/ipp/print"),
+            "ipp:/***@printer.local:631/ipp/print"
+        );
+        assert_eq!(
+            redact_uri("urn:uuid:12345678-1234-1234-1234-123456789abc"),
+            "urn:uuid:12345678-1234-1234-1234-123456789abc"
+        );
+        assert_eq!(redact_uri("localhost:631"), "localhost:631");
+
+        // Credential-like query and fragment parameters.
+        assert_eq!(
+            redact_uri("ipp://printer.local/ipp/print?password=s3cr3t&waitjob=false"),
+            "ipp://printer.local/ipp/print?password=***&waitjob=false"
+        );
+        assert_eq!(
+            redact_uri("ipps://printer.local/ipp/print?passwd=a&pwd=b&secret=c&token=d&auth=e&api_key=f&apikey=g"),
+            "ipps://printer.local/ipp/print?passwd=***&pwd=***&secret=***&token=***&auth=***&api_key=***&apikey=***"
+        );
+        assert_eq!(
+            redact_uri("ipp://printer.local/ipp/print?TOKEN=abc+def==&X-Api-Key=xyz&%70assword=123#access_token=fragsec"),
+            "ipp://printer.local/ipp/print?TOKEN=***&X-Api-Key=***&%70assword=***#access_token=***"
+        );
+        assert_eq!(
+            redact_uri("ipp://printer.local/ipp/print?waitjob=false;secret=s1;copies=2"),
+            "ipp://printer.local/ipp/print?waitjob=false;secret=***;copies=2"
+        );
+
+        // Conservative fallback on unparseable URIs.
+        for (input, forbidden) in [
+            ("ipp://alice:s3cr3t", "s3cr3t"),
+            ("ipp://:s3cr3t", "s3cr3t"),
+            ("ipp://bad host/ipp/print?password=s3cr3t", "s3cr3t"),
+            ("ipp://alice:s3cr3t@host/p\r\nX: 1", "s3cr3t"),
+            ("ipp://alice:s3cr3t@:631/ipp/print", "s3cr3t"),
+            ("ipp://alice:s3cr3t@[bad", "s3cr3t"),
+            ("://alice:s3cr3t@host/p", "s3cr3t"),
+            ("1bad://alice:s3cr3t@host/p", "s3cr3t"),
+            ("ipp:alice:s3cr3t", "s3cr3t"),
+            ("alice:s3cr3t@host/p", "s3cr3t"),
+            ("alice:s3cr3t", "s3cr3t"),
+            ("password=s3cr3t", "s3cr3t"),
+        ] {
+            let out = redact_uri(input);
+            assert!(
+                !out.contains(forbidden),
+                "secret leaked for {input:?} -> {out:?}"
+            );
+        }
+        assert_eq!(redact_uri(""), "");
+        assert_eq!(redact_uri("ipp://"), "ipp://");
+        assert_eq!(
+            redact_uri("ipp://alice:s3cr3t@printer.local/foo@["),
+            "ipp://***@printer.local/foo@["
+        );
+        assert_eq!(redact_uri("ipp://alice:s3cr3t"), "ipp://<redacted>");
+        assert_eq!(redact_uri("alice:s3cr3t@host/p"), "***@host/p");
     }
 
     #[test]

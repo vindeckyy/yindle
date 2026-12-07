@@ -19,7 +19,7 @@ Clone the repository and run the automated isolated smoke test on `127.0.0.1:863
 
 ## 2. Docker & Docker Compose (Zero Host Install)
 
-Multi-arch container images (`linux/amd64`, `linux/arm64`) are published to GHCR with OCI SBOM and SLSA provenance attestations and run as non-root `lp` (`631:631`) with `ca-certificates` and a built-in `/healthz` `HEALTHCHECK`.
+Multi-arch container images (`linux/amd64`, `linux/arm64`) are published to GHCR with OCI SBOM and SLSA provenance attestations, run `cupsd` as UID `0` with `ca-certificates` and a built-in `/healthz` `HEALTHCHECK`, and drop filter/backend children to unprivileged `lp` (`631:631`) via `cups-exec` so `/etc/cups/ssl` (`0700 root:root`) and `printers.conf` (`0640 root:root`) remain isolated from filters.
 
 ### Docker Compose (Recommended — Hardened & Loopback-Only on `:8631`)
 
@@ -30,7 +30,7 @@ docker compose up --build -d
 INSTALL_CUPS_FILTERS=true docker compose up --build -d
 ```
 
-The shipped `docker-compose.yml` binds `127.0.0.1:8631:631`, uses `read_only: true`, `no-new-privileges:true`, `cap_drop: [ALL]` + `NET_BIND_SERVICE`, `net.ipv4.ip_unprivileged_port_start: 631`, and persistent volumes for `/etc/cups`, `/var/spool/cups`, `/var/log/cups`, and `/var/cache/cups`.
+The shipped `docker-compose.yml` binds `127.0.0.1:8631:631`, uses `read_only: true`, `no-new-privileges:true`, `cap_drop: [ALL]` + the minimal capabilities required by `cupsd` and `cups-exec` (`NET_BIND_SERVICE`, `SETUID`, `SETGID`, `DAC_OVERRIDE`, `DAC_READ_SEARCH`, `CHOWN`, `FOWNER`, `KILL`), and persistent volumes for `/etc/cups`, `/var/spool/cups`, `/var/log/cups`, and `/var/cache/cups`.
 
 ### Standalone `docker run`
 
@@ -39,10 +39,12 @@ docker run -d --name yindle \
   -p 127.0.0.1:8631:631 \
   --read-only \
   --security-opt no-new-privileges:true \
-  --cap-drop ALL --cap-add NET_BIND_SERVICE \
-  --sysctl net.ipv4.ip_unprivileged_port_start=631 \
-  --tmpfs /run/cups:uid=631,gid=631,mode=0755 \
-  --tmpfs /tmp:uid=631,gid=631,mode=1777 \
+  --cap-drop ALL \
+  --cap-add NET_BIND_SERVICE --cap-add SETUID --cap-add SETGID \
+  --cap-add DAC_OVERRIDE --cap-add DAC_READ_SEARCH \
+  --cap-add CHOWN --cap-add FOWNER --cap-add KILL \
+  --tmpfs /run/cups:uid=0,gid=631,mode=0755 \
+  --tmpfs /tmp:uid=0,gid=0,mode=1777 \
   -v cups-etc:/etc/cups \
   -v cups-spool:/var/spool/cups \
   -v cups-log:/var/log/cups \
@@ -156,7 +158,7 @@ Runs in user space on port `8631` under the Homebrew prefix so it coexists clean
 
 ## 6. Building & Installing from Source
 
-Requires Rust `1.88+` (MSRV), `cc`, `cmake` (for `aws-lc-sys` / `ring`), and `make`:
+Requires Rust `1.88+` (MSRV), `cc`, `cmake` (for `aws-lc-sys`), and `make`:
 
 ```sh
 cargo build --workspace --release --locked

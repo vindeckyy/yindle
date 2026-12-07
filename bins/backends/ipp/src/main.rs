@@ -21,6 +21,7 @@ use std::time::Duration;
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
 const MAX_TRAILER_LINES: usize = 64;
+const MAX_INTERIM_RESPONSES: usize = 8;
 const STREAM_BUF_SIZE: usize = 16 * 1024;
 const MAX_PAGE_EVENTS_PER_UPDATE: u32 = 64;
 
@@ -35,6 +36,7 @@ struct Config {
     content_type: Option<String>,
     final_content_type: Option<String>,
     auth_env: Option<(String, String)>,
+    allow_cleartext_auth: bool,
 }
 
 impl Config {
@@ -51,6 +53,9 @@ impl Config {
             (Some(u), Some(p)) if !u.is_empty() => Some((u, p)),
             _ => None,
         };
+        let allow_cleartext_auth =
+            bc::parse_env_bool(env::var("CUPS_IPP_ALLOW_CLEARTEXT_AUTH").ok().as_deref())
+                .unwrap_or(false);
         Self {
             ssrf: SsrfPolicy::from_env(),
             connect_timeout: Duration::from_secs(30),
@@ -61,6 +66,7 @@ impl Config {
             content_type: env::var("CONTENT_TYPE").ok(),
             final_content_type: env::var("FINAL_CONTENT_TYPE").ok(),
             auth_env,
+            allow_cleartext_auth,
         }
     }
 }
@@ -144,9 +150,10 @@ fn base64_encode(input: &[u8]) -> String {
     out
 }
 
-/// Build TLS client config using native OS roots plus an optional explicit CA
-/// bundle file (`CUPS_CA_BUNDLE` / `SSL_CERT_FILE`). Never blindly trusts
-/// arbitrary files in `$CUPS_SERVERROOT/ssl`.
+/// Build TLS client config using native OS roots plus an optional additive
+/// explicit CA bundle file (`CUPS_CA_BUNDLE` / `SSL_CERT_FILE`). Never blindly
+/// trusts arbitrary files in `$CUPS_SERVERROOT/ssl`; falls back to native roots
+/// with a warning if the bundle file cannot be read.
 fn tls_config(ca_bundle: Option<&PathBuf>) -> rustls::ClientConfig {
     let mut roots = rustls::RootCertStore::empty();
     let native = rustls_native_certs::load_native_certs();
@@ -202,6 +209,32 @@ fn open_body_source(inv: &bc::Invocation) -> io::Result<BodySource<'static>> {
     }
 }
 
+/// Resolve Basic credentials for `target`, failing closed on cleartext
+/// `ipp://`/`http://` unless `cfg.allow_cleartext_auth` is explicitly enabled.
+fn resolve_auth<'a>(
+    target: &'a Target,
+    cfg: &'a Config,
+    warn_cleartext: bool,
+) -> Result<Option<&'a (String, String)>, i32> {
+    let auth = target.credentials.as_ref().or(cfg.auth_env.as_ref());
+    if auth.is_some() && !target.tls {
+        if !cfg.allow_cleartext_auth {
+            bc::error(format_args!(
+                "ipp: refusing to send Basic credentials over cleartext {} (use ipps:// or https://, or set CUPS_IPP_ALLOW_CLEARTEXT_AUTH=yes)",
+                target.printer_uri
+            ));
+            return Err(bc::code::FAILED);
+        }
+        if warn_cleartext {
+            bc::warn(format_args!(
+                "ipp: sending Basic credentials over cleartext {} (CUPS_IPP_ALLOW_CLEARTEXT_AUTH enabled)",
+                target.printer_uri
+            ));
+        }
+    }
+    Ok(auth)
+}
+
 /// Send an HTTP/1.1 POST carrying `ipp_bytes` followed by `body` (streamed) and
 /// decode the bounded HTTP response (supporting `100 Continue`, `Content-Length`,
 /// and `Transfer-Encoding: chunked`).
@@ -209,9 +242,17 @@ fn http_round_trip(
     stream: &mut (impl Read + Write),
     target: &Target,
     auth: Option<&(String, String)>,
+    allow_cleartext_auth: bool,
     ipp_bytes: &[u8],
     body: BodySource<'_>,
 ) -> Result<(u16, Vec<u8>), i32> {
+    if auth.is_some() && !target.tls && !allow_cleartext_auth {
+        bc::error(format_args!(
+            "ipp: refusing to send Basic credentials over cleartext {} (use ipps:// or https://, or set CUPS_IPP_ALLOW_CLEARTEXT_AUTH=yes)",
+            target.printer_uri
+        ));
+        return Err(bc::code::FAILED);
+    }
     let host_hdr = bc::format_host_port(&target.host, target.port);
     let auth_hdr = auth.map(|(u, p)| {
         let b64 = base64_encode(format!("{u}:{p}").as_bytes());
@@ -338,10 +379,18 @@ fn write_chunk(writer: &mut impl Write, data: &[u8]) -> Result<(), i32> {
 /// Read an HTTP/1.x response with bounded header/body sizes and chunked decoding.
 fn read_http_response(stream: &mut impl Read) -> Result<(u16, Vec<u8>), i32> {
     let mut reader = BufReader::new(stream);
+    let mut interim_responses = 0usize;
     let (status, is_chunked, content_length) = loop {
         let (status, headers) = read_header_block(&mut reader)?;
-        // Skip interim 1xx (e.g. `100 Continue`) responses.
+        // Skip interim 1xx (e.g. `100 Continue`) responses, bounded to prevent endless loops.
         if (100..200).contains(&status) {
+            interim_responses += 1;
+            if interim_responses > MAX_INTERIM_RESPONSES {
+                bc::error(format_args!(
+                    "ipp: too many HTTP 1xx interim responses (>{MAX_INTERIM_RESPONSES})"
+                ));
+                return Err(bc::code::FAILED);
+            }
             continue;
         }
         let mut is_chunked = false;
@@ -395,14 +444,11 @@ fn read_bounded_line(reader: &mut impl BufRead, budget: &mut usize) -> Result<St
         }
         let available = match reader.fill_buf() {
             Ok([]) => {
-                if line.is_empty() {
-                    bc::error(format_args!("ipp: unexpected EOF reading HTTP headers"));
-                    return Err(bc::code::RETRY);
-                }
-                break;
+                bc::error(format_args!("ipp: unexpected EOF reading HTTP headers"));
+                return Err(bc::code::RETRY);
             }
             Ok(b) => b,
-            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof && !line.is_empty() => break,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => {
                 bc::error(format_args!("ipp: read HTTP header failed: {e}"));
                 return Err(bc::code::RETRY);
@@ -532,7 +578,6 @@ fn read_to_eof_bounded(reader: &mut impl Read) -> Result<Vec<u8>, i32> {
                 }
                 out.extend_from_slice(&buf[..n]);
             }
-            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
             Err(e) => {
                 bc::error(format_args!("ipp: read response failed: {e}"));
@@ -606,8 +651,8 @@ fn ipp_send(
     msg: &IppMessage,
     body: BodySource<'_>,
 ) -> Result<IppMessage, i32> {
+    let auth = resolve_auth(target, cfg, false)?;
     let ipp_bytes = ipp_codec::encode(msg).map_err(|_| bc::code::FAILED)?;
-    let auth = target.credentials.as_ref().or(cfg.auth_env.as_ref());
 
     bc::state("+connecting-to-device");
     let (mut tcp, _addr) =
@@ -651,9 +696,23 @@ fn ipp_send(
             }
         };
         let mut tls_stream = rustls::Stream::new(&mut conn, &mut tcp);
-        http_round_trip(&mut tls_stream, target, auth, &ipp_bytes, body)?
+        http_round_trip(
+            &mut tls_stream,
+            target,
+            auth,
+            cfg.allow_cleartext_auth,
+            &ipp_bytes,
+            body,
+        )?
     } else {
-        http_round_trip(&mut tcp, target, auth, &ipp_bytes, body)?
+        http_round_trip(
+            &mut tcp,
+            target,
+            auth,
+            cfg.allow_cleartext_auth,
+            &ipp_bytes,
+            body,
+        )?
     };
 
     if !(200..300).contains(&http_status) {
@@ -1059,6 +1118,9 @@ fn print_with_config(inv: &bc::Invocation, cfg: &Config) -> i32 {
         bc::error(format_args!("ipp: bad device-uri {redacted}"));
         return bc::code::FAILED;
     };
+    if let Err(code) = resolve_auth(&target, cfg, true) {
+        return code;
+    }
     let body = match open_body_source(inv) {
         Ok(b) => b,
         Err(e) => {
@@ -1128,6 +1190,7 @@ mod tests {
             content_type: Some("application/pdf".into()),
             final_content_type: Some("application/vnd.cups-raw".into()),
             auth_env: None,
+            allow_cleartext_auth: false,
         }
     }
 
@@ -1322,16 +1385,55 @@ mod tests {
         }
     }
 
+    fn tls_accept_and_read(
+        listener: &TcpListener,
+        srv_cfg: &Arc<rustls::ServerConfig>,
+    ) -> (
+        std::net::TcpStream,
+        rustls::ServerConnection,
+        String,
+        Vec<u8>,
+    ) {
+        let (mut tcp, _) = listener.accept().unwrap();
+        let mut conn = rustls::ServerConnection::new(Arc::clone(srv_cfg)).unwrap();
+        let (hdrs, body) = {
+            let mut tls = rustls::Stream::new(&mut conn, &mut tcp);
+            read_http_request(&mut tls)
+        };
+        (tcp, conn, hdrs, body)
+    }
+
+    fn tls_send_and_close(
+        tcp: &mut std::net::TcpStream,
+        conn: &mut rustls::ServerConnection,
+        chunks: &[&[u8]],
+    ) {
+        {
+            let mut tls = rustls::Stream::new(conn, tcp);
+            for chunk in chunks {
+                tls.write_all(chunk).unwrap();
+            }
+            tls.flush().unwrap();
+        }
+        conn.send_close_notify();
+        let _ = conn.complete_io(tcp);
+    }
+
     #[test]
     fn print_job_file_stream_chunked_reply_and_polling_complete() {
+        let dir = env::temp_dir().join(format!("pw-ipp-test-{}", std::process::id()));
+        let ssl_dir = dir.join("ssl");
+        std::fs::create_dir_all(&ssl_dir).unwrap();
+        let identity = cups_tls::load_or_create(&ssl_dir, "127.0.0.1").unwrap();
+        let srv_cfg = identity.server_config();
+
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
 
         let srv = thread::spawn(move || {
-            // 1. Print-Job request -> chunked response with job-id=55, state=processing(5).
-            let (mut s1, _) = listener.accept().unwrap();
-            let (hdrs1, body1) = read_http_request(&mut s1);
-            assert!(hdrs1.contains("Authorization: Basic "));
+            // 1. Print-Job request over TLS -> chunked response with job-id=55, state=processing(5).
+            let (mut tcp1, mut conn1, hdrs1, body1) = tls_accept_and_read(&listener, &srv_cfg);
+            assert!(hdrs1.contains("Authorization: Basic YWxpY2U6cHc="));
             let (req1, doc_off) = ipp_codec::decode(&body1).unwrap();
             assert_eq!(req1.code, ops::op::PRINT_JOB);
             assert_eq!(&body1[doc_off..], b"%PDF-1.7 test document");
@@ -1356,23 +1458,22 @@ mod tests {
                 "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n",
                 r1.len()
             );
-            s1.write_all(resp1.as_bytes()).unwrap();
-            s1.write_all(&r1).unwrap();
-            s1.write_all(b"\r\n0\r\n\r\n").unwrap();
+            tls_send_and_close(
+                &mut tcp1,
+                &mut conn1,
+                &[resp1.as_bytes(), &r1, b"\r\n0\r\n\r\n"],
+            );
 
-            // 2. First poll -> processing with 1 page + media-low reason.
-            let (mut s2, _) = listener.accept().unwrap();
-            let (_, body2) = read_http_request(&mut s2);
+            // 2. First poll over TLS -> processing with 1 page + media-low reason.
+            let (mut tcp2, mut conn2, _, body2) = tls_accept_and_read(&listener, &srv_cfg);
             let (req2, _) = ipp_codec::decode(&body2).unwrap();
             assert_eq!(req2.code, ops::op::GET_JOB_ATTRIBUTES);
             let r2 = ipp_reply(ops::status::OK, Some(55), Some(5), Some(1), &["media-low"]);
             let resp2 = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", r2.len());
-            s2.write_all(resp2.as_bytes()).unwrap();
-            s2.write_all(&r2).unwrap();
+            tls_send_and_close(&mut tcp2, &mut conn2, &[resp2.as_bytes(), &r2]);
 
-            // 3. Second poll -> completed(9) with 2 pages.
-            let (mut s3, _) = listener.accept().unwrap();
-            let (_, _) = read_http_request(&mut s3);
+            // 3. Second poll over TLS -> completed(9) with 2 pages.
+            let (mut tcp3, mut conn3, _, _) = tls_accept_and_read(&listener, &srv_cfg);
             let r3 = ipp_reply(
                 ops::status::OK,
                 Some(55),
@@ -1381,15 +1482,14 @@ mod tests {
                 &["job-completed-successfully"],
             );
             let resp3 = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", r3.len());
-            s3.write_all(resp3.as_bytes()).unwrap();
-            s3.write_all(&r3).unwrap();
+            tls_send_and_close(&mut tcp3, &mut conn3, &[resp3.as_bytes(), &r3]);
         });
 
-        let dir = env::temp_dir().join(format!("pw-ipp-test-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
         let doc = dir.join("doc.pdf");
         std::fs::write(&doc, b"%PDF-1.7 test document").unwrap();
 
+        let mut cfg = test_config();
+        cfg.ca_bundle = Some(ssl_dir.join("server.crt"));
         let inv = bc::Invocation {
             job_id: 10,
             user: "alice".into(),
@@ -1399,9 +1499,9 @@ mod tests {
                 "sides=two-sided-long-edge orientation-requested=3 job-priority=50 page-ranges=1-2"
                     .into(),
             file: Some(doc.to_string_lossy().into_owned()),
-            device_uri: format!("http://alice:pw@127.0.0.1:{port}/ipp/print"),
+            device_uri: format!("ipps://alice:pw@127.0.0.1:{port}/ipp/print"),
         };
-        let rc = print_with_config(&inv, &test_config());
+        let rc = print_with_config(&inv, &cfg);
         assert_eq!(rc, bc::code::OK);
         srv.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
@@ -1694,12 +1794,19 @@ mod tests {
         let tgt = parse_uri("ipp://127.0.0.1:631/ipp/print?waitjob=maybe").unwrap();
         assert!(tgt.wait_job);
         assert_eq!(
-            http_round_trip(&mut FailIo, &tgt, None, b"ipp", BodySource::Empty),
+            http_round_trip(&mut FailIo, &tgt, None, false, b"ipp", BodySource::Empty),
             Err(bc::code::RETRY_CURRENT)
         );
         let f_err = File::open(&doc).unwrap();
         assert_eq!(
-            http_round_trip(&mut FailIo, &tgt, None, b"ipp", BodySource::File(f_err, 5)),
+            http_round_trip(
+                &mut FailIo,
+                &tgt,
+                None,
+                false,
+                b"ipp",
+                BodySource::File(f_err, 5)
+            ),
             Err(bc::code::RETRY_CURRENT)
         );
         let cur_s = Cursor::new(b"abc".to_vec());
@@ -1708,6 +1815,7 @@ mod tests {
                 &mut FailIo,
                 &tgt,
                 None,
+                false,
                 b"ipp",
                 BodySource::Stream(Box::new(cur_s))
             ),
@@ -1719,6 +1827,7 @@ mod tests {
                 &mut sink_rw,
                 &tgt,
                 None,
+                false,
                 b"ipp",
                 BodySource::Stream(Box::new(FailIo))
             ),
@@ -1865,5 +1974,284 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cleartext_basic_auth_refused_unless_explicitly_opted_in() {
+        let dir = env::temp_dir().join(format!("pw-ipp-l8-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let doc = dir.join("doc.txt");
+        std::fs::write(&doc, b"hello").unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+
+        let default_cfg = test_config();
+        assert!(!default_cfg.allow_cleartext_auth);
+
+        // Cleartext `ipp://`, `http://`, user-only `ipp://alice@`, and `auth_env` must all fail closed before connecting.
+        for (uri, auth_env) in [
+            (
+                format!("ipp://alice:pw@127.0.0.1:{port}/ipp/print?waitjob=false"),
+                None,
+            ),
+            (
+                format!("http://alice:pw@127.0.0.1:{port}/ipp/print?waitjob=false"),
+                None,
+            ),
+            (
+                format!("ipp://alice@127.0.0.1:{port}/ipp/print?waitjob=false"),
+                None,
+            ),
+            (
+                format!("ipp://127.0.0.1:{port}/ipp/print?waitjob=false"),
+                Some(("alice".into(), "pw".into())),
+            ),
+        ] {
+            let mut cfg = test_config();
+            cfg.auth_env = auth_env;
+            let inv = bc::Invocation {
+                job_id: 1,
+                user: "alice".into(),
+                title: "t".into(),
+                copies: 1,
+                options: String::new(),
+                file: Some(doc.to_string_lossy().into_owned()),
+                device_uri: uri.clone(),
+            };
+            assert_eq!(
+                print_with_config(&inv, &cfg),
+                bc::code::FAILED,
+                "must fail for {uri}"
+            );
+            let target = parse_uri(&uri).unwrap();
+            let req = build_get_job_attributes(&target, 1, "alice");
+            assert_eq!(
+                ipp_send(&target, &cfg, &req, BodySource::Empty).unwrap_err(),
+                bc::code::FAILED
+            );
+        }
+
+        // Direct `http_round_trip` defense-in-depth refuses to write Authorization over !target.tls.
+        let tgt_clear = parse_uri(&format!("http://alice:pw@127.0.0.1:{port}/ipp/print")).unwrap();
+        let creds = ("alice".to_string(), "pw".to_string());
+        let mut sink = Cursor::new(Vec::<u8>::new());
+        assert_eq!(
+            http_round_trip(
+                &mut sink,
+                &tgt_clear,
+                Some(&creds),
+                false,
+                b"ipp",
+                BodySource::Empty
+            ),
+            Err(bc::code::FAILED)
+        );
+        assert_eq!(sink.into_inner(), [] as [u8; 0]);
+
+        // Confirm no TCP connection was attempted for any of the refused cleartext calls.
+        assert!(listener.accept().is_err());
+
+        // Explicit opt-in sends Authorization: Basic over cleartext http:// when configured.
+        listener.set_nonblocking(false).unwrap();
+        let srv = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let (hdrs, _) = read_http_request(&mut s);
+            assert!(hdrs.contains("Authorization: Basic YWxpY2U6cHc="));
+            let ok = ipp_reply(ops::status::OK, Some(12), Some(9), Some(1), &[]);
+            let resp = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", ok.len());
+            s.write_all(resp.as_bytes()).unwrap();
+            s.write_all(&ok).unwrap();
+        });
+        let mut opt_in_cfg = test_config();
+        opt_in_cfg.allow_cleartext_auth = true;
+        let inv_opt = bc::Invocation {
+            job_id: 2,
+            user: "alice".into(),
+            title: "t".into(),
+            copies: 1,
+            options: String::new(),
+            file: Some(doc.to_string_lossy().into_owned()),
+            device_uri: format!("http://alice:pw@127.0.0.1:{port}/ipp/print?waitjob=false"),
+        };
+        assert_eq!(print_with_config(&inv_opt, &opt_in_cfg), bc::code::OK);
+        srv.join().unwrap();
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct TruncatingReader {
+        chunks: Vec<io::Result<Vec<u8>>>,
+        idx: usize,
+        off: usize,
+    }
+
+    impl Read for TruncatingReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            while self.idx < self.chunks.len() {
+                match &self.chunks[self.idx] {
+                    Ok(data) => {
+                        if self.off < data.len() {
+                            let n = (data.len() - self.off).min(buf.len());
+                            buf[..n].copy_from_slice(&data[self.off..self.off + n]);
+                            self.off += n;
+                            if self.off == data.len() {
+                                self.idx += 1;
+                                self.off = 0;
+                            }
+                            return Ok(n);
+                        }
+                        self.idx += 1;
+                        self.off = 0;
+                    }
+                    Err(e) => {
+                        let kind = e.kind();
+                        let msg = e.to_string();
+                        self.idx += 1;
+                        return Err(io::Error::new(kind, msg));
+                    }
+                }
+            }
+            Ok(0)
+        }
+    }
+
+    #[test]
+    fn tls_unexpected_eof_treated_as_retry_not_clean_eof() {
+        // 1. Unit tests on read_to_eof_bounded and read_http_response with UnexpectedEof vs Ok(0).
+        let mut body_trunc = TruncatingReader {
+            chunks: vec![
+                Ok(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\npartial".to_vec()),
+                Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "missing close_notify",
+                )),
+            ],
+            idx: 0,
+            off: 0,
+        };
+        assert_eq!(read_http_response(&mut body_trunc), Err(bc::code::RETRY));
+
+        let mut hdr_trunc = TruncatingReader {
+            chunks: vec![
+                Ok(b"HTTP/1.1 200 OK".to_vec()),
+                Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "truncated header line",
+                )),
+            ],
+            idx: 0,
+            off: 0,
+        };
+        assert_eq!(read_http_response(&mut hdr_trunc), Err(bc::code::RETRY));
+
+        let mut clean_eof = TruncatingReader {
+            chunks: vec![Ok(
+                b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nok".to_vec()
+            )],
+            idx: 0,
+            off: 0,
+        };
+        assert_eq!(
+            read_http_response(&mut clean_eof),
+            Ok((200, b"ok".to_vec()))
+        );
+
+        let mut eof_direct = TruncatingReader {
+            chunks: vec![
+                Ok(b"abc".to_vec()),
+                Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "missing close_notify",
+                )),
+            ],
+            idx: 0,
+            off: 0,
+        };
+        assert_eq!(read_to_eof_bounded(&mut eof_direct), Err(bc::code::RETRY));
+
+        // 2. End-to-end TLS server test: drop without close_notify -> RETRY; with close_notify -> OK.
+        let dir = env::temp_dir().join(format!("pw-ipp-l11-{}", std::process::id()));
+        let ssl_dir = dir.join("ssl");
+        std::fs::create_dir_all(&ssl_dir).unwrap();
+        let identity = cups_tls::load_or_create(&ssl_dir, "127.0.0.1").unwrap();
+        let srv_cfg = identity.server_config();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let reply_bytes = ipp_reply(ops::status::OK, Some(42), Some(9), Some(1), &[]);
+        let reply_clean = reply_bytes.clone();
+
+        let srv = thread::spawn(move || {
+            // Connection 1: send close-delimited response over TLS, then drop TCP WITHOUT close_notify.
+            let (mut tcp1, _) = listener.accept().unwrap();
+            let mut conn1 = rustls::ServerConnection::new(Arc::clone(&srv_cfg)).unwrap();
+            {
+                let mut tls1 = rustls::Stream::new(&mut conn1, &mut tcp1);
+                let _ = read_http_request(&mut tls1);
+                tls1.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n")
+                    .unwrap();
+                tls1.write_all(&reply_bytes).unwrap();
+                tls1.flush().unwrap();
+            }
+            drop(tcp1);
+
+            // Connection 2: send same close-delimited response WITH proper TLS close_notify.
+            let (mut tcp2, _) = listener.accept().unwrap();
+            let mut conn2 = rustls::ServerConnection::new(srv_cfg).unwrap();
+            {
+                let mut tls2 = rustls::Stream::new(&mut conn2, &mut tcp2);
+                let _ = read_http_request(&mut tls2);
+                tls2.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n")
+                    .unwrap();
+                tls2.write_all(&reply_clean).unwrap();
+                tls2.flush().unwrap();
+            }
+            conn2.send_close_notify();
+            let _ = conn2.complete_io(&mut tcp2);
+        });
+
+        let doc = dir.join("doc.txt");
+        std::fs::write(&doc, b"hello").unwrap();
+        let mut cfg = test_config();
+        cfg.ca_bundle = Some(ssl_dir.join("server.crt"));
+        let inv = bc::Invocation {
+            job_id: 42,
+            user: "u".into(),
+            title: "t".into(),
+            copies: 1,
+            options: String::new(),
+            file: Some(doc.to_string_lossy().into_owned()),
+            device_uri: format!("ipps://127.0.0.1:{port}/ipp/print?waitjob=false"),
+        };
+        assert_eq!(print_with_config(&inv, &cfg), bc::code::RETRY);
+        assert_eq!(print_with_config(&inv, &cfg), bc::code::OK);
+        srv.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bounded_http_1xx_interim_responses() {
+        let mut ok_wire = Vec::new();
+        for _ in 0..MAX_INTERIM_RESPONSES {
+            ok_wire.extend_from_slice(b"HTTP/1.1 100 Continue\r\n\r\n");
+        }
+        ok_wire.extend_from_slice(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+        assert_eq!(
+            read_http_response(&mut Cursor::new(ok_wire)),
+            Ok((200, b"ok".to_vec()))
+        );
+
+        let mut excess_wire = Vec::new();
+        for i in 0..=MAX_INTERIM_RESPONSES {
+            let code = if i % 2 == 0 { 100 } else { 103 };
+            excess_wire.extend_from_slice(format!("HTTP/1.1 {code} Interim\r\n\r\n").as_bytes());
+        }
+        excess_wire.extend_from_slice(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+        assert_eq!(
+            read_http_response(&mut Cursor::new(excess_wire)),
+            Err(bc::code::FAILED)
+        );
     }
 }

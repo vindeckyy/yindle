@@ -25,20 +25,17 @@ serviceAccount:
 podAnnotations: {}
 podLabels: {}
 
-# Least-privilege non-root pod security context matching Dockerfile UID/GID 631 (lp).
+# Privilege-separated pod security context: cupsd runs as UID 0 with minimal
+# capabilities so cups-exec drops filter/backend privileges to lp (631:631)
+# while /etc/cups/ssl (0700 root:root) and printers.conf (0640 root:root)
+# remain isolated from lp. Do NOT set fsGroup: 631, which would grant group lp
+# access to newly created root-owned config/TLS files on persistent volumes.
 podSecurityContext:
-  runAsNonRoot: true
-  runAsUser: 631
-  runAsGroup: 631
-  fsGroup: 631
-  fsGroupChangePolicy: OnRootMismatch
+  runAsNonRoot: false
+  runAsUser: 0
+  runAsGroup: 0
   seccompProfile:
     type: RuntimeDefault
-  # Safe Kubernetes namespaced sysctl allowing non-root UID 631 to bind TCP/631
-  # while allowPrivilegeEscalation: false strips file capabilities on execve.
-  sysctls:
-    - name: net.ipv4.ip_unprivileged_port_start
-      value: "631"
 
 securityContext:
   allowPrivilegeEscalation: false
@@ -48,6 +45,13 @@ securityContext:
       - ALL
     add:
       - NET_BIND_SERVICE
+      - SETUID
+      - SETGID
+      - DAC_OVERRIDE
+      - DAC_READ_SEARCH
+      - CHOWN
+      - FOWNER
+      - KILL
 
 service:
   type: ClusterIP

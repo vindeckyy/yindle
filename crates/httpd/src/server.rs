@@ -733,6 +733,10 @@ fn parse_request_head(head: &str) -> Result<Request, ServeError> {
         return Err(ServeError::BadRequest("headers not allowed on HTTP/0.9"));
     }
 
+    if headers.count("authorization") > 1 {
+        return Err(ServeError::BadRequest("duplicate Authorization header"));
+    }
+
     let keep_alive = match version {
         HttpVersion::V11 => !headers.connection_has("close"),
         HttpVersion::V10 => {
@@ -743,7 +747,8 @@ fn parse_request_head(head: &str) -> Result<Request, ServeError> {
 
     let wants_tls_upgrade = method == Method::Options
         && uri == "*"
-        && headers.get("upgrade").is_some_and(|v| {
+        && headers.connection_has("upgrade")
+        && headers.get_all("upgrade").any(|v| {
             v.split(',')
                 .any(|tok| tok.trim().to_ascii_lowercase().starts_with("tls/"))
         });
@@ -1314,6 +1319,10 @@ mod tests {
                     "bad chunk size hex",
                     b"POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\nZZ\r\n\r\n",
                 ),
+                (
+                    "duplicate Authorization header",
+                    b"GET / HTTP/1.1\r\nHost: localhost\r\nAuthorization: Basic Zm9vOmJhcg==\r\nAuthorization: Bearer tok\r\n\r\n",
+                ),
             ];
 
             for (label, raw) in smuggling_cases {
@@ -1603,6 +1612,22 @@ mod tests {
             peer.read_to_end(&mut ack).await.unwrap();
             assert_eq!(ack, b"ACK");
             let _ = prefixed.into_inner();
+
+            // 4. I-11: RFC 2817 upgrade requires `Connection: Upgrade` alongside `Upgrade: TLS/1.x`.
+            let without_conn =
+                parse_request_head("OPTIONS * HTTP/1.1\r\nHost: localhost\r\nUpgrade: TLS/1.2")
+                    .unwrap();
+            assert!(!without_conn.wants_tls_upgrade);
+            let with_conn_other = parse_request_head(
+                "OPTIONS * HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\nUpgrade: TLS/1.2",
+            )
+            .unwrap();
+            assert!(!with_conn_other.wants_tls_upgrade);
+            let with_conn_upgrade = parse_request_head(
+                "OPTIONS * HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive, Upgrade\r\nUpgrade: h2c, TLS/1.2",
+            )
+            .unwrap();
+            assert!(with_conn_upgrade.wants_tls_upgrade);
         });
     }
 
@@ -1734,7 +1759,7 @@ mod tests {
         }
         for code in [
             100, 101, 200, 201, 202, 204, 206, 301, 302, 303, 304, 307, 400, 401, 403, 404, 405,
-            408, 411, 413, 414, 417, 426, 431, 500, 501, 502, 503, 505, 418,
+            408, 411, 413, 414, 417, 426, 429, 431, 500, 501, 502, 503, 505, 418,
         ] {
             assert_ne!(reason_phrase(code), "");
         }

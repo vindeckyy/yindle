@@ -14,7 +14,40 @@ use base64::Engine;
 use std::fmt;
 use std::sync::Arc;
 
+/// Zeroize a byte slice in place with compiler barriers to resist dead-store elimination.
+fn zeroize_bytes(buf: &mut [u8]) {
+    buf.fill(0);
+    std::hint::black_box(&mut *buf);
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Zeroize the full allocation (including spare capacity) of a `Vec<u8>`.
+fn zeroize_vec(buf: &mut Vec<u8>) {
+    let cap = buf.capacity();
+    if cap > 0 {
+        buf.resize(cap, 0);
+        zeroize_bytes(buf.as_mut_slice());
+    }
+    buf.clear();
+}
+
+/// Zeroize the backing buffer of a `String` without reallocating.
+fn zeroize_string(s: &mut String) {
+    let mut bytes = std::mem::take(s).into_bytes();
+    zeroize_vec(&mut bytes);
+}
+
+struct ZeroizeGuard(Vec<u8>);
+
+impl Drop for ZeroizeGuard {
+    fn drop(&mut self) {
+        zeroize_vec(&mut self.0);
+    }
+}
+
 /// Decoded HTTP `Authorization` credentials.
+///
+/// Scrubs `secret` in memory when dropped.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Credentials {
     /// Auth scheme: `Basic`, `Bearer`, `Negotiate`, …
@@ -22,8 +55,14 @@ pub struct Credentials {
     /// Username (`Basic`) or empty (`Bearer`/`Negotiate`).
     pub user: String,
     /// Password (`Basic`) or raw token (`Bearer`/`Negotiate`) — always redacted
-    /// in `Debug` output.
+    /// in `Debug` output and zeroized on drop.
     pub secret: String,
+}
+
+impl Drop for Credentials {
+    fn drop(&mut self) {
+        zeroize_string(&mut self.secret);
+    }
 }
 
 impl fmt::Debug for Credentials {
@@ -79,6 +118,19 @@ pub trait TokenVerifier: Send + Sync {
     fn verify_bearer(&self, token: &str) -> Option<VerifiedIdentity>;
 }
 
+/// Expected HTTP authentication scheme policy enforced before credential verification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthSchemePolicy {
+    /// Accept only HTTP `Basic` credentials.
+    BasicOnly,
+    /// Accept only HTTP `Bearer` tokens.
+    BearerOnly,
+    /// Accept `Basic` credentials, or `Bearer` tokens when a [`TokenVerifier`] is attached.
+    Auto,
+    /// Reject all `Authorization` schemes (e.g. unimplemented `Negotiate` or `None`).
+    RejectAll,
+}
+
 /// Configurable authentication engine combining local `Basic` auth (PAM/shadow)
 /// with an optional enterprise [`TokenVerifier`] for `Bearer` tokens.
 #[derive(Clone)]
@@ -125,10 +177,27 @@ impl Authenticator {
         &self.backend
     }
 
+    /// Returns `true` when a [`TokenVerifier`] is configured for `Bearer` auth.
+    #[must_use]
+    pub fn has_token_verifier(&self) -> bool {
+        self.token_verifier.is_some()
+    }
+
     /// Verify `creds` and return `(username, groups)` on success.
     #[must_use]
     pub fn authenticate(&self, creds: &Credentials) -> Option<(String, Vec<String>)> {
         authenticate_with(creds, &self.backend, self.token_verifier.as_deref())
+    }
+
+    /// Verify `creds` while strictly enforcing `policy`, returning `(username, groups)`
+    /// only if the presented scheme is permitted by `policy` and verifies cleanly.
+    #[must_use]
+    pub fn authenticate_for(
+        &self,
+        creds: &Credentials,
+        policy: AuthSchemePolicy,
+    ) -> Option<(String, Vec<String>)> {
+        authenticate_with_policy(creds, &self.backend, self.token_verifier.as_deref(), policy)
     }
 }
 
@@ -142,10 +211,12 @@ pub fn parse(header: &str) -> Option<Credentials> {
         return None;
     }
     if scheme.eq_ignore_ascii_case("basic") {
-        let dec = base64::engine::general_purpose::STANDARD
-            .decode(param)
-            .ok()?;
-        let s = String::from_utf8(dec).ok()?;
+        let dec = ZeroizeGuard(
+            base64::engine::general_purpose::STANDARD
+                .decode(param)
+                .ok()?,
+        );
+        let s = std::str::from_utf8(&dec.0).ok()?;
         let (u, p) = s.split_once(':')?;
         if u.contains('\0') || p.contains('\0') {
             return None;
@@ -241,6 +312,30 @@ pub fn authenticate_with(
     } else {
         None
     }
+}
+
+/// Verify `creds` strictly under `policy`, rejecting any scheme not permitted by
+/// `policy` BEFORE invoking PAM/shadow or the Bearer verifier.
+#[must_use]
+pub fn authenticate_with_policy(
+    creds: &Credentials,
+    backend: &AuthBackend,
+    token_verifier: Option<&dyn TokenVerifier>,
+    policy: AuthSchemePolicy,
+) -> Option<(String, Vec<String>)> {
+    let scheme_allowed = match policy {
+        AuthSchemePolicy::BasicOnly => creds.scheme.eq_ignore_ascii_case("basic"),
+        AuthSchemePolicy::BearerOnly => creds.scheme.eq_ignore_ascii_case("bearer"),
+        AuthSchemePolicy::Auto => {
+            creds.scheme.eq_ignore_ascii_case("basic")
+                || (token_verifier.is_some() && creds.scheme.eq_ignore_ascii_case("bearer"))
+        }
+        AuthSchemePolicy::RejectAll => false,
+    };
+    if !scheme_allowed {
+        return None;
+    }
+    authenticate_with(creds, backend, token_verifier)
 }
 
 /// Verify credentials using the default backend (`PAM` `"cups"` with safe
@@ -539,5 +634,75 @@ mod tests {
         };
         assert!(authenticate(&bad_basic).is_none());
         assert!(authenticate(&good_bearer).is_none());
+    }
+
+    #[test]
+    fn auth_scheme_policy_enforces_effective_scheme_and_zeroization() {
+        let verifier = Arc::new(StaticBearerVerifier {
+            expected_token: "valid-jwt-123".into(),
+            identity: VerifiedIdentity {
+                user: "svc-printer".into(),
+                groups: vec!["lpadmin".into()],
+            },
+        });
+        let auth = Authenticator::new(AuthBackend::ShadowOnly).with_token_verifier(verifier);
+        let auth_no_bearer = Authenticator::new(AuthBackend::ShadowOnly);
+
+        let good_bearer = parse("Bearer valid-jwt-123").unwrap();
+        let basic_creds = Credentials {
+            scheme: "Basic".into(),
+            user: "alice".into(),
+            secret: "pw".into(),
+        };
+        let neg_creds = parse("Negotiate YIIF...").unwrap();
+
+        // BearerOnly accepts Bearer and rejects Basic/Negotiate without PAM/shadow.
+        assert_eq!(
+            auth.authenticate_for(&good_bearer, AuthSchemePolicy::BearerOnly),
+            Some(("svc-printer".into(), vec!["lpadmin".into()]))
+        );
+        assert!(auth
+            .authenticate_for(&basic_creds, AuthSchemePolicy::BearerOnly)
+            .is_none());
+        assert!(auth
+            .authenticate_for(&neg_creds, AuthSchemePolicy::BearerOnly)
+            .is_none());
+
+        // BasicOnly rejects even a valid Bearer token!
+        assert!(auth
+            .authenticate_for(&good_bearer, AuthSchemePolicy::BasicOnly)
+            .is_none());
+
+        // RejectAll rejects every scheme.
+        assert!(auth
+            .authenticate_for(&good_bearer, AuthSchemePolicy::RejectAll)
+            .is_none());
+        assert!(auth
+            .authenticate_for(&basic_creds, AuthSchemePolicy::RejectAll)
+            .is_none());
+
+        // Auto accepts Bearer only when a verifier is attached.
+        assert!(auth.has_token_verifier());
+        assert!(!auth_no_bearer.has_token_verifier());
+        assert!(auth
+            .authenticate_for(&good_bearer, AuthSchemePolicy::Auto)
+            .is_some());
+        assert!(auth_no_bearer
+            .authenticate_for(&good_bearer, AuthSchemePolicy::Auto)
+            .is_none());
+
+        // Zeroization helpers scrub buffers cleanly.
+        let mut raw = Vec::with_capacity(32);
+        raw.extend_from_slice(b"top-secret");
+        zeroize_vec(&mut raw);
+        assert_eq!(raw, [] as [u8; 0]);
+
+        let mut slice = *b"alice:s3cr3t";
+        zeroize_bytes(&mut slice);
+        assert_eq!(slice, [0u8; 12]);
+
+        let mut secret_str = String::from("hunter2");
+        zeroize_string(&mut secret_str);
+        assert_eq!(secret_str, "");
     }
 }

@@ -29,6 +29,9 @@ pub struct Location {
     pub names: Vec<String>,
     /// `Encryption` level required.
     pub encryption: Encryption,
+    /// Whether `Encryption` was explicitly configured on this block (used to apply
+    /// final `DefaultEncryption` uniformly regardless of directive order).
+    pub explicit_encryption: bool,
     /// `Satisfy` mode.
     pub satisfy: Satisfy,
 }
@@ -47,6 +50,7 @@ impl Location {
             auth_level: AuthLevel::Anon,
             names: Vec::new(),
             encryption: Encryption::default(),
+            explicit_encryption: false,
             satisfy: Satisfy::default(),
         }
     }
@@ -109,14 +113,18 @@ pub fn parse_aaa<D: Diag>(
     if eq(name, "Encryption") {
         if eq(value, "never") {
             loc.encryption = Encryption::Never;
+            loc.explicit_encryption = true;
         } else if eq(value, "always") {
             diags.log(Severity::Error, l, format!(
                 "Encryption value \"{value}\" on line {l} of {filename} is invalid in this context. Using \"required\" instead."));
             loc.encryption = Encryption::Required;
+            loc.explicit_encryption = true;
         } else if eq(value, "required") {
             loc.encryption = Encryption::Required;
+            loc.explicit_encryption = true;
         } else if eq(value, "ifrequested") {
             loc.encryption = Encryption::IfRequested;
+            loc.explicit_encryption = true;
         } else {
             diags.log(
                 Severity::Error,

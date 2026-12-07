@@ -627,11 +627,14 @@ fn stored_attrs(p: &Printer, ctx: &Ctx, ppd_caps: Option<&PpdCapabilities>) -> V
         tags::MIMETYPE,
         Value::MimeMediaType("application/octet-stream".into()),
     );
+    // Redact embedded userinfo/query credentials unconditionally, matching
+    // `web.rs` and upstream CUPS `sanitized_device_uri`.
+    let redacted_uri = printer::redact_device_uri(&p.device_uri);
     add1(
         &mut v,
         "device-uri",
         tags::URI,
-        Value::Uri(p.device_uri.as_str().into()),
+        Value::Uri(redacted_uri.into()),
     );
 
     let devid = p
@@ -686,8 +689,8 @@ fn stored_attrs(p: &Printer, ctx: &Ctx, ppd_caps: Option<&PpdCapabilities>) -> V
                 .as_deref()
                 .unwrap_or_else(|| {
                     p.device_uri
-                        .split("://")
-                        .next()
+                        .split_once(':')
+                        .map(|(scheme, _)| scheme)
                         .filter(|s| !s.is_empty())
                         .unwrap_or("Unknown")
                 })
