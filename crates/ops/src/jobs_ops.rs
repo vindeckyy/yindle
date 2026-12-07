@@ -221,12 +221,54 @@ fn sniff(mime: &mime_db::MimeDb, path: &std::path::Path, declared: &str) -> Stri
         .map_or_else(|| declared.into(), mime_db::Type::name)
 }
 
-/// Extract job-template options into `BTreeMap<String, String>` for persistence
-/// and filter `argv[5]` forwarding.
+/// Allowlist of job-template attributes promoted into `job.options`
+/// (forwarded to filters/backends via `argv[5]`). Strictly excludes unknown
+/// attributes, credential/auth fields (`job-password`, `auth-info`), request
+/// directives (`ipp-attribute-fidelity`), and fields already passed out-of-band
+/// (`job-name`).
+const JOB_OPTION_ALLOWLIST: &[&str] = &[
+    "copies",
+    "finishings",
+    "job-hold-until",
+    "job-priority",
+    "job-sheets",
+    "media",
+    "multiple-document-handling",
+    "number-up",
+    "orientation-requested",
+    "output-bin",
+    "print-color-mode",
+    "print-quality",
+    "print-scaling",
+    "proof-print",
+    "sides",
+];
+
+/// True when a JOB-group attribute is supported and safe to persist in `job.attrs`.
+fn is_supported_persisted_job_attr(name: &str) -> bool {
+    name != "ipp-attribute-fidelity" && SETTABLE_JOB_ATTRS.contains(&name)
+}
+
+/// Collect JOB-group attributes from `req`, keeping only supported attributes.
+fn collect_supported_job_attrs(req: &IppMessage) -> Vec<Attribute> {
+    req.groups
+        .iter()
+        .filter(|g| g.tag == tags::JOB)
+        .flat_map(|g| g.attributes.iter())
+        .filter(|a| is_supported_persisted_job_attr(a.name.as_str().as_ref()))
+        .cloned()
+        .collect()
+}
+
+/// Extract allowlisted job-template options into `BTreeMap<String, String>`
+/// for persistence and filter `argv[5]` forwarding.
 fn extract_job_options(attrs: &[Attribute]) -> std::collections::BTreeMap<String, String> {
     let mut opts = std::collections::BTreeMap::new();
     for a in attrs {
         let name = a.name.as_str();
+        if !JOB_OPTION_ALLOWLIST.contains(&name.as_ref()) {
+            continue;
+        }
         if let Some(t) = a.text() {
             opts.insert(name.into_owned(), t.into_owned());
         } else if let Some(i) = a.int() {
@@ -909,12 +951,7 @@ fn submit_document(
         }
     };
 
-    let job_group_attrs: Vec<Attribute> = req
-        .groups
-        .iter()
-        .find(|g| g.tag == tags::JOB)
-        .map(|g| g.attributes.clone())
-        .unwrap_or_default();
+    let job_group_attrs = collect_supported_job_attrs(req);
 
     let copies = job_group_attrs
         .iter()
@@ -1075,12 +1112,7 @@ pub fn create_job(
         }
     };
 
-    let job_group_attrs: Vec<Attribute> = req
-        .groups
-        .iter()
-        .find(|g| g.tag == tags::JOB)
-        .map(|g| g.attributes.clone())
-        .unwrap_or_default();
+    let job_group_attrs = collect_supported_job_attrs(req);
 
     let copies = job_group_attrs
         .iter()
@@ -2354,22 +2386,23 @@ pub fn resubmit_or_reprocess_job(
         return;
     }
     let user = originating_user(req, ctx);
-    if req.code == op::RESUBMIT_JOB {
-        if let Err((code, msg, unsup)) = validate_job_attrs(req, ctx) {
-            for a in unsup {
-                outcome.response.push(tags::UNSUPPORTED, a);
+    let ignored = if req.code == op::RESUBMIT_JOB {
+        match validate_job_attrs(req, ctx) {
+            Ok(u) => u,
+            Err((code, msg, unsup)) => {
+                for a in unsup {
+                    outcome.response.push(tags::UNSUPPORTED, a);
+                }
+                send_status(&mut outcome.response, code, msg);
+                return;
             }
-            send_status(&mut outcome.response, code, msg);
-            return;
         }
-    }
+    } else {
+        Vec::new()
+    };
 
     let override_attrs: Vec<Attribute> = if req.code == op::RESUBMIT_JOB {
-        req.groups
-            .iter()
-            .find(|g| g.tag == tags::JOB)
-            .map(|g| g.attributes.clone())
-            .unwrap_or_default()
+        collect_supported_job_attrs(req)
     } else {
         Vec::new()
     };
@@ -2398,8 +2431,18 @@ pub fn resubmit_or_reprocess_job(
         .and_then(attr_int)
         .map_or(src.priority, |v| v.clamp(1, 100) as i32);
     new_job.format.clone_from(&src.format);
-    new_job.attrs.clone_from(&src.attrs);
-    new_job.options.clone_from(&src.options);
+    new_job.attrs = src
+        .attrs
+        .iter()
+        .filter(|a| is_supported_persisted_job_attr(a.name.as_str().as_ref()))
+        .cloned()
+        .collect();
+    new_job.options = src
+        .options
+        .iter()
+        .filter(|(k, _)| JOB_OPTION_ALLOWLIST.contains(&k.as_str()))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
     for a in &override_attrs {
         new_job.attrs.retain(|e| e.name != a.name);
         new_job.attrs.push(a.clone());
@@ -2462,7 +2505,14 @@ pub fn resubmit_or_reprocess_job(
         "allowed",
         format!("source=job/{src_id} dest={dest}"),
     );
-    outcome.response.code = status::OK;
+    if ignored.is_empty() {
+        outcome.response.code = status::OK;
+    } else {
+        for a in ignored {
+            outcome.response.push(tags::UNSUPPORTED, a);
+        }
+        outcome.response.code = status::OK_IGNORED_OR_SUBSTITUTED;
+    }
     add_job_group(
         &mut outcome.response,
         &saved_job,

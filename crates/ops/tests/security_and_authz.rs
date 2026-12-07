@@ -3,8 +3,8 @@
 mod common;
 
 use common::{
-    find_attr_int, ipp_req, with_job_uri, with_op_attr, with_printer_attr, with_printer_uri,
-    with_sub_group, Harness, HookRecorder,
+    find_attr_int, find_attr_text, ipp_req, with_job_attr, with_job_uri, with_op_attr,
+    with_printer_attr, with_printer_uri, with_sub_group, Harness, HookRecorder,
 };
 use cups_config::{
     AuthLevel, AuthType, Encryption, Location, OrderType, Policy, PolicyOp, Satisfy,
@@ -573,4 +573,629 @@ fn job_and_subscription_private_values_enforcement() {
     assert!(dispatch(&job_req, &h.user_ctx("bob"))
         .find(tags::JOB, "job-name")
         .is_some());
+}
+
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+#[test]
+fn device_uri_credentials_redacted_across_all_ipp_responses() {
+    let h = Harness::new("h1-redact-device-uri");
+    let admin = h.admin_ctx();
+
+    // Configure queue with embedded credentials via CUPS-Add-Modify-Printer.
+    let add_req = with_printer_attr(
+        with_printer_uri(
+            ipp_req(op::CUPS_ADD_MODIFY_PRINTER),
+            "ipp://localhost:631/printers/cred_q",
+        ),
+        "device-uri",
+        tags::URI,
+        Value::Uri("ipp://alice:secret@host/ipp/print".into()),
+    );
+    assert_eq!(dispatch(&add_req, &admin).code, status::OK);
+
+    // Raw device-uri must remain stored in Registry for backend execution.
+    assert_eq!(
+        h.registry
+            .read()
+            .unwrap()
+            .find("cred_q")
+            .expect("cred_q added")
+            .device_uri,
+        "ipp://alice:secret@host/ipp/print"
+    );
+
+    // Also add a non-`://` device-uri without make-and-model to ensure
+    // `printer-make-and-model` fallback emits only the scheme (`"custom"`).
+    h.add_printer("custom_q", "custom:other:pw@host/p");
+
+    // Set `cred_q` as default printer and add a class referencing it.
+    let set_def = with_printer_uri(
+        ipp_req(op::CUPS_SET_DEFAULT),
+        "ipp://localhost:631/printers/cred_q",
+    );
+    assert_eq!(dispatch(&set_def, &admin).code, status::OK);
+
+    let mut add_cls = with_printer_uri(
+        ipp_req(op::CUPS_ADD_MODIFY_CLASS),
+        "ipp://localhost:631/classes/cred_cls",
+    );
+    add_cls.push(
+        tags::PRINTER,
+        Attribute::new(
+            "member-uris",
+            tags::URI,
+            vec![Value::Uri("ipp://localhost:631/printers/cred_q".into())],
+        ),
+    );
+    assert_eq!(dispatch(&add_cls, &admin).code, status::OK);
+    // Even if a class struct ever carried a device_uri, Get-Classes /
+    // Get-Printer-Attributes must redact it.
+    h.registry
+        .write()
+        .unwrap()
+        .find_mut("cred_cls")
+        .unwrap()
+        .device_uri = "ipp://alice:secret@host/ipp/print".into();
+
+    let callers = [h.ctx(), h.user_ctx("bob"), h.admin_ctx()];
+
+    for ctx in &callers {
+        // 1. Get-Printer-Attributes (omitted, all, printer-description, device-uri).
+        for ra in [
+            None,
+            Some("all"),
+            Some("printer-description"),
+            Some("device-uri"),
+        ] {
+            for uri in [
+                "ipp://localhost:631/printers/cred_q",
+                "ipp://localhost:631/classes/cred_cls",
+            ] {
+                let mut req = with_printer_uri(ipp_req(op::GET_PRINTER_ATTRIBUTES), uri);
+                if let Some(kw) = ra {
+                    req = with_op_attr(
+                        req,
+                        "requested-attributes",
+                        tags::KEYWORD,
+                        Value::Keyword(kw.into()),
+                    );
+                }
+                let resp = dispatch(&req, ctx);
+                assert_eq!(resp.code, status::OK);
+                assert_eq!(
+                    find_attr_text(&resp, tags::PRINTER, "device-uri").as_deref(),
+                    Some("ipp://***@host/ipp/print")
+                );
+                let wire = ipp_codec::encode(&resp).expect("encode IPP response");
+                assert!(
+                    !contains_bytes(&wire, b"secret") && !contains_bytes(&wire, b"alice"),
+                    "credentials leaked in Get-Printer-Attributes ({ra:?}) for {uri}"
+                );
+            }
+
+            // Also verify `custom_q` printer-make-and-model does not leak path/userinfo.
+            if ra != Some("device-uri") {
+                let req = with_printer_uri(
+                    ipp_req(op::GET_PRINTER_ATTRIBUTES),
+                    "ipp://localhost:631/printers/custom_q",
+                );
+                let resp = dispatch(&req, ctx);
+                assert_eq!(resp.code, status::OK);
+                assert_eq!(
+                    find_attr_text(&resp, tags::PRINTER, "printer-make-and-model").as_deref(),
+                    Some("custom")
+                );
+            }
+        }
+
+        // 2. CUPS-Get-Default.
+        let gdef = dispatch(&ipp_req(op::CUPS_GET_DEFAULT), ctx);
+        assert_eq!(gdef.code, status::OK);
+        assert_eq!(
+            find_attr_text(&gdef, tags::PRINTER, "device-uri").as_deref(),
+            Some("ipp://***@host/ipp/print")
+        );
+        let gdef_wire = ipp_codec::encode(&gdef).expect("encode CUPS-Get-Default");
+        assert!(!contains_bytes(&gdef_wire, b"secret"));
+        assert!(!contains_bytes(&gdef_wire, b"alice"));
+
+        // 3. CUPS-Get-Printers.
+        let gp = dispatch(&ipp_req(op::CUPS_GET_PRINTERS), ctx);
+        assert_eq!(gp.code, status::OK);
+        assert!(gp.groups.iter().any(|g| {
+            g.tag == tags::PRINTER
+                && g.find("printer-name").and_then(Attribute::text).as_deref() == Some("cred_q")
+                && g.find("device-uri").and_then(Attribute::text).as_deref()
+                    == Some("ipp://***@host/ipp/print")
+        }));
+        let printers_wire = ipp_codec::encode(&gp).expect("encode CUPS-Get-Printers");
+        assert!(!contains_bytes(&printers_wire, b"secret"));
+        assert!(!contains_bytes(&printers_wire, b"alice"));
+
+        // 4. CUPS-Get-Classes.
+        let gc = dispatch(&ipp_req(op::CUPS_GET_CLASSES), ctx);
+        assert_eq!(gc.code, status::OK);
+        assert_eq!(
+            find_attr_text(&gc, tags::PRINTER, "device-uri").as_deref(),
+            Some("ipp://***@host/ipp/print")
+        );
+        let classes_wire = ipp_codec::encode(&gc).expect("encode CUPS-Get-Classes");
+        assert!(!contains_bytes(&classes_wire, b"secret"));
+        assert!(!contains_bytes(&classes_wire, b"alice"));
+    }
+}
+
+#[test]
+fn unknown_and_sensitive_job_attrs_filtered_from_job_attrs_and_options() {
+    let h = Harness::new("i15-job-attr-filter");
+    let mut alice = h.user_ctx("alice");
+    alice.document = b"hello world";
+
+    let attach_mixed_job_attrs = |mut req| {
+        req = with_job_attr(req, "copies", tags::INTEGER, Value::Integer(2));
+        req = with_job_attr(
+            req,
+            "sides",
+            tags::KEYWORD,
+            Value::Keyword("two-sided-long-edge".into()),
+        );
+        req = with_job_attr(
+            req,
+            "media",
+            tags::KEYWORD,
+            Value::Keyword("iso_a4_210x297mm".into()),
+        );
+        req = with_job_attr(
+            req,
+            "job-name",
+            tags::NAME,
+            Value::Name("Quarterly Report".into()),
+        );
+        req = with_job_attr(
+            req,
+            "ipp-attribute-fidelity",
+            tags::BOOLEAN,
+            Value::Boolean(false),
+        );
+        // Unknown / sensitive JOB-group attributes that must be ignored and stripped:
+        req = with_job_attr(
+            req,
+            "job-password",
+            tags::TEXT,
+            Value::Text("top-secret-pin".into()),
+        );
+        req = with_job_attr(
+            req,
+            "auth-info",
+            tags::STRING,
+            Value::OctetString(b"secret-pw".to_vec()),
+        );
+        req = with_job_attr(
+            req,
+            "vendor-magic",
+            tags::KEYWORD,
+            Value::Keyword("sparkles".into()),
+        );
+        with_job_attr(
+            req,
+            "x-custom-secret",
+            tags::NAME,
+            Value::Name("hunter2".into()),
+        )
+    };
+
+    let assert_clean_job = |jid: i32| {
+        let jobs = h.jobs.read().unwrap();
+        let job = jobs.get(jid).expect("job exists");
+        assert_eq!(job.copies, 2);
+        assert_eq!(
+            job.options.get("sides").map(String::as_str),
+            Some("two-sided-long-edge")
+        );
+        assert_eq!(
+            job.options.get("media").map(String::as_str),
+            Some("iso_a4_210x297mm")
+        );
+        assert_eq!(job.options.get("copies").map(String::as_str), Some("2"));
+
+        // Neither unknown/sensitive attrs nor protocol flags/job-name reach job.options (`argv[5]`).
+        for forbidden_opt in [
+            "job-password",
+            "auth-info",
+            "vendor-magic",
+            "x-custom-secret",
+            "ipp-attribute-fidelity",
+            "job-name",
+        ] {
+            assert!(
+                !job.options.contains_key(forbidden_opt),
+                "unexpected option {forbidden_opt} in job.options: {:?}",
+                job.options
+            );
+        }
+
+        // Neither unknown/sensitive attrs nor `ipp-attribute-fidelity` persist in `job.attrs`.
+        for forbidden_attr in [
+            "job-password",
+            "auth-info",
+            "vendor-magic",
+            "x-custom-secret",
+            "ipp-attribute-fidelity",
+        ] {
+            assert!(
+                !job.attrs.iter().any(|a| a.name == forbidden_attr),
+                "unexpected attr {forbidden_attr} in job.attrs"
+            );
+        }
+
+        // Verify control file on disk contains none of the sensitive payloads or names.
+        let ctrl_path = job::Job::control_path(&h.request_root, jid);
+        let ctrl_bytes = std::fs::read(&ctrl_path).expect("read control file");
+        for secret in [
+            b"top-secret-pin".as_slice(),
+            b"secret-pw",
+            b"sparkles",
+            b"hunter2",
+            b"job-password",
+            b"auth-info",
+            b"vendor-magic",
+            b"x-custom-secret",
+        ] {
+            assert!(
+                !contains_bytes(&ctrl_bytes, secret),
+                "control file leaked {:?}",
+                String::from_utf8_lossy(secret)
+            );
+        }
+
+        let reloaded = job::Job::load(&ctrl_path).expect("reload control file");
+        assert_eq!(
+            reloaded.options.get("sides").map(String::as_str),
+            Some("two-sided-long-edge")
+        );
+        assert!(!reloaded.options.contains_key("job-password"));
+    };
+
+    // 1. Print-Job (including operation-group `job-password` as in `print-job-password.test`).
+    let pj_req = with_op_attr(
+        attach_mixed_job_attrs(with_printer_uri(
+            ipp_req(op::PRINT_JOB),
+            "ipp://localhost:631/printers/laser1",
+        )),
+        "job-password",
+        tags::STRING,
+        Value::OctetString(b"op-pin-1234".to_vec()),
+    );
+    let pj_resp = dispatch(&pj_req, &alice);
+    assert_eq!(pj_resp.code, status::OK_IGNORED_OR_SUBSTITUTED);
+    assert!(pj_resp.find(tags::UNSUPPORTED, "job-password").is_some());
+    assert!(pj_resp.find(tags::UNSUPPORTED, "auth-info").is_some());
+    let pj_id = find_attr_int(&pj_resp, tags::JOB, "job-id").expect("Print-Job job-id");
+    assert_clean_job(pj_id);
+    let pj_ctrl = std::fs::read(job::Job::control_path(&h.request_root, pj_id)).unwrap();
+    assert!(!contains_bytes(&pj_ctrl, b"op-pin-1234"));
+
+    // 2. Create-Job.
+    let cj_req = attach_mixed_job_attrs(with_printer_uri(
+        ipp_req(op::CREATE_JOB),
+        "ipp://localhost:631/printers/laser1",
+    ));
+    let cj_resp = dispatch(&cj_req, &alice);
+    assert_eq!(cj_resp.code, status::OK_IGNORED_OR_SUBSTITUTED);
+    let cj_id = find_attr_int(&cj_resp, tags::JOB, "job-id").expect("Create-Job job-id");
+    assert_clean_job(cj_id);
+
+    // 3. Resubmit-Job (with unknown override attribute + valid document).
+    let resub_req = attach_mixed_job_attrs(with_job_uri(
+        ipp_req(op::RESUBMIT_JOB),
+        &format!("ipp://localhost:631/jobs/{pj_id}"),
+    ));
+    let resub_resp = dispatch(&resub_req, &alice);
+    assert_eq!(resub_resp.code, status::OK_IGNORED_OR_SUBSTITUTED);
+    assert!(resub_resp.find(tags::UNSUPPORTED, "job-password").is_some());
+    let resub_id = find_attr_int(&resub_resp, tags::JOB, "job-id").expect("Resubmit-Job job-id");
+    assert_clean_job(resub_id);
+
+    // 4. `ipp-attribute-fidelity = true` rejects unknown JOB attributes with no job created.
+    let before_count = h.jobs.read().unwrap().by_id.len();
+    let strict_req = with_op_attr(
+        attach_mixed_job_attrs(with_printer_uri(
+            ipp_req(op::PRINT_JOB),
+            "ipp://localhost:631/printers/laser1",
+        )),
+        "ipp-attribute-fidelity",
+        tags::BOOLEAN,
+        Value::Boolean(true),
+    );
+    assert_eq!(
+        dispatch(&strict_req, &alice).code,
+        status::ERROR_ATTRIBUTES_OR_VALUES
+    );
+    assert_eq!(h.jobs.read().unwrap().by_id.len(), before_count);
+
+    // 5. `Set-Job-Attributes` rejects unknown/sensitive attributes.
+    let sja_bad = with_job_attr(
+        with_job_uri(
+            ipp_req(op::SET_JOB_ATTRIBUTES),
+            &format!("ipp://localhost:631/jobs/{pj_id}"),
+        ),
+        "job-password",
+        tags::TEXT,
+        Value::Text("secret".into()),
+    );
+    assert_eq!(
+        dispatch(&sja_bad, &alice).code,
+        status::ERROR_ATTRIBUTES_NOT_SETTABLE
+    );
+}
+
+#[test]
+fn policy_auth_type_enforces_scheme_and_fails_closed_on_negotiate() {
+    let mut h = Harness::new("m2-policy-authtype");
+    let make_limit = |op_code: u16, auth_type: AuthType, names: &[&str]| {
+        let mut loc = Location::new("<policy>");
+        loc.order = OrderType::Allow;
+        loc.auth_type = auth_type;
+        loc.auth_level = if names.is_empty() {
+            AuthLevel::ValidUser
+        } else {
+            AuthLevel::User
+        };
+        loc.names = names.iter().map(|s| (*s).to_string()).collect();
+        PolicyOp {
+            op: u32::from(op_code),
+            loc,
+        }
+    };
+
+    let mut pol = cups_config::default_policy();
+    pol.name = "m2-policy".into();
+    pol.ops.insert(
+        0,
+        make_limit(op::CUPS_ADD_MODIFY_PRINTER, AuthType::Bearer, &["@SYSTEM"]),
+    );
+    pol.ops.insert(
+        0,
+        make_limit(op::PAUSE_PRINTER, AuthType::Basic, &["@SYSTEM"]),
+    );
+    pol.ops.insert(
+        0,
+        make_limit(op::RESUME_PRINTER, AuthType::Negotiate, &["@SYSTEM"]),
+    );
+    pol.ops.insert(
+        0,
+        make_limit(op::HOLD_JOB, AuthType::None, &["@OWNER", "@SYSTEM"]),
+    );
+    pol.ops.insert(
+        0,
+        make_limit(op::CANCEL_JOB, AuthType::Default, &["@OWNER", "@SYSTEM"]),
+    );
+    pol.ops
+        .insert(0, make_limit(op::PRINT_JOB, AuthType::Auto, &[]));
+
+    h.cfg.cupsd.policies.push(pol);
+    h.cfg.cupsd.default_policy = Some("m2-policy".into());
+
+    // Submit a job owned by alice using Auto + basic auth.
+    let mut alice_basic = h.user_ctx("alice");
+    alice_basic.auth_method = Some("basic".into());
+    alice_basic.document = b"hello";
+    let pj_req = with_printer_uri(
+        ipp_req(op::PRINT_JOB),
+        "ipp://localhost:631/printers/laser1",
+    );
+    let pj_resp = dispatch(&pj_req, &alice_basic);
+    assert_eq!(pj_resp.code, status::OK);
+    let jid = find_attr_int(&pj_resp, tags::JOB, "job-id").expect("job-id");
+
+    // 1. `AuthType Bearer`: rejects Basic & PeerCred (401 + Bearer challenge), accepts Bearer!
+    let add_req = with_printer_attr(
+        with_printer_uri(
+            ipp_req(op::CUPS_ADD_MODIFY_PRINTER),
+            "ipp://localhost:631/printers/q_bearer",
+        ),
+        "device-uri",
+        tags::URI,
+        Value::Uri("ipp://printer.local/ipp/print".into()),
+    );
+    for bad_method in ["basic", "peercred", "negotiate", "none"] {
+        let mut admin = h.admin_ctx();
+        admin.auth_method = Some(bad_method.into());
+        let out = dispatch_outcome(&add_req, &admin);
+        assert_eq!(
+            out.response.code,
+            status::ERROR_NOT_AUTHENTICATED,
+            "AuthType Bearer must reject {bad_method}"
+        );
+        assert!(out.need_auth);
+        assert_eq!(out.auth_type, Some(AuthType::Bearer));
+    }
+    let mut admin_bearer = h.admin_ctx();
+    admin_bearer.auth_method = Some("bearer".into());
+    assert_eq!(dispatch(&add_req, &admin_bearer).code, status::OK);
+
+    // 2. `AuthType Basic`: rejects Bearer (401 + Basic challenge), accepts Basic & PeerCred!
+    let pause_req = with_printer_uri(
+        ipp_req(op::PAUSE_PRINTER),
+        "ipp://localhost:631/printers/laser1",
+    );
+    let mut admin_wrong = h.admin_ctx();
+    admin_wrong.auth_method = Some("bearer".into());
+    let pause_bearer = dispatch_outcome(&pause_req, &admin_wrong);
+    assert_eq!(pause_bearer.response.code, status::ERROR_NOT_AUTHENTICATED);
+    assert!(pause_bearer.need_auth);
+    assert_eq!(pause_bearer.auth_type, Some(AuthType::Basic));
+
+    for ok_method in ["basic", "peercred"] {
+        let mut admin_ok = h.admin_ctx();
+        admin_ok.auth_method = Some(ok_method.into());
+        assert_eq!(
+            dispatch(&pause_req, &admin_ok).code,
+            status::OK,
+            "AuthType Basic must accept {ok_method}"
+        );
+    }
+
+    // 3. `AuthType Negotiate`: fails closed (ERROR_FORBIDDEN, never Basic challenge) for ALL callers!
+    let resume_req = with_printer_uri(
+        ipp_req(op::RESUME_PRINTER),
+        "ipp://localhost:631/printers/laser1",
+    );
+    for method_opt in [
+        None,
+        Some("basic"),
+        Some("bearer"),
+        Some("peercred"),
+        Some("negotiate"),
+    ] {
+        let mut ctx = if method_opt.is_none() {
+            h.ctx()
+        } else {
+            h.admin_ctx()
+        };
+        ctx.auth_method = method_opt.map(str::to_string);
+        let out = dispatch_outcome(&resume_req, &ctx);
+        assert_eq!(
+            out.response.code,
+            status::ERROR_FORBIDDEN,
+            "AuthType Negotiate must fail closed for {method_opt:?}"
+        );
+        assert!(!out.need_auth);
+        assert_eq!(out.auth_type, None);
+    }
+
+    // Also fails closed when legacy caller sets username without auth_method.
+    let mut admin_legacy = h.admin_ctx();
+    admin_legacy.auth_method = None;
+    let out_legacy = dispatch_outcome(&resume_req, &admin_legacy);
+    assert_eq!(out_legacy.response.code, status::ERROR_FORBIDDEN);
+    assert!(!out_legacy.need_auth);
+
+    // 4. `AuthType None` with `Require user @OWNER @SYSTEM`: fails closed (ERROR_FORBIDDEN, no challenge).
+    let hold_req = with_job_uri(
+        ipp_req(op::HOLD_JOB),
+        &format!("ipp://localhost:631/jobs/{jid}"),
+    );
+    for ctx in [&h.ctx(), &alice_basic, &admin_bearer] {
+        let out = dispatch_outcome(&hold_req, ctx);
+        assert_eq!(out.response.code, status::ERROR_FORBIDDEN);
+        assert!(!out.need_auth);
+        assert_eq!(out.auth_type, None);
+    }
+
+    // 5. `AuthType Auto`: accepts Basic, PeerCred, Bearer; rejects Negotiate/None.
+    for ok_method in ["basic", "peercred", "bearer"] {
+        let mut ctx = h.user_ctx("alice");
+        ctx.auth_method = Some(ok_method.into());
+        ctx.document = b"hello";
+        assert_eq!(dispatch(&pj_req, &ctx).code, status::OK);
+    }
+    for bad_method in ["negotiate", "none"] {
+        let mut ctx = h.user_ctx("alice");
+        ctx.auth_method = Some(bad_method.into());
+        ctx.document = b"hello";
+        let out = dispatch_outcome(&pj_req, &ctx);
+        assert_eq!(out.response.code, status::ERROR_NOT_AUTHENTICATED);
+        assert!(out.need_auth);
+        assert_eq!(out.auth_type, Some(AuthType::Auto));
+    }
+
+    // 6. `AuthType Default` resolves `ctx.default_auth_type` (Bearer & Negotiate).
+    let cancel_req = with_job_uri(
+        ipp_req(op::CANCEL_JOB),
+        &format!("ipp://localhost:631/jobs/{jid}"),
+    );
+    let mut alice_def_bearer = h.user_ctx("alice");
+    alice_def_bearer.default_auth_type = AuthType::Bearer;
+    alice_def_bearer.auth_method = Some("basic".into());
+    let out = dispatch_outcome(&cancel_req, &alice_def_bearer);
+    assert_eq!(out.response.code, status::ERROR_NOT_AUTHENTICATED);
+    assert!(out.need_auth);
+    assert_eq!(out.auth_type, Some(AuthType::Bearer));
+
+    let mut alice_def_neg = h.user_ctx("alice");
+    alice_def_neg.default_auth_type = AuthType::Negotiate;
+    alice_def_neg.auth_method = Some("basic".into());
+    let out = dispatch_outcome(&cancel_req, &alice_def_neg);
+    assert_eq!(out.response.code, status::ERROR_FORBIDDEN);
+    assert!(!out.need_auth);
+
+    alice_def_bearer.auth_method = Some("bearer".into());
+    assert_eq!(dispatch(&cancel_req, &alice_def_bearer).code, status::OK);
+
+    // 7. `AllowUser` ACL (`enforce_printer_user_allowed`) respects `default_auth_type`.
+    h.registry
+        .write()
+        .unwrap()
+        .find_mut("laser1")
+        .unwrap()
+        .users = vec!["alice".into()];
+    let val_req = with_printer_uri(
+        ipp_req(op::VALIDATE_JOB),
+        "ipp://localhost:631/printers/laser1",
+    );
+    let mut val_neg = h.ctx();
+    val_neg.default_auth_type = AuthType::Negotiate;
+    let out_val_neg = dispatch_outcome(&val_req, &val_neg);
+    assert_eq!(out_val_neg.response.code, status::ERROR_FORBIDDEN);
+    assert!(!out_val_neg.need_auth);
+
+    let mut val_bearer_wrong = h.user_ctx("alice");
+    val_bearer_wrong.default_auth_type = AuthType::Bearer;
+    val_bearer_wrong.auth_method = Some("basic".into());
+    let out_val_mismatch = dispatch_outcome(&val_req, &val_bearer_wrong);
+    assert_eq!(
+        out_val_mismatch.response.code,
+        status::ERROR_NOT_AUTHENTICATED
+    );
+    assert!(out_val_mismatch.need_auth);
+
+    val_bearer_wrong.auth_method = Some("bearer".into());
+    assert_eq!(dispatch(&val_req, &val_bearer_wrong).code, status::OK);
+
+    // 8. `Satisfy any` with host match still succeeds on mismatched auth scheme,
+    // while non-matching host requires the policy's AuthType.
+    let mut sat_loc = Location::new("<policy>");
+    sat_loc.order = OrderType::Deny;
+    sat_loc
+        .allow
+        .push(cups_config::HostMask::parse_one("127.0.0.1").unwrap());
+    sat_loc.satisfy = Satisfy::Any;
+    sat_loc.auth_type = AuthType::Bearer;
+    sat_loc.auth_level = AuthLevel::ValidUser;
+    let mut sat_pol = cups_config::default_policy();
+    sat_pol.name = "satisfy-any-bearer".into();
+    sat_pol.ops.insert(
+        0,
+        PolicyOp {
+            op: u32::from(op::GET_PRINTER_ATTRIBUTES),
+            loc: sat_loc,
+        },
+    );
+    h.cfg.cupsd.policies.push(sat_pol);
+    h.registry
+        .write()
+        .unwrap()
+        .find_mut("laser1")
+        .unwrap()
+        .op_policy = Some("satisfy-any-bearer".into());
+
+    let gpa = with_printer_uri(
+        ipp_req(op::GET_PRINTER_ATTRIBUTES),
+        "ipp://localhost:631/printers/laser1",
+    );
+    let mut local_wrong_scheme = h.user_ctx("alice");
+    local_wrong_scheme.auth_method = Some("basic".into());
+    assert_eq!(dispatch(&gpa, &local_wrong_scheme).code, status::OK);
+
+    let mut remote_wrong_scheme = h.user_ctx("alice");
+    remote_wrong_scheme.client_addr = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 20));
+    remote_wrong_scheme.auth_method = Some("basic".into());
+    let out_remote = dispatch_outcome(&gpa, &remote_wrong_scheme);
+    assert_eq!(out_remote.response.code, status::ERROR_NOT_AUTHENTICATED);
+    assert!(out_remote.need_auth);
+    assert_eq!(out_remote.auth_type, Some(AuthType::Bearer));
 }
