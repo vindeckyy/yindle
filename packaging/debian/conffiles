@@ -1,4 +1,0 @@
-/etc/cups/cupsd.conf
-/etc/cups/cups-files.conf
-/etc/pam.d/cups
-/etc/logrotate.d/yindle

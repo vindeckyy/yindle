@@ -1,6 +1,0 @@
-# yindle runtime user and administration group — systemd-sysusers(8).
-# `lp` is intentionally NOT added to `lpadmin` so unprivileged filters and
-# backends cannot gain @SYSTEM admin privileges via SO_PEERCRED.
-g lp -
-u lp - "Printing system" /var/spool/cups /usr/sbin/nologin
-g lpadmin -
