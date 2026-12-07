@@ -189,9 +189,14 @@ impl Rlimits {
     }
 }
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub(crate) type RlimitResource = libc::__rlimit_resource_t;
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+pub(crate) type RlimitResource = libc::c_int;
+
 /// Apply one `rlimit`, clamping against the existing hard limit so unprivileged
 /// callers can safely lower limits without hitting `EPERM`.
-pub(crate) fn apply_one_rlimit(resource: libc::__rlimit_resource_t, limit: u64) -> io::Result<()> {
+pub(crate) fn apply_one_rlimit(resource: RlimitResource, limit: u64) -> io::Result<()> {
     let mut cur = libc::rlimit {
         rlim_cur: 0,
         rlim_max: 0,
