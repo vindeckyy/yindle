@@ -217,7 +217,7 @@ jobs:
       - name: verify M-5 container UID/ownership separation manifests
         run: |
           set -euo pipefail
-          python3 -c '
+          python3 - <<'PY'
           import pathlib, re, sys, yaml
 
           df = pathlib.Path("Dockerfile").read_text(encoding="utf-8")
@@ -231,7 +231,8 @@ jobs:
 
           dc = yaml.safe_load(pathlib.Path("docker-compose.yml").read_text(encoding="utf-8"))
           svc = dc["services"]["cupsd"]
-          assert str(svc.get("user", "0:0")) in ("0", "0:0", "root", "root:root"), f"docker-compose cupsd user must be 0:0, got {svc.get(\"user\")}"
+          user = svc.get("user")
+          assert str(svc.get("user", "0:0")) in ("0", "0:0", "root", "root:root"), f"docker-compose cupsd user must be 0:0, got {user}"
           caps = set(svc.get("cap_add", []))
           for req in ("NET_BIND_SERVICE", "SETUID", "SETGID", "DAC_OVERRIDE", "KILL"):
               assert req in caps, f"docker-compose cap_add missing {req}"
@@ -246,7 +247,7 @@ jobs:
               assert req in hcaps, f"Helm securityContext.capabilities.add missing {req}"
 
           print("M-5 container manifest checks OK.")
-          '
+          PY
 
   docker-build:
     name: docker build + smoke test
