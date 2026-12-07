@@ -1126,6 +1126,20 @@ fn policy_auth_type_enforces_scheme_and_fails_closed_on_negotiate() {
     alice_def_bearer.auth_method = Some("bearer".into());
     assert_eq!(dispatch(&cancel_req, &alice_def_bearer).code, status::OK);
 
+    // `DefaultAuthType Negotiate` must NOT break anonymous ops on `<Limit All> Order deny,allow`
+    // (where `loc.auth_type` defaults to `AuthType::Default` and `auth_level == Anon`),
+    // while still failing closed on `<Limit>` blocks that require authentication.
+    let mut anon_def_neg = h.ctx();
+    anon_def_neg.default_auth_type = AuthType::Negotiate;
+    let gpa_default_limit = with_printer_uri(
+        ipp_req(op::GET_PRINTER_ATTRIBUTES),
+        "ipp://localhost:631/printers/laser1",
+    );
+    assert_eq!(dispatch(&gpa_default_limit, &anon_def_neg).code, status::OK);
+    let out_anon_cancel = dispatch_outcome(&cancel_req, &anon_def_neg);
+    assert_eq!(out_anon_cancel.response.code, status::ERROR_FORBIDDEN);
+    assert!(!out_anon_cancel.need_auth);
+
     // 7. `AllowUser` ACL (`enforce_printer_user_allowed`) respects `default_auth_type`.
     h.registry
         .write()

@@ -153,9 +153,9 @@ pub fn evaluate_op_decision(
         return base;
     }
 
-    let effective_auth = resolve_auth_type(loc.auth_type, ctx.default_auth_type);
-    if loc.auth_type == AuthType::Negotiate || effective_auth == AuthType::Negotiate {
-        // Negotiate is unimplemented; fail closed instead of inviting Basic auth.
+    if loc.auth_type == AuthType::Negotiate {
+        // Explicit Negotiate is unimplemented; fail closed unconditionally instead
+        // of inviting Basic auth.
         return AccessDecision::Forbidden;
     }
 
@@ -164,6 +164,12 @@ pub fn evaluate_op_decision(
         || matches!(loc.auth_type, AuthType::Basic | AuthType::Bearer);
     if !needs_auth {
         return base;
+    }
+
+    let effective_auth = resolve_auth_type(loc.auth_type, ctx.default_auth_type);
+    if effective_auth == AuthType::Negotiate {
+        // Negotiate is unimplemented; fail closed when authentication is required.
+        return AccessDecision::Forbidden;
     }
 
     let anon_allowed = || {
