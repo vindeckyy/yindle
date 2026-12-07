@@ -50,9 +50,14 @@ creates a queue, prints a test job, verifies output, and cleans up):
 
 ### Path 2: Docker Compose (Zero Host Install, Port `8631`)
 
-Runs as non-root `lp` (`631:631`) with `read_only: true`, `cap_drop: [ALL]`,
-persistent volumes, and a built-in `/healthz` `HEALTHCHECK`, bound safely to
-host loopback `127.0.0.1:8631`:
+Runs `cupsd` as UID `0` with `read_only: true`, `no-new-privileges:true`,
+`cap_drop: [ALL]` + minimal required capabilities (`NET_BIND_SERVICE`,
+`SETUID`, `SETGID`, `DAC_OVERRIDE`, `DAC_READ_SEARCH`, `CHOWN`, `FOWNER`,
+`KILL`) so `cups-exec` drops filters and backends to unprivileged `lp`
+(`631:631`) while `/etc/cups/ssl` (`0700 root:root`) and `printers.conf`
+(`0640 root:root`) stay isolated from `lp`, persistent volumes, and a
+built-in `/healthz` `HEALTHCHECK`, bound safely to host loopback
+`127.0.0.1:8631`:
 
 ```sh
 docker compose up --build -d
@@ -121,9 +126,11 @@ testing and zero-downtime migration from OpenPrinting CUPS.
 - **Enterprise AuthN & TLS/mTLS**: dynamic PAM-first HTTP Basic auth
   (`dlopen("libpam.so.0")` for LDAP/SSSD/AD, with reentrant dynamic `crypt_r`
   shadow fallback only when PAM is absent), kernel-verified `SO_PEERCRED`,
-  extensible `TokenVerifier` trait for Bearer/OAuth2 tokens, `rustls` TLS 1.2+
-  (AEAD-only) with optional/required **mTLS** client certificate verification,
-  and atomic `SIGHUP` certificate hot-reload.
+  extensible `TokenVerifier` trait for `Bearer` tokens (stock `cupsd` wires no
+  verifier out of the box, so `AuthType Bearer` fails closed by default),
+  `rustls` TLS 1.2+ (AEAD-only) with optional/required **mTLS**
+  transport-layer client certificate gating (client cert CN/SAN is not mapped
+  to user identities), and atomic `SIGHUP` certificate hot-reload.
 - **Full CUPS 2.x spooler & driverless printing**: event-driven async job
   scheduler with crash recovery, multi-document jobs, printer classes
   (`classes.conf`), persistent subscriptions (`subscriptions.conf`) with
@@ -162,14 +169,14 @@ names and FHS layout for drop-in compatibility.
 | `cups-config` | `cupsd.conf` / `cups-files.conf` parsers, IPv4/IPv6/`@LOCAL`/`@IF` ACLs, `--check-config` migration/security auditor |
 | `mime-db` | `mime.types` / `mime.convs` loader (`DataDir/mime` + `ServerRoot`), linear-time NFA regex engine, Dijkstra filter graph |
 | `authz` | Fail-closed `Satisfy all` `<Location>` and `<Policy>` authorization engine (`@OWNER`, `@SYSTEM`, `Require`) |
-| `authn` | PAM-first Basic auth + constant-time shadow fallback, redacted `Credentials`, extensible `TokenVerifier` trait |
+| `authn` | PAM-first Basic auth + constant-time shadow fallback, redacted `Credentials`, extensible `TokenVerifier` trait (unwired in stock `cupsd`) |
 | `job` | Job state machine, atomic `0600` spool persistence (`>99,999` IDs), startup crash recovery, `job.cache` |
 | `printer` | Printer & class registry (`printers.conf`, `classes.conf`), class member routing, CSPRNG UUID v4 |
 | `pipeline` | Multi-stage filter/backend supervisor (`argv[0..6]`, stderr `StatBuf`, fd 3/4 channels, Landlock/privdrop, PGID kill) |
 | `ops` | 68-operation IPP 1.0–2.2 dispatcher (`dispatch_async`), PPD/URI hardening, quotas, bounded RFC 1952 gzip |
 | `events` | RFC 3995 subscriptions, `subscriptions.conf` persistence, non-destructive `ippget` ring buffer & `notify-wait` |
 | `dnssd` | AirPrint/mDNS registration & browsing (`URF=`, `_universal`, official `printer-type` bitmasks, `pdl=`) |
-| `cups-tls` | `rustls` TLS 1.2+ config (`SSLOptions`), optional/required mTLS, `0700`/`0600` key perms, atomic `ReloadableTls` |
+| `cups-tls` | `rustls` TLS 1.2+ config (`SSLOptions`), optional/required mTLS transport gating, `0700`/`0600` key perms, atomic `ReloadableTls` |
 | `cups-dbus` | Pure-Rust D-Bus v1 wire publisher for `org.cups.cupsd.Notifier` (graceful no-op when bus absent) |
 | `cups-log` | Thread-safe `TZif` localtime `error_log`/`access_log`/`page_log`, `MaxLogSize` rotation, structured JSON & audit log |
 | `backend-common` | Shared backend argv/exit contract, discovery sanitization, URI credential redaction, `SsrfPolicy`, safe `/dev/` open |
@@ -188,7 +195,7 @@ names and FHS layout for drop-in compatibility.
 | `socket` | `/usr/lib/cups/backend/socket` | AppSocket/JetDirect raw TCP/9100 backend (IPv6, `waiteof`, SSRF policy) |
 | `ipp` | `/usr/lib/cups/backend/ipp` | `ipp`/`ipps`/`http`/`https` backend (IPv6, streaming, chunked, job polling, CA trust, SSRF policy) |
 | `lpd` | `/usr/lib/cups/backend/lpd` | RFC 1179 outbound LPD backend (`cfA`/`dfA`, control sanitization, SSRF policy) |
-| `snmp` | `/usr/lib/cups/backend/snmp` | ASN.1 BER SNMP network printer discovery (`snmp.conf`, 9100/631/515 port probing) |
+| `snmp` | `/usr/lib/cups/backend/snmp` | ASN.1 BER SNMPv1 network printer discovery (`snmp.conf`, 9100/631/515 port probing) |
 | `dnssd` | `/usr/lib/cups/backend/dnssd` | mDNS `dnssd://` discovery and safe `ipp` handoff |
 | `file` | `/usr/lib/cups/backend/file` | Fail-closed `FileDevice`-gated file output backend (`0600`, `O_NOFOLLOW`) |
 | `usb` | `/usr/lib/cups/backend/usb` | Linux `usblp` (`/dev/usb/lp*`) character-device backend with IEEE-1284 sanitization |

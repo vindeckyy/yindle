@@ -5,7 +5,7 @@ Yindle is a memory-safe, enterprise-hardened, drop-in replacement for the CUPS 2
 ## Highlights
 
 - **Memory safety by construction** — `#![forbid(unsafe_code)]` across every crate and binary outside a single audited FFI crate (`crates/sys`), backed by 8 `libFuzzer` targets and a `>= 95%` per-crate line coverage gate.
-- **Hardened out of the box** — fail-closed `Satisfy all` authorization, loopback-only default sockets, `cups-exec` privilege drop + Linux Landlock sandboxing, PAM-first auth + mTLS, outbound backend SSRF protection, and `0600` atomic spool files.
+- **Hardened out of the box** — fail-closed `Satisfy all` authorization, loopback-only default sockets, `cups-exec` privilege drop + Linux Landlock sandboxing, PAM-first auth + mTLS transport gating, outbound backend SSRF protection, and `0600` atomic spool files.
 - **Drop-in CUPS 2.x compatibility** — 68 IPP operations, driverless IPP Everywhere & AirPrint DNS-SD, `.drv`/PPD legacy driver support, persistent `printers.conf`/`classes.conf`/`subscriptions.conf`, `cups-lpd`, `cupsfilter`, and all 9 standard backends.
 - **Enterprise-observable & zero-downtime** — built-in `/healthz`, `/readyz`, `/metrics` (Prometheus), Grafana dashboard & alert rules, Helm chart, structured JSON & audit logging, `SIGHUP` hot-reload, `cupsd --check-config`, and `cupsd doctor`.
 - **Verified against upstream** — `ipptool` `test/4.x` + `examples/` conformance matrix passes 34/0/1 and the stock-client `test/5.x` suite passes 34/34.
@@ -16,7 +16,7 @@ Yindle is a memory-safe, enterprise-hardened, drop-in replacement for the CUPS 2
 # 1. Local isolated dev & smoke test (zero root, port 8631)
 ./scripts/dev-local.sh
 
-# 2. Containerized eval via Docker Compose (non-root UID 631, 127.0.0.1:8631)
+# 2. Containerized eval via Docker Compose (privilege-separated, 127.0.0.1:8631)
 docker compose up --build -d
 
 # 3. Native Linux install (x86_64 & aarch64, verified SHA256SUMS)

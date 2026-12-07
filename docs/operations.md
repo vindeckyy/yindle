@@ -21,7 +21,7 @@ Yindle ships hardened systemd units in `data/systemd/`, along with `data/tmpfile
 - **Activation model**: `cups.socket` (loopback `127.0.0.1:631`, `[::1]:631`, and `/run/cups/cups.sock`) + `cups.path` (watches `/var/spool/cups/d*` for queued jobs) start `cups.service` (`ExecStart=/usr/sbin/cupsd -l`, `Restart=on-failure`, `ExecReload=/bin/kill -HUP $MAINPID`).
 - **Tmpfs boot safety**: `cups.service` sets `RuntimeDirectory=cups` (`0755`) and `yindle.conf` in `/usr/lib/tmpfiles.d/` creates `/run/cups`, `/run/cups/certs`, `/var/spool/cups`, `/var/log/cups`, `/var/cache/cups`, and enforces `0700 root:root` on `/etc/cups/ssl` (preventing `226/NAMESPACE` boot failures on tmpfs `/run`).
 - **System accounts**: `/usr/lib/sysusers.d/yindle.conf` creates `lp` (user + group) and `lpadmin` (admin group). **`lp` is intentionally NOT added to `lpadmin`** so sandboxed filters/backends cannot gain `@SYSTEM` admin privileges.
-- **Unit sandboxing**: `ProtectSystem=strict` (writable only on `/var/spool/cups`, `/var/cache/cups`, `/var/log/cups`, `/etc/cups`), `ProtectHome=true`, `PrivateTmp=true`, `NoNewPrivileges=true`, `RestrictNamespaces=true`, minimal `CapabilityBoundingSet=CAP_NET_BIND_SERVICE CAP_DAC_READ_SEARCH CAP_SETUID CAP_SETGID CAP_CHOWN CAP_FOWNER`, `SystemCallFilter=@system-service`, `UMask=0027`, `MemoryMax=512M`, `TasksMax=256`.
+- **Unit sandboxing**: `ProtectSystem=strict` (writable only on `/var/spool/cups`, `/var/cache/cups`, `/var/log/cups`, `/etc/cups`), `ProtectHome=true`, `PrivateTmp=true`, `NoNewPrivileges=true`, `RestrictNamespaces=true`, minimal `CapabilityBoundingSet=CAP_NET_BIND_SERVICE CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_SETUID CAP_SETGID CAP_CHOWN CAP_FOWNER CAP_KILL`, `SystemCallFilter=@system-service`, `UMask=0027`, `MemoryMax=512M`, `TasksMax=256`.
 - **Log rotation**: `/etc/logrotate.d/yindle` rotates `access_log`, `error_log`, and `page_log` weekly (`0640 lp lp`, 12 rotations, compressed) and issues `systemctl reload-or-try-restart cups.service` (`SIGHUP`) to reopen log file descriptors cleanly.
 
 #### Exposing IPP to a LAN (Opt-In)
@@ -77,12 +77,12 @@ sudo systemctl reload cups.service
 
 ### Docker & Docker Compose
 
-The shipped `Dockerfile` and `docker-compose.yml` follow least-privilege container hardening:
+The shipped `Dockerfile` and `docker-compose.yml` follow privilege-separated container hardening:
 
-- **Non-root UID/GID `631:631` (`lp`)** deterministic across builder and runtime stages.
-- **Read-only root filesystem** (`read_only: true`), `no-new-privileges:true`, `cap_drop: [ALL]`, `cap_add: [NET_BIND_SERVICE]`, and `net.ipv4.ip_unprivileged_port_start: 631` so UID 631 binds container port `631` cleanly.
+- **Privilege-separated daemon + filter UIDs**: `cupsd` runs as UID `0` with `no-new-privileges:true`, `cap_drop: [ALL]`, and only the minimal capabilities required for port binding, `lp`-owned spool/cache access, privilege dropping, and child cleanup (`NET_BIND_SERVICE`, `SETUID`, `SETGID`, `DAC_OVERRIDE`, `DAC_READ_SEARCH`, `CHOWN`, `FOWNER`, `KILL`), so `cups-exec` drops all filter/backend children to unprivileged `lp` (`631:631`). `/etc/cups/ssl` (`0700 root:root`) and `printers.conf` (`0640 root:root`) remain unreadable by `lp`.
+- **Read-only root filesystem** (`read_only: true`), `no-new-privileges:true`, and `cap_drop: [ALL]` with the minimal capability set above.
 - **Host loopback publish**: `127.0.0.1:8631:631` (never collides with host CUPS on `:631` or exposes the port to the LAN).
-- **Persistent volumes**: `cups-etc` (`/etc/cups`), `cups-spool` (`/var/spool/cups`), `cups-log` (`/var/log/cups`), `cups-cache` (`/var/cache/cups`), plus tmpfs `/run/cups` and `/tmp`.
+- **Persistent volumes**: `cups-etc` (`/etc/cups`), `cups-spool` (`/var/spool/cups`), `cups-log` (`/var/log/cups`), `cups-cache` (`/var/cache/cups`), plus tmpfs `/run/cups` (`uid=0,gid=631,mode=0755`) and `/tmp` (`mode=1777`).
 - **Optional `cups-filters`**: pass `--build-arg INSTALL_CUPS_FILTERS=true` (or `INSTALL_CUPS_FILTERS=true docker compose up --build -d`) when printing to legacy PPD / non-driverless printers that need PostScript/PDF/raster conversion.
 - **Built-in `HEALTHCHECK`**: probes `GET /healthz` over `/dev/tcp/127.0.0.1/631` with zero extra runtime packages.
 
@@ -123,8 +123,8 @@ Key chart defaults in [`deploy/helm/yindle/values.yaml`](../deploy/helm/yindle/v
 | Setting | Default | Notes |
 |---|---|---|
 | `replicaCount` | `1` | Stateful spooler per queue group; see [HA Architecture](#high-availability-architecture) for scaling patterns. |
-| `podSecurityContext` | `runAsNonRoot: true`, UID/GID/fsGroup `631`, `seccompProfile: RuntimeDefault`, `net.ipv4.ip_unprivileged_port_start=631` | Matches container `lp` UID 631 without root. |
-| `securityContext` | `allowPrivilegeEscalation: false`, `readOnlyRootFilesystem: true`, drop `ALL` + add `NET_BIND_SERVICE` | Zero writable root filesystem layers. |
+| `podSecurityContext` | `runAsNonRoot: false`, UID/GID `0`, `seccompProfile: RuntimeDefault` (no `fsGroup: 631`) | Runs `cupsd` as UID `0` without granting group `lp` access to `0640` root-owned config/TLS files on persistent volumes. |
+| `securityContext` | `allowPrivilegeEscalation: false`, `readOnlyRootFilesystem: true`, drop `ALL` + add `NET_BIND_SERVICE`, `SETUID`, `SETGID`, `DAC_OVERRIDE`, `DAC_READ_SEARCH`, `CHOWN`, `FOWNER`, `KILL` | Zero writable root filesystem layers; `init-dirs` enforces `/etc/cups/ssl` (`0700 root:root`) and `lp:lp` spool permissions while `cups-exec` drops filters/backends to `lp` (`631:631`). |
 | `probes` | Liveness `/healthz`, Readiness `/readyz`, Startup `/healthz` | Automatically fences draining pods from Service endpoints on `SIGTERM`. |
 | `persistence` | `spool: 10Gi` (RWO), `config: 1Gi` (RWO), `logs: disabled` | Preserves `printers.conf`, PPDs, TLS keys, and active spool across pod restarts. |
 | `networkPolicy.enabled` | `true` | Restricts ingress to TCP/631 and egress to DNS + printer ports (IPP 631, LPD 515, JetDirect 9100; SNMP 161 opt-in). |
@@ -191,12 +191,12 @@ Sending `SIGHUP` (or running `sudo systemctl reload cups.service`) performs an a
 
 ### TLS & Mutual TLS (mTLS) Setup and Certificate Rotation
 
-Certificates live in `ServerKeychain` (default `/etc/cups/ssl`, mode `0700 root:root`):
+Certificates live in `ServerKeychain` (default `/etc/cups/ssl`, mode `0700 root:root`). Note that the deprecated `ServerCertificate` and `ServerKey` directives are parsed with an informational diagnostic and **ignored** (always configure `ServerKeychain` instead):
 
 - Server certificate chain (PEM): `/etc/cups/ssl/server.crt` (`0644 root:root` or `0640 root:lp`)
 - Server private key (PEM, PKCS#8 / RSA / ECDSA): `/etc/cups/ssl/server.key` (`0600`, `O_NOFOLLOW` enforced)
 
-To enable direct TLS (`SSLListen`/`SSLPort`) or RFC 2817 HTTP Upgrade (`Encryption Required`) in `/etc/cups/cupsd.conf`:
+To enable direct TLS (`SSLListen`/`SSLPort`) or RFC 2817 HTTP Upgrade (`Encryption Required`) in `/etc/cups/cupsd.conf` (note `DenyCBC` is accepted as a compatibility no-op because `rustls` only negotiates AEAD cipher suites):
 
 ```apache
 SSLListen 10.20.0.10:631
@@ -234,7 +234,7 @@ openssl s_client -connect 127.0.0.1:631 -servername "$(hostname -f)" </dev/null 
   | openssl x509 -noout -subject -dates
 ```
 
-**Mutual TLS (mTLS) client authentication**: `crates/cups-tls` supports optional and required client certificate verification against a trusted PEM CA bundle (`ClientAuth::OptionalCaFile` / `ClientAuth::RequiredCaFile`) using `rustls::server::WebPkiClientVerifier`. When operating behind an enterprise PKI, distribute your internal client CA bundle to `/etc/cups/ssl/` (`0644 root:root`) and rotate both server certs and client CA bundles atomically followed by `SIGHUP`.
+**Mutual TLS (mTLS) transport gating**: `crates/cups-tls` supports optional and required client certificate verification against a trusted PEM CA bundle (`ClientAuth::OptionalCaFile` / `ClientAuth::RequiredCaFile`) using `rustls::server::WebPkiClientVerifier`. **Important:** mTLS provides **transport-layer PKI gating only** — verified client certificate CN/SAN fields are **not** mapped into a `cupsd` user identity (`Subject`), so locations/policies with `Require` still require HTTP `Basic`/`Bearer` or `SO_PEERCRED` credentials. In addition, `rustls` does not fetch CRLs or check OCSP; revoke client access by removing or rotating the issuing CA in `client-ca.pem` (`0644 root:root` inside `/etc/cups/ssl`) followed by `SIGHUP`. Also note that outbound `ipps://` backends load `CUPS_CA_BUNDLE` / `SSL_CERT_FILE` additively on top of system trust roots rather than pinning exclusively to the bundle.
 
 ### Graceful Shutdown & Draining (`SIGTERM` / `SIGINT`)
 

@@ -200,11 +200,52 @@ jobs:
           done
           python3 -c '
           import glob, sys, yaml
-          files = ["CITATION.cff", ".github/dependabot.yml", ".github/ISSUE_TEMPLATE/config.yml"] + sorted(glob.glob(".github/workflows/*.yml"))
+          files = [
+              "CITATION.cff",
+              "docker-compose.yml",
+              "deploy/helm/yindle/Chart.yaml",
+              "deploy/helm/yindle/values.yaml",
+              ".github/dependabot.yml",
+              ".github/ISSUE_TEMPLATE/config.yml",
+          ] + sorted(glob.glob(".github/workflows/*.yml"))
           for path in files:
               with open(path, encoding="utf-8") as fh:
                   yaml.safe_load(fh)
               print(f"YAML OK: {path}")
+          '
+
+      - name: verify M-5 container UID/ownership separation manifests
+        run: |
+          set -euo pipefail
+          python3 -c '
+          import pathlib, re, sys, yaml
+
+          df = pathlib.Path("Dockerfile").read_text(encoding="utf-8")
+          assert not re.search(r"^\s*USER\s+(?:631|lp)(?::|\s|$)", df, re.M), "Dockerfile must not run cupsd as filter UID 631/lp"
+          assert not re.search(r"chown\s+-R\s+(?:631|lp)[^\n]*/etc/cups", df), "Dockerfile must not chown /etc/cups to filter UID"
+          assert "chmod 0700 /etc/cups/ssl" in df, "Dockerfile must enforce 0700 on /etc/cups/ssl"
+
+          cfc = pathlib.Path("data/cups-files.conf.default").read_text(encoding="utf-8")
+          assert re.search(r"^\s*User\s+lp\b", cfc, re.M), "cups-files.conf.default must set User lp"
+          assert re.search(r"^\s*Group\s+lp\b", cfc, re.M), "cups-files.conf.default must set Group lp"
+
+          dc = yaml.safe_load(pathlib.Path("docker-compose.yml").read_text(encoding="utf-8"))
+          svc = dc["services"]["cupsd"]
+          assert str(svc.get("user", "0:0")) in ("0", "0:0", "root", "root:root"), f"docker-compose cupsd user must be 0:0, got {svc.get(\"user\")}"
+          caps = set(svc.get("cap_add", []))
+          for req in ("NET_BIND_SERVICE", "SETUID", "SETGID", "DAC_OVERRIDE", "KILL"):
+              assert req in caps, f"docker-compose cap_add missing {req}"
+
+          vals = yaml.safe_load(pathlib.Path("deploy/helm/yindle/values.yaml").read_text(encoding="utf-8"))
+          psc = vals["podSecurityContext"]
+          assert psc.get("runAsNonRoot") is False, "Helm podSecurityContext.runAsNonRoot must be false so cups-exec can drop privileges"
+          assert psc.get("runAsUser") == 0, "Helm podSecurityContext.runAsUser must be 0"
+          assert "fsGroup" not in psc, "Helm podSecurityContext must not set fsGroup 631"
+          hcaps = set(vals["securityContext"]["capabilities"]["add"])
+          for req in ("NET_BIND_SERVICE", "SETUID", "SETGID", "DAC_OVERRIDE", "KILL"):
+              assert req in hcaps, f"Helm securityContext.capabilities.add missing {req}"
+
+          print("M-5 container manifest checks OK.")
           '
 
   docker-build:
@@ -227,11 +268,68 @@ jobs:
           tags: yindle:ci-test
           cache-from: type=gha
 
-      - name: container smoke test
+      - name: container smoke test (incl. M-5 UID/ownership separation)
         run: |
           set -euo pipefail
           docker run --rm --entrypoint /usr/sbin/cupsd yindle:ci-test -v
           docker run --rm --entrypoint /usr/sbin/cupsd yindle:ci-test -t -c /etc/cups/cupsd.conf
+          docker run --rm \
+            --security-opt no-new-privileges:true \
+            --cap-drop ALL \
+            --cap-add NET_BIND_SERVICE \
+            --cap-add SETUID \
+            --cap-add SETGID \
+            --cap-add DAC_OVERRIDE \
+            --cap-add DAC_READ_SEARCH \
+            --cap-add CHOWN \
+            --cap-add FOWNER \
+            --cap-add KILL \
+            --entrypoint /bin/bash yindle:ci-test -ec '
+              runtime_uid=$(id -u)
+              lp_uid=$(id -u lp)
+              lp_gid=$(id -g lp)
+              [ "$runtime_uid" = "0" ] || { echo "Expected cupsd runtime UID 0, got $runtime_uid" >&2; exit 1; }
+              [ "$lp_uid" != "$runtime_uid" ] || { echo "Runtime UID must differ from lp UID $lp_uid" >&2; exit 1; }
+              grep -qE "^[[:space:]]*User[[:space:]]+lp([[:space:]]|$)" /etc/cups/cups-files.conf
+              grep -qE "^[[:space:]]*Group[[:space:]]+lp([[:space:]]|$)" /etc/cups/cups-files.conf
+
+              [ "$(stat -c "%u:%g %a" /etc/cups)" = "0:${lp_gid} 755" ]
+              [ "$(stat -c "%u:%g %a" /etc/cups/ssl)" = "0:0 700" ]
+              [ "$(stat -c "%u:%g %a" /usr/lib/cups/daemon/cups-exec)" = "0:0 755" ]
+
+              # Verify cups-exec drops privileges from root (0) to lp (631:631) under container caps.
+              dropped_uid=$(/usr/lib/cups/daemon/cups-exec none "$lp_uid" "$lp_gid" 0 /usr/bin/id id -u)
+              [ "$dropped_uid" = "$lp_uid" ] || { echo "Expected cups-exec uid $lp_uid, got $dropped_uid" >&2; exit 1; }
+
+              # Start cupsd briefly to verify port 631 bind, /healthz, and self-signed TLS key generation.
+              /usr/sbin/cupsd -f >/tmp/cupsd.out 2>&1 &
+              pid=$!
+              ok=0
+              for _ in $(seq 1 30); do
+                if { exec 3<>/dev/tcp/127.0.0.1/631; } 2>/dev/null; then
+                  printf "GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n" >&3
+                  IFS= read -r status <&3 || true
+                  exec 3>&-
+                  case "$status" in *" 200 "*) ok=1; break ;; esac
+                fi
+                sleep 0.2
+              done
+              kill -TERM "$pid" 2>/dev/null || true
+              wait "$pid" 2>/dev/null || true
+              [ "$ok" = "1" ] || { echo "cupsd failed /healthz check"; cat /tmp/cupsd.out >&2; exit 1; }
+
+              # Verify generated TLS key and printers.conf permissions deny lp reads.
+              [ "$(stat -c "%u:%g %a" /etc/cups/ssl/server.key)" = "0:0 600" ]
+              printf "<Printer p1>\nDeviceURI ipp://u:secret@h/ipp\n</Printer>\n" > /etc/cups/printers.conf
+              chmod 0640 /etc/cups/printers.conf
+              if su -s /bin/sh lp -c "cat /etc/cups/ssl/server.key" 2>/dev/null; then
+                echo "FAIL: lp could read /etc/cups/ssl/server.key" >&2; exit 1
+              fi
+              if su -s /bin/sh lp -c "cat /etc/cups/printers.conf" 2>/dev/null; then
+                echo "FAIL: lp could read /etc/cups/printers.conf" >&2; exit 1
+              fi
+              echo "M-5 container UID/ownership separation verified."
+            '
 
   fuzz:
     name: fuzz smoke (nightly)

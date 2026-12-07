@@ -53,12 +53,10 @@ LABEL org.opencontainers.image.title="yindle" \
       org.opencontainers.image.created="${CREATED}"
 
 # Install CA certificates (required for ipps:// TLS backends) and optionally
-# cups-filters. Install libcap2-bin transiently to grant CAP_NET_BIND_SERVICE
-# to /usr/sbin/cupsd so the container runs cleanly as non-root UID 631.
+# cups-filters.
 RUN apt-get update \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
       ca-certificates \
-      libcap2-bin \
       $(if [ "${INSTALL_CUPS_FILTERS}" = "true" ]; then echo "cups-filters"; fi) \
  && if getent group lp >/dev/null 2>&1; then \
       groupmod --gid 631 lp; \
@@ -79,13 +77,19 @@ COPY --from=builder /stage /
 # Inside a container, published traffic arrives on the container interface rather
 # than loopback; interface exposure is controlled by the host publish flag
 # (e.g. 127.0.0.1:8631:631) or Kubernetes Service/NetworkPolicy.
+# Keep /etc/cups/ssl (0700 root:root) and runtime-written printers.conf (0640
+# root:root) unreadable by unprivileged lp (631:631) filter/backend children.
 RUN sed -i 's/^Listen localhost:631/Listen 0.0.0.0:631/' /etc/cups/cupsd.conf \
- && setcap 'cap_net_bind_service=+ep' /usr/sbin/cupsd \
- && apt-get purge -y --auto-remove libcap2-bin \
- && rm -rf /var/lib/apt/lists/* \
- && mkdir -p /etc/cups/ssl /var/spool/cups/tmp /var/log/cups /var/cache/cups/rss /run/cups/certs \
- && chown -R 631:631 /etc/cups /var/spool/cups /var/log/cups /var/cache/cups /run/cups \
+ && mkdir -p /etc/cups/ssl /etc/cups/ppd /etc/cups/interfaces \
+      /var/spool/cups/tmp /var/log/cups /var/cache/cups/rss /run/cups/certs \
+ && chown -R 0:0 /etc/cups \
+ && chgrp 631 /etc/cups /etc/cups/cupsd.conf /etc/cups/cups-files.conf \
+      /etc/cups/cupsd.conf.default /etc/cups/cups-files.conf.default \
+ && chmod 0755 /etc/cups /etc/cups/ppd /etc/cups/interfaces \
+ && chmod 0640 /etc/cups/cupsd.conf /etc/cups/cups-files.conf \
+      /etc/cups/cupsd.conf.default /etc/cups/cups-files.conf.default \
  && chmod 0700 /etc/cups/ssl \
+ && chown -R 631:631 /var/spool/cups /var/log/cups /var/cache/cups /run/cups \
  && chmod 0710 /var/spool/cups /var/spool/cups/tmp \
  && chmod 0770 /var/cache/cups /var/cache/cups/rss \
  && chmod 0755 /var/log/cups /run/cups /run/cups/certs
@@ -99,7 +103,9 @@ VOLUME ["/etc/cups", "/var/spool/cups", "/var/log/cups"]
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
     CMD ["/bin/bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/631 && printf 'GET /healthz HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n' >&3 && IFS= read -r status <&3 && case \"$status\" in *' 200 '*|*' 404 '*) exit 0 ;; *) exit 1 ;; esac"]
 
-# Least-privilege non-root runtime as lp (631:631).
-USER 631:631
+# Run cupsd as UID 0 so cups-exec drops filters/backends to unprivileged lp
+# (631:631) while /etc/cups/ssl (0700 root:root) and printers.conf (0640
+# root:root) remain inaccessible to filter/backend processes.
+USER 0:0
 
 ENTRYPOINT ["/usr/sbin/cupsd", "-f"]
