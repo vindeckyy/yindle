@@ -638,4 +638,58 @@ mod tests {
         assert!(off.audit.is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn default_log_file_perm_creates_0640_logs() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tmp_dir("perm0640");
+        let mut cfg = Config {
+            cupsd: cups_config::CupsdConfig::defaults(),
+            files: cups_config::CupsFilesConfig::defaults(),
+        };
+        assert_eq!(cfg.files.log_file_perm, 0o640);
+        cfg.cupsd.log_level = CfgLogLevel::Info;
+        cfg.cupsd.access_log_level = CfgAccessLevel::All;
+        cfg.files.error_log = Some(dir.join("error_log").to_string_lossy().into_owned());
+        cfg.files.access_log = Some(dir.join("access_log").to_string_lossy().into_owned());
+        cfg.files.page_log = Some(dir.join("page_log").to_string_lossy().into_owned());
+
+        let mgr = LogManager::new(&cfg, LogFormat::Text, false);
+        mgr.err(Level::Info, "perm check");
+        mgr.access(
+            AccessCategory::Query,
+            "127.0.0.1",
+            None,
+            "GET",
+            "/",
+            (1, 1),
+            200,
+            0,
+            "-",
+            "-",
+        );
+        mgr.page("%p", "p1", None, 1, "1 1", &[]);
+        mgr.audit(&AuditEvent {
+            timestamp: None,
+            actor: "alice",
+            peer_ip: "127.0.0.1",
+            auth_method: "basic",
+            operation: "Print-Job",
+            target: "p1",
+            outcome: AuditOutcome::Success,
+            detail: "ok",
+        });
+
+        for name in ["error_log", "access_log", "page_log", "audit_log"] {
+            let mode = std::fs::symlink_metadata(dir.join(name))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o640, "{name} should be created with 0640 mode");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

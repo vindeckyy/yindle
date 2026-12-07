@@ -335,15 +335,17 @@ impl Default for BrowseProtocols {
 #[allow(clippy::struct_excessive_bools)] // TLS option bits mirror upstream _HTTP_TLS_* flags
 pub struct TlsOptions {
     /// Option bits (`_HTTP_TLS_*`): `allow_rc4`, `allow_dh`, `deny_cbc`,
-    /// `no_system`, `no_empty_fragments`.
+    /// `deny_tls10`, `no_system`, `no_empty_fragments`.
     pub allow_rc4: bool,
     /// DH cipher suites allowed.
     pub allow_dh: bool,
-    /// CBC suites denied.
+    /// CBC suites denied (`DenyCBC` — no-op under `rustls`, which only supports AEAD suites).
     pub deny_cbc: bool,
+    /// TLS 1.0 explicitly denied (`DenyTLS1.0` — enforces at least a TLS 1.1 floor).
+    pub deny_tls10: bool,
     /// Skip system trust store.
     pub no_system: bool,
-    /// Minimum TLS version.
+    /// Minimum TLS version (`max(requested_min, deny_floor)`).
     pub min_version: TlsVersion,
     /// Maximum TLS version.
     pub max_version: TlsVersion,
@@ -355,6 +357,7 @@ impl Default for TlsOptions {
             allow_rc4: false,
             allow_dh: false,
             deny_cbc: false,
+            deny_tls10: false,
             no_system: false,
             min_version: TlsVersion::V1_0,
             max_version: TlsVersion::Max,

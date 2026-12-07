@@ -10,7 +10,8 @@
 //!  * Never panics on mismatched/invalid certs or keys (all errors return `io::Result`).
 //!  * Never overwrites existing admin-deployed certificates or keys on parse/match error.
 //!  * Enforces `0700` on the `ssl/` directory and `0600` (`O_NOFOLLOW`) on private keys.
-//!  * Honors `SSLOptions` (`MinTLS1.2`/`MinTLS1.3`/`MaxTLS1.2`/`MaxTLS1.3`, AEAD-only).
+//!  * Honors `SSLOptions` (`MinTLS1.2`/`MinTLS1.3`/`MaxTLS1.2`/`MaxTLS1.3`, AEAD-only;
+//!    `DenyCBC` is accepted as a no-op because `rustls` only negotiates AEAD suites).
 //!  * Supports optional and required mTLS client certificate verification from a CA bundle.
 //!  * Provides [`ReloadableTls`] for atomic, zero-downtime `SIGHUP` certificate rotation.
 
@@ -24,7 +25,7 @@ use rustls::{RootCertStore, ServerConfig, SupportedProtocolVersion};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use tokio_rustls::TlsAcceptor;
 
 #[cfg(unix)]
@@ -104,7 +105,8 @@ pub struct TlsConfig {
     pub min_version: TlsVersion,
     /// Maximum allowed TLS version (`MaxTLS*`).
     pub max_version: TlsVersion,
-    /// Deny CBC cipher suites (`DenyCBC` — rustls always uses AEAD suites only).
+    /// Deny CBC cipher suites (`DenyCBC` — retained for CUPS config compatibility;
+    /// no-op under `rustls`, which only supports AEAD suites).
     pub deny_cbc: bool,
     /// Client certificate verification mode (mTLS).
     pub client_auth: ClientAuth,
@@ -125,19 +127,26 @@ impl TlsConfig {
     /// Parse a CUPS `SSLOptions` directive value into a [`TlsConfig`].
     pub fn from_ssl_options_str(directive: &str) -> io::Result<Self> {
         let mut cfg = Self::default();
+        let mut requested_min = cfg.min_version;
+        let mut deny_floor = TlsVersion::Ssl3;
         for tok in directive.split_whitespace() {
             match tok.to_ascii_lowercase().as_str() {
-                "none" => cfg = Self::default(),
-                "allowssl3" => cfg.min_version = TlsVersion::Ssl3,
-                "mintls1.0" => cfg.min_version = TlsVersion::V1_0,
-                "mintls1.1" | "denytls1.0" => cfg.min_version = TlsVersion::V1_1,
-                "mintls1.2" => cfg.min_version = TlsVersion::V1_2,
-                "mintls1.3" => cfg.min_version = TlsVersion::V1_3,
+                "none" => {
+                    cfg = Self::default();
+                    requested_min = cfg.min_version;
+                    deny_floor = TlsVersion::Ssl3;
+                }
+                "allowssl3" => requested_min = TlsVersion::Ssl3,
+                "mintls1.0" => requested_min = TlsVersion::V1_0,
+                "mintls1.1" => requested_min = TlsVersion::V1_1,
+                "mintls1.2" => requested_min = TlsVersion::V1_2,
+                "mintls1.3" => requested_min = TlsVersion::V1_3,
+                "denytls1.0" => deny_floor = deny_floor.max(TlsVersion::V1_1),
                 "maxtls1.0" => cfg.max_version = TlsVersion::V1_0,
                 "maxtls1.1" => cfg.max_version = TlsVersion::V1_1,
                 "maxtls1.2" => cfg.max_version = TlsVersion::V1_2,
                 "maxtls1.3" => cfg.max_version = TlsVersion::V1_3,
-                "denycbc" => cfg.deny_cbc = true,
+                "denycbc" => cfg.deny_cbc = true, // no-op: rustls only supports AEAD suites
                 "allowrc4" | "allowdh" | "nosystem" | "noemptyfragments" => {}
                 other => {
                     return Err(io::Error::new(
@@ -147,6 +156,7 @@ impl TlsConfig {
                 }
             }
         }
+        cfg.min_version = requested_min.max(deny_floor);
         // Validate version bounds eagerly.
         let _ = select_protocol_versions(cfg.min_version, cfg.max_version)?;
         Ok(cfg)
@@ -227,16 +237,22 @@ impl ServerIdentity {
     }
 }
 
+#[derive(Clone)]
 struct ReloadSource {
     dir: PathBuf,
     cn: String,
     create_self_signed: bool,
 }
 
-struct ReloadableInner {
-    current: RwLock<Arc<ServerConfig>>,
-    tls_config: RwLock<TlsConfig>,
+struct ReloadableState {
+    current: Arc<ServerConfig>,
+    tls_config: TlsConfig,
     source: Option<ReloadSource>,
+}
+
+struct ReloadableInner {
+    state: RwLock<ReloadableState>,
+    reload_lock: Mutex<()>,
 }
 
 /// Hot-reloadable TLS configuration handle for `SIGHUP` certificate rotation.
@@ -261,13 +277,16 @@ impl ReloadableTls {
         let cfg = id.build_server_config(&tls_config)?;
         Ok(Self {
             inner: Arc::new(ReloadableInner {
-                current: RwLock::new(cfg),
-                tls_config: RwLock::new(tls_config),
-                source: Some(ReloadSource {
-                    dir: dir.to_path_buf(),
-                    cn: cn.to_string(),
-                    create_self_signed,
+                state: RwLock::new(ReloadableState {
+                    current: cfg,
+                    tls_config,
+                    source: Some(ReloadSource {
+                        dir: dir.to_path_buf(),
+                        cn: cn.to_string(),
+                        create_self_signed,
+                    }),
                 }),
+                reload_lock: Mutex::new(()),
             }),
         })
     }
@@ -277,9 +296,12 @@ impl ReloadableTls {
     pub fn from_config(config: Arc<ServerConfig>) -> Self {
         Self {
             inner: Arc::new(ReloadableInner {
-                current: RwLock::new(config),
-                tls_config: RwLock::new(TlsConfig::default()),
-                source: None,
+                state: RwLock::new(ReloadableState {
+                    current: config,
+                    tls_config: TlsConfig::default(),
+                    source: None,
+                }),
+                reload_lock: Mutex::new(()),
             }),
         }
     }
@@ -290,9 +312,10 @@ impl ReloadableTls {
         Arc::clone(
             &self
                 .inner
-                .current
+                .state
                 .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .current,
         )
     }
 
@@ -304,11 +327,11 @@ impl ReloadableTls {
 
     /// Atomically replace the active `ServerConfig`.
     pub fn swap(&self, new_config: Arc<ServerConfig>) {
-        *self
-            .inner
-            .current
+        self.inner
+            .state
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = new_config;
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .current = new_config;
     }
 
     /// Reload certificates and keys from disk using the existing [`TlsConfig`].
@@ -316,45 +339,102 @@ impl ReloadableTls {
     /// Atomic: if loading or validation fails, the previous active config
     /// remains untouched and the error is returned.
     pub fn reload(&self) -> io::Result<()> {
-        let opts = self
-            .inner
-            .tls_config
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        self.reload_with_config(opts)
+        self.reload_current_source(None)
     }
 
     /// Reload certificates from disk AND update [`TlsConfig`] atomically.
     pub fn reload_with_config(&self, tls_config: TlsConfig) -> io::Result<()> {
-        let Some(src) = &self.inner.source else {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "TLS handle has no disk source to reload",
-            ));
-        };
-        let id = load_or_create_with_options(&src.dir, &src.cn, src.create_self_signed)?;
-        let new_cfg = id.build_server_config(&tls_config)?;
-        *self
+        self.reload_current_source(Some(tls_config))
+    }
+
+    /// Reload certificates from an updated `(dir, cn, create_self_signed)` source
+    /// AND update [`TlsConfig`] atomically.
+    ///
+    /// If loading or validation fails, the previous active `ServerConfig`,
+    /// `TlsConfig`, and reload source all remain untouched.
+    pub fn reload_from(
+        &self,
+        dir: &Path,
+        cn: &str,
+        create_self_signed: bool,
+        tls_config: TlsConfig,
+    ) -> io::Result<()> {
+        let _guard = self
             .inner
-            .tls_config
+            .reload_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.reload_locked(dir, cn, create_self_signed, tls_config)
+    }
+
+    fn reload_current_source(&self, override_cfg: Option<TlsConfig>) -> io::Result<()> {
+        let _guard = self
+            .inner
+            .reload_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (existing_cfg, src) = {
+            let st = self
+                .inner
+                .state
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(src) = st.source.clone() else {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "TLS handle has no disk source to reload",
+                ));
+            };
+            (st.tls_config.clone(), src)
+        };
+        self.reload_locked(
+            &src.dir,
+            &src.cn,
+            src.create_self_signed,
+            override_cfg.unwrap_or(existing_cfg),
+        )
+    }
+
+    fn reload_locked(
+        &self,
+        dir: &Path,
+        cn: &str,
+        create_self_signed: bool,
+        tls_config: TlsConfig,
+    ) -> io::Result<()> {
+        let id = load_or_create_with_options(dir, cn, create_self_signed)?;
+        let new_cfg = id.build_server_config(&tls_config)?;
+        let new_src = ReloadSource {
+            dir: dir.to_path_buf(),
+            cn: cn.to_string(),
+            create_self_signed,
+        };
+        let mut st = self
+            .inner
+            .state
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = tls_config;
-        self.swap(new_cfg);
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        st.source = Some(new_src);
+        st.tls_config = tls_config;
+        st.current = new_cfg;
         Ok(())
     }
 }
 
-/// Load `{dir}/server.crt|key`, generating a self-signed pair ONLY when both
-/// files are genuinely absent (`cupsdCreateCert`).
+/// Load `{dir}/server.crt|key`, generating a self-signed pair when absent
+/// (`cupsdCreateCert`), or repairing a partial generation safely.
 ///
-/// Never overwrites existing admin-deployed files on parse/mismatch errors.
+/// Never overwrites existing complete admin-deployed certificate/key pairs on
+/// parse/mismatch errors.
 pub fn load_or_create(dir: &Path, cn: &str) -> io::Result<ServerIdentity> {
     load_or_create_with_options(dir, cn, true)
 }
 
 /// Load `{dir}/server.crt|key`, optionally generating a self-signed pair when
-/// BOTH files are absent and `create_self_signed` (`CreateSelfSignedCerts`) is `true`.
+/// absent (or when only one half of an incomplete generation exists) and
+/// `create_self_signed` (`CreateSelfSignedCerts`) is `true`.
+///
+/// When both files exist, existing material is never overwritten on error.
 pub fn load_or_create_with_options(
     dir: &Path,
     cn: &str,
@@ -362,23 +442,56 @@ pub fn load_or_create_with_options(
 ) -> io::Result<ServerIdentity> {
     let crt = dir.join("server.crt");
     let key = dir.join("server.key");
-    let crt_present = path_exists_nofollow(&crt)?;
-    let key_present = path_exists_nofollow(&key)?;
+    let crt_meta = metadata_nofollow(&crt)?;
+    let key_meta = metadata_nofollow(&key)?;
 
-    if crt_present || key_present {
-        // Never overwrite existing admin-deployed certificate or key material.
-        return load(dir);
+    match (crt_meta, key_meta) {
+        (Some(_), Some(_)) => {
+            // Never overwrite existing complete admin-deployed certificate or key material.
+            load(dir)
+        }
+        (Some(meta), None) | (None, Some(meta)) => {
+            if !meta.is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "incomplete non-regular TLS identity entry in {}",
+                        dir.display()
+                    ),
+                ));
+            }
+            if !create_self_signed {
+                let (present, missing) = if path_exists_nofollow(&crt)? {
+                    (&crt, &key)
+                } else {
+                    (&key, &crt)
+                };
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!(
+                        "incomplete TLS identity: {} exists without {} (install matching pair or remove {})",
+                        present.display(),
+                        missing.display(),
+                        present.display()
+                    ),
+                ));
+            }
+            // Partial generation (key without cert or cert without key): regenerate safely.
+            create(dir, cn)
+        }
+        (None, None) => {
+            if !create_self_signed {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!(
+                        "TLS certificate/key absent in {} and CreateSelfSignedCerts is disabled",
+                        dir.display()
+                    ),
+                ));
+            }
+            create(dir, cn)
+        }
     }
-    if !create_self_signed {
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            format!(
-                "TLS certificate/key absent in {} and CreateSelfSignedCerts is disabled",
-                dir.display()
-            ),
-        ));
-    }
-    create(dir, cn)
 }
 
 /// Load and validate `{dir}/server.crt` and `{dir}/server.key` without
@@ -401,15 +514,69 @@ pub fn ssl_dir(server_root: &Path) -> PathBuf {
     server_root.join("ssl")
 }
 
-fn path_exists_nofollow(path: &Path) -> io::Result<bool> {
+fn metadata_nofollow(path: &Path) -> io::Result<Option<std::fs::Metadata>> {
     match std::fs::symlink_metadata(path) {
-        Ok(_) => Ok(true),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Ok(m) => Ok(Some(m)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
     }
 }
 
-/// Generate a self-signed cert + write it (dir `0700`, key `0600` `O_NOFOLLOW`) to `dir`.
+fn path_exists_nofollow(path: &Path) -> io::Result<bool> {
+    Ok(metadata_nofollow(path)?.is_some())
+}
+
+struct TempFilesGuard {
+    paths: Vec<PathBuf>,
+}
+
+impl TempFilesGuard {
+    fn disarm(&mut self) {
+        self.paths.clear();
+    }
+}
+
+impl Drop for TempFilesGuard {
+    fn drop(&mut self) {
+        for p in &self.paths {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+fn remove_stale_tmp_file(path: &Path) -> io::Result<()> {
+    if let Some(meta) = metadata_nofollow(path)? {
+        if !meta.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{} is not a regular file", path.display()),
+            ));
+        }
+        std::fs::remove_file(path)?;
+    }
+    Ok(())
+}
+
+fn sync_dir(dir: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        let f = File::open(dir)?;
+        match f.sync_all() {
+            Ok(()) => Ok(()),
+            // Virtual/pseudo filesystems that do not support directory fsync return EINVAL.
+            Err(e) if e.kind() == io::ErrorKind::InvalidInput => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        Ok(())
+    }
+}
+
+/// Generate a self-signed cert + write it atomically via `.tmp` files (`dir` `0700`,
+/// `key` `0600` `O_NOFOLLOW`, `cert` `0644`, fsync both, rename cert then key, fsync `dir`).
 fn create(dir: &Path, cn: &str) -> io::Result<ServerIdentity> {
     ensure_ssl_dir(dir)?;
     let mut params = rcgen::CertificateParams::new(vec![cn.to_string()]).map_err(to_io)?;
@@ -417,14 +584,46 @@ fn create(dir: &Path, cn: &str) -> io::Result<ServerIdentity> {
     params
         .distinguished_name
         .push(rcgen::DnType::CommonName, cn.to_string());
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let not_before = rcgen::date_time_ymd(1970, 1, 1) + std::time::Duration::from_secs(now_secs);
+    let not_after = not_before + std::time::Duration::from_secs(825 * 86_400);
+    params.not_before = not_before;
+    params.not_after = not_after;
+    params.key_usages = vec![rcgen::KeyUsagePurpose::DigitalSignature];
+    params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
+
     let pair = rcgen::KeyPair::generate().map_err(to_io)?;
     let cert = params.self_signed(&pair).map_err(to_io)?;
     let crt_pem = cert.pem();
     let key_pem = pair.serialize_pem();
+
     let crt_path = dir.join("server.crt");
     let key_path = dir.join("server.key");
-    write_new_file(&key_path, key_pem.as_bytes(), 0o600)?;
-    write_new_file(&crt_path, crt_pem.as_bytes(), 0o644)?;
+    let crt_tmp = dir.join("server.crt.tmp");
+    let key_tmp = dir.join("server.key.tmp");
+
+    remove_stale_tmp_file(&key_tmp)?;
+    remove_stale_tmp_file(&crt_tmp)?;
+
+    let mut guard = TempFilesGuard {
+        paths: vec![key_tmp.clone(), crt_tmp.clone()],
+    };
+    write_new_file(&key_tmp, key_pem.as_bytes(), 0o600)?;
+    write_new_file(&crt_tmp, crt_pem.as_bytes(), 0o644)?;
+
+    // If an interrupted run left an orphaned `server.key` without `server.crt`,
+    // remove it before renaming the new cert so a mid-rename failure never pairs
+    // the new cert with the stale key.
+    if metadata_nofollow(&crt_path)?.is_none() && metadata_nofollow(&key_path)?.is_some() {
+        std::fs::remove_file(&key_path)?;
+    }
+
+    std::fs::rename(&crt_tmp, &crt_path)?;
+    std::fs::rename(&key_tmp, &key_path)?;
+    guard.disarm();
+    sync_dir(dir)?;
     load(dir)
 }
 
@@ -803,7 +1002,21 @@ mod tests {
 
         let c_legacy_min =
             TlsConfig::from_ssl_options_str("AllowSSL3 MinTLS1.0 DenyTLS1.0 MaxTLS1.3").unwrap();
+        assert_eq!(c_legacy_min.min_version, TlsVersion::V1_1);
         assert_eq!(c_legacy_min.max_version, TlsVersion::V1_3);
+
+        // L-7: DenyTLS1.0 must never downgrade MinTLS1.3, regardless of token order.
+        let c13_deny = TlsConfig::from_ssl_options_str("MinTLS1.3 DenyTLS1.0").unwrap();
+        assert_eq!(c13_deny.min_version, TlsVersion::V1_3);
+        let c_deny_first = TlsConfig::from_ssl_options_str("DenyTLS1.0 MinTLS1.3").unwrap();
+        assert_eq!(c_deny_first.min_version, TlsVersion::V1_3);
+        let c_deny_allow_ssl3 = TlsConfig::from_ssl_options_str("DenyTLS1.0 AllowSSL3").unwrap();
+        assert_eq!(c_deny_allow_ssl3.min_version, TlsVersion::V1_1);
+        let c_deny_only = TlsConfig::from_ssl_options_str("DenyTLS1.0").unwrap();
+        assert_eq!(c_deny_only.min_version, TlsVersion::V1_2);
+        let c_reset_then_deny =
+            TlsConfig::from_ssl_options_str("MinTLS1.3 None DenyTLS1.0").unwrap();
+        assert_eq!(c_reset_then_deny.min_version, TlsVersion::V1_2);
 
         // Invalid / conflicting options rejected cleanly.
         assert!(TlsConfig::from_ssl_options_str("MinTLS1.3 MaxTLS1.2").is_err());
@@ -858,6 +1071,36 @@ mod tests {
         };
         let srv_max = id.build_server_config(&c_max).unwrap();
         assert!(run_handshake(srv_max, cli12, "localhost").is_err());
+
+        // L-7 live handshake: MinTLS1.3 DenyTLS1.0 must keep TLS 1.3 minimum and reject TLS 1.2.
+        let srv13_deny = id.build_server_config(&c13_deny).unwrap();
+        let cli13_only = Arc::new(
+            ClientConfig::builder_with_provider(Arc::clone(&provider))
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .with_root_certificates(roots_clone_for_l7(&ca_pem))
+                .with_no_client_auth(),
+        );
+        let cli12_only = Arc::new(
+            ClientConfig::builder_with_provider(Arc::clone(&provider))
+                .with_protocol_versions(&[&rustls::version::TLS12])
+                .unwrap()
+                .with_root_certificates(roots_clone_for_l7(&ca_pem))
+                .with_no_client_auth(),
+        );
+        assert_eq!(
+            run_handshake(Arc::clone(&srv13_deny), cli13_only, "localhost").unwrap(),
+            rustls::ProtocolVersion::TLSv1_3
+        );
+        assert!(run_handshake(srv13_deny, cli12_only, "localhost").is_err());
+    }
+
+    fn roots_clone_for_l7(ca_pem: &str) -> RootCertStore {
+        let mut roots = RootCertStore::empty();
+        for cert in CertificateDer::pem_slice_iter(ca_pem.as_bytes()) {
+            roots.add(cert.unwrap()).unwrap();
+        }
+        roots
     }
 
     #[test]
@@ -962,6 +1205,194 @@ mod tests {
         let static_handle = ReloadableTls::from_config(Arc::clone(&after));
         assert!(Arc::ptr_eq(&static_handle.server_config(), &after));
         assert!(static_handle.reload().is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn handshake_served_leaf_der(
+        server_cfg: Arc<ServerConfig>,
+        trusted_ca_pem: &str,
+        server_name: &str,
+    ) -> CertificateDer<'static> {
+        let provider = crypto_provider();
+        let roots = roots_clone_for_l7(trusted_ca_pem);
+        let client_cfg = Arc::new(
+            ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
+        );
+        let mut srv = ServerConnection::new(server_cfg).unwrap();
+        let mut cli = ClientConnection::new(
+            client_cfg,
+            ServerName::try_from(server_name.to_string()).unwrap(),
+        )
+        .unwrap();
+        let mut buf = Vec::new();
+        for _ in 0..16 {
+            buf.clear();
+            let _ = cli.write_tls(&mut buf);
+            if !buf.is_empty() {
+                srv.read_tls(&mut &buf[..]).unwrap();
+                srv.process_new_packets().unwrap();
+            }
+            buf.clear();
+            let _ = srv.write_tls(&mut buf);
+            if !buf.is_empty() {
+                cli.read_tls(&mut &buf[..]).unwrap();
+                cli.process_new_packets().unwrap();
+            }
+            if !cli.is_handshaking() && !srv.is_handshaking() {
+                break;
+            }
+        }
+        cli.peer_certificates().unwrap()[0].clone().into_owned()
+    }
+
+    #[test]
+    fn reload_from_updates_source_dir_and_rolls_back_on_error() {
+        let dir1 = temp_dir("reload-src-1");
+        let dir2 = temp_dir("reload-src-2");
+        let dir_bad = temp_dir("reload-src-bad");
+        std::fs::create_dir_all(&dir1).unwrap();
+        std::fs::create_dir_all(&dir2).unwrap();
+        std::fs::create_dir_all(&dir_bad).unwrap();
+
+        let (crt1, key1) = gen_self_signed("host1.local");
+        let (crt2, key2) = gen_self_signed("host2.local");
+        let (crt3, key3) = gen_self_signed("host3.local");
+        std::fs::write(dir1.join("server.crt"), &crt1).unwrap();
+        std::fs::write(dir1.join("server.key"), &key1).unwrap();
+        std::fs::write(dir2.join("server.crt"), &crt2).unwrap();
+        std::fs::write(dir2.join("server.key"), &key2).unwrap();
+
+        let handle =
+            ReloadableTls::load_or_create(&dir1, "host1.local", false, TlsConfig::default())
+                .unwrap();
+        let leaf1 = handshake_served_leaf_der(handle.server_config(), &crt1, "host1.local");
+
+        // Switch keychain directory via reload_from -> serves cert from dir2.
+        handle
+            .reload_from(&dir2, "host2.local", false, TlsConfig::default())
+            .unwrap();
+        let cfg2 = handle.server_config();
+        let leaf2 = handshake_served_leaf_der(Arc::clone(&cfg2), &crt2, "host2.local");
+        assert_ne!(leaf1.as_ref(), leaf2.as_ref());
+
+        // Failed reload_from (missing certs with create_self_signed=false) rolls back BOTH config AND source.
+        assert!(handle
+            .reload_from(&dir_bad, "bad.local", false, TlsConfig::default())
+            .is_err());
+        assert!(Arc::ptr_eq(&cfg2, &handle.server_config()));
+
+        // Subsequent plain reload() uses the updated source (dir2), NOT dir1 or dir_bad!
+        std::fs::write(dir2.join("server.crt"), &crt3).unwrap();
+        std::fs::write(dir2.join("server.key"), &key3).unwrap();
+        handle.reload().unwrap();
+        let leaf3 = handshake_served_leaf_der(handle.server_config(), &crt3, "host3.local");
+        assert_ne!(leaf2.as_ref(), leaf3.as_ref());
+
+        let _ = std::fs::remove_dir_all(&dir1);
+        let _ = std::fs::remove_dir_all(&dir2);
+        let _ = std::fs::remove_dir_all(&dir_bad);
+    }
+
+    #[test]
+    fn partial_cert_generation_and_atomic_tmp_recovery() {
+        // 1. Key without cert + CreateSelfSignedCerts=true recovers cleanly without wedging.
+        let dir_key_only = temp_dir("partial-key");
+        std::fs::create_dir_all(&dir_key_only).unwrap();
+        let (_, orphan_key) = gen_self_signed("orphan.local");
+        std::fs::write(dir_key_only.join("server.key"), &orphan_key).unwrap();
+        std::fs::write(dir_key_only.join("server.crt.tmp"), b"stale").unwrap();
+        std::fs::write(dir_key_only.join("server.key.tmp"), b"stale").unwrap();
+
+        let id1 = load_or_create_with_options(&dir_key_only, "localhost", true).unwrap();
+        assert_eq!(id1.certs().len(), 1);
+        assert!(!dir_key_only.join("server.crt.tmp").exists());
+        assert!(!dir_key_only.join("server.key.tmp").exists());
+        assert_ne!(
+            std::fs::read_to_string(dir_key_only.join("server.key")).unwrap(),
+            orphan_key
+        );
+
+        // 2. Cert without key + CreateSelfSignedCerts=true recovers cleanly.
+        let dir_crt_only = temp_dir("partial-crt");
+        std::fs::create_dir_all(&dir_crt_only).unwrap();
+        let (orphan_crt, _) = gen_self_signed("orphan.local");
+        std::fs::write(dir_crt_only.join("server.crt"), &orphan_crt).unwrap();
+
+        let id2 = load_or_create_with_options(&dir_crt_only, "localhost", true).unwrap();
+        assert_eq!(id2.certs().len(), 1);
+        assert!(!dir_crt_only.join("server.crt.tmp").exists());
+        assert!(!dir_crt_only.join("server.key.tmp").exists());
+
+        // 3. Partial state + CreateSelfSignedCerts=false returns explicit error and preserves file.
+        let dir_no_create = temp_dir("partial-nocreate");
+        std::fs::create_dir_all(&dir_no_create).unwrap();
+        std::fs::write(dir_no_create.join("server.key"), &orphan_key).unwrap();
+        let err = load_or_create_with_options(&dir_no_create, "localhost", false)
+            .err()
+            .unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert!(err.to_string().contains("server.key"));
+        assert!(err.to_string().contains("server.crt"));
+        assert_eq!(
+            std::fs::read_to_string(dir_no_create.join("server.key")).unwrap(),
+            orphan_key
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            // 4. Symlink at orphaned server.key or server.crt.tmp must fail closed.
+            let dir_sym = temp_dir("partial-symlink");
+            std::fs::create_dir_all(&dir_sym).unwrap();
+            let target = dir_sym.join("outside.key");
+            std::fs::write(&target, &orphan_key).unwrap();
+            symlink(&target, dir_sym.join("server.key")).unwrap();
+            assert!(load_or_create_with_options(&dir_sym, "localhost", true).is_err());
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), orphan_key);
+
+            let dir_sym_tmp = temp_dir("partial-symlink-tmp");
+            std::fs::create_dir_all(&dir_sym_tmp).unwrap();
+            let tmp_target = dir_sym_tmp.join("outside.txt");
+            std::fs::write(&tmp_target, "keep").unwrap();
+            symlink(&tmp_target, dir_sym_tmp.join("server.crt.tmp")).unwrap();
+            assert!(load_or_create_with_options(&dir_sym_tmp, "localhost", true).is_err());
+            assert_eq!(std::fs::read_to_string(&tmp_target).unwrap(), "keep");
+
+            let _ = std::fs::remove_dir_all(&dir_sym);
+            let _ = std::fs::remove_dir_all(&dir_sym_tmp);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir_key_only);
+        let _ = std::fs::remove_dir_all(&dir_crt_only);
+        let _ = std::fs::remove_dir_all(&dir_no_create);
+    }
+
+    #[test]
+    fn self_signed_cert_profile_sets_bounded_validity_key_usage_and_server_auth_eku() {
+        let dir = temp_dir("profile");
+        let id = load_or_create(&dir, "printer.local").unwrap();
+        let crt_pem = std::fs::read_to_string(dir.join("server.crt")).unwrap();
+        let der = id.certs()[0].as_ref();
+
+        // OID 2.5.29.15 (KeyUsage) and OID 1.3.6.1.5.5.7.3.1 (id-kp-serverAuth EKU) must be encoded.
+        let key_usage_oid: &[u8] = &[0x06, 0x03, 0x55, 0x1d, 0x0f];
+        let server_auth_eku_oid: &[u8] =
+            &[0x06, 0x08, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01];
+        assert!(der.windows(key_usage_oid.len()).any(|w| w == key_usage_oid));
+        assert!(der
+            .windows(server_auth_eku_oid.len())
+            .any(|w| w == server_auth_eku_oid));
+        // Must NOT use rcgen's unbounded 4096-01-01 default.
+        assert!(!der.windows(4).any(|w| w == b"4096"));
+
+        // Verify rustls/webpki accepts the generated cert for TLS server authentication.
+        let leaf = handshake_served_leaf_der(id.server_config(), &crt_pem, "printer.local");
+        assert_eq!(leaf.as_ref(), der);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
