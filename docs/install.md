@@ -49,7 +49,7 @@ docker run -d --name yindle \
   -v cups-spool:/var/spool/cups \
   -v cups-log:/var/log/cups \
   -v cups-cache:/var/cache/cups \
-  ghcr.io/vindeckyy/yindle:0.1.1
+  ghcr.io/vindeckyy/yindle:0.1.2
 ```
 
 Verify the container without touching host CUPS:
@@ -108,7 +108,7 @@ Supported installer flags:
 Download `yindle_<version>-1_amd64.deb` from the [GitHub Releases](https://github.com/vindeckyy/yindle/releases) page:
 
 ```sh
-sudo apt-get install -y ./yindle_0.1.1-1_amd64.deb
+sudo apt-get install -y ./yindle_0.1.2-1_amd64.deb
 ```
 
 The `.deb` declares `Provides: cups, cups-daemon`, `Conflicts: cups, cups-daemon`, `Replaces: cups-daemon`, `Recommends: cups-client, cups-filters`, registers `DEBIAN/conffiles`, sets proper directory/config permissions, and enables `cups.socket` + `cups.path`. You can also build a native Debian package from source via `dpkg-buildpackage -us -uc` using `packaging/debian/`.
@@ -124,8 +124,8 @@ Each release publishes four Linux tarballs:
 Extract and install with the bundled installer:
 
 ```sh
-tar -xzf yindle-0.1.1-x86_64-unknown-linux-gnu.tar.gz
-cd yindle-0.1.1
+tar -xzf yindle-0.1.2-x86_64-unknown-linux-gnu.tar.gz
+cd yindle-0.1.2
 ./install.sh --from .
 ```
 
@@ -188,11 +188,11 @@ Every tagged GitHub release ships `SHA256SUMS`, a CycloneDX SBOM (`yindle-<versi
 sha256sum -c SHA256SUMS --ignore-missing
 
 # 2. Verify SLSA build provenance for a release tarball or .deb (requires gh >= 2.49)
-gh attestation verify yindle-0.1.1-x86_64-unknown-linux-gnu.tar.gz \
+gh attestation verify yindle-0.1.2-x86_64-unknown-linux-gnu.tar.gz \
   --repo vindeckyy/yindle
 
 # 3. Verify container image provenance and SBOM attestations
-gh attestation verify oci://ghcr.io/vindeckyy/yindle:0.1.1 \
+gh attestation verify oci://ghcr.io/vindeckyy/yindle:0.1.2 \
   --repo vindeckyy/yindle
 ```
 

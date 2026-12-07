@@ -166,12 +166,12 @@ Every tagged Yindle release publishes:
 2. Verify SLSA build provenance for a tarball or `.deb` package using the
    GitHub CLI (`gh` >= 2.49):
    ```sh
-   gh attestation verify yindle-0.1.1-x86_64-unknown-linux-gnu.tar.gz \
+   gh attestation verify yindle-0.1.2-x86_64-unknown-linux-gnu.tar.gz \
      --repo vindeckyy/yindle
    ```
 3. Verify container image provenance and SBOM attestations:
    ```sh
-   gh attestation verify oci://ghcr.io/vindeckyy/yindle:0.1.1 \
+   gh attestation verify oci://ghcr.io/vindeckyy/yindle:0.1.2 \
      --repo vindeckyy/yindle
    ```
 

@@ -80,7 +80,7 @@ Multi-arch images (`linux/amd64`, `linux/arm64`) are published to
   ```
 - **Debian / Ubuntu `.deb`** (from [GitHub Releases](https://github.com/vindeckyy/yindle/releases), declares `Provides: cups, cups-daemon`, `Recommends: cups-client, cups-filters`, and `DEBIAN/conffiles`):
   ```sh
-  sudo apt-get install -y ./yindle_0.1.1-1_amd64.deb
+  sudo apt-get install -y ./yindle_0.1.2-1_amd64.deb
   ```
 - **Kubernetes / Helm** ([`deploy/helm/yindle/`](deploy/helm/yindle/Chart.yaml)):
   ```sh

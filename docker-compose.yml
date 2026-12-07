@@ -9,7 +9,7 @@
 #   lpstat -h 127.0.0.1:8631 -t
 services:
   cupsd:
-    image: ${YINDLE_IMAGE:-ghcr.io/vindeckyy/yindle:0.1.1}
+    image: ${YINDLE_IMAGE:-ghcr.io/vindeckyy/yindle:0.1.2}
     build:
       context: .
       dockerfile: Dockerfile

@@ -15,5 +15,5 @@ readme = "../../README.md"
 workspace = true
 
 [dependencies]
-ipp-codec = { path = "../ipp-codec", version = "0.1.0" }
+ipp-codec = { path = "../ipp-codec", version = "0.1.2" }
 time = { version = "0.3", features = ["local-offset", "formatting"] }

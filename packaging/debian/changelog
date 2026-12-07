@@ -1,3 +1,14 @@
+yindle (0.1.2-1) unstable; urgency=medium
+
+  * Enterprise security audit remediations (H-1, M-1..M-5, L-1..L-14, I-1..I-18):
+    IPP device-uri credential redaction, auth/encryption ordering and scheme
+    enforcement, SIGHUP keychain reload, separate container filter UID, single
+    aws-lc-rs crypto stack, and backend/transport hardening.
+  * Full async cupsd scheduler, 68 IPP operations, Landlock sandboxing via
+    cups-exec, production cupsfilter, PAM/nss reentrancy, and >=95% coverage.
+
+ -- vindeckyy <35399491+vindeckyy@users.noreply.github.com>  Mon, 07 Dec 2026 00:00:00 +0000
+
 yindle (0.1.1-1) unstable; urgency=medium
 
   * Initial Debian release of Yindle, a memory-safe CUPS-compatible

@@ -1,6 +1,6 @@
 # Maintainer: vindeckyy <35399491+vindeckyy@users.noreply.github.com>
 pkgname=yindle
-pkgver=0.1.1
+pkgver=0.1.2
 pkgrel=0
 pkgdesc="Memory-safe CUPS-compatible print spooler and IPP scheduler"
 url="https://github.com/vindeckyy/yindle"

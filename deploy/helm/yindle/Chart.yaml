@@ -2,8 +2,8 @@ apiVersion: v2
 name: yindle
 description: Enterprise Helm chart for Yindle — a memory-safe, CUPS-compatible print spooler and IPP scheduler in Rust
 type: application
-version: 0.1.1
-appVersion: "0.1.1"
+version: 0.1.2
+appVersion: "0.1.2"
 home: https://vindeckyy.github.io/yindle/
 sources:
   - https://github.com/vindeckyy/yindle

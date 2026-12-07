@@ -2,7 +2,7 @@
 #
 # Release maintenance (pkgs/by-name/yi/yindle/package.nix):
 #   1. Replace `src.hash` with the SRI hash for tag `v${version}`:
-#        nix-prefetch-github vindeckyy yindle --rev v0.1.1
+#        nix-prefetch-github vindeckyy yindle --rev v0.1.2
 #   2. Replace `cargoHash` with the SRI hash printed by the first Nix build
 #      after updating `src.hash`.
 #   3. Keep `meta.homepage` and `meta.changelog` pointing at the upstream repo.
@@ -14,13 +14,13 @@
 
 rustPlatform.buildRustPackage rec {
   pname = "yindle";
-  version = "0.1.1";
+  version = "0.1.2";
 
   src = fetchFromGitHub {
     owner = "vindeckyy";
     repo = "yindle";
     rev = "v${version}";
-    # Placeholder: update from `nix-prefetch-github vindeckyy yindle --rev v0.1.1` on release.
+    # Placeholder: update from `nix-prefetch-github vindeckyy yindle --rev v0.1.2` on release.
     hash = lib.fakeHash;
   };
 

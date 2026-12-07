@@ -1,6 +1,6 @@
 # Maintainer: vindeckyy <35399491+vindeckyy@users.noreply.github.com>
 pkgname=yindle-bin
-pkgver=0.1.1
+pkgver=0.1.2
 pkgrel=1
 pkgdesc="Memory-safe CUPS 2.x-compatible print spooler and IPP scheduler in Rust (prebuilt release binaries)"
 arch=('x86_64')

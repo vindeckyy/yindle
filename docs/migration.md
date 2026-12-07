@@ -28,8 +28,8 @@ cargo build --workspace --release --locked
 PW_BIN="$PWD/target/release"
 
 # Option B: Unpack a release tarball (x86_64 or aarch64)
-# tar -xzf yindle-0.1.1-x86_64-unknown-linux-gnu.tar.gz
-# PW_BIN="$PWD/yindle-0.1.1/usr/sbin"
+# tar -xzf yindle-0.1.2-x86_64-unknown-linux-gnu.tar.gz
+# PW_BIN="$PWD/yindle-0.1.2/usr/sbin"
 ```
 
 Verify the Yindle binary version:
@@ -209,7 +209,7 @@ The Yindle `.deb` package declares `Provides: cups, cups-daemon`, `Conflicts: cu
 sudo systemctl stop cups.path cups.socket cups.service
 
 # Install Yindle .deb (replaces cups-daemon while keeping cups-client & cups-filters)
-sudo apt-get install -y ./yindle_0.1.1-1_amd64.deb
+sudo apt-get install -y ./yindle_0.1.2-1_amd64.deb
 
 # Validate config & host health, then activate standard CUPS systemd units
 sudo cupsd --check-config
