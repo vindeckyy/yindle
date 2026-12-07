@@ -41,6 +41,8 @@ impl StatusCode {
     pub const EXPECTATION_FAILED: Self = Self(417);
     /// `426 Upgrade Required`.
     pub const UPGRADE_REQUIRED: Self = Self(426);
+    /// `429 Too Many Requests`.
+    pub const TOO_MANY_REQUESTS: Self = Self(429);
     /// `431 Request Header Fields Too Large`.
     pub const HEADER_FIELDS_TOO_LARGE: Self = Self(431);
     /// `500 Internal Server Error`.
@@ -79,6 +81,7 @@ pub fn reason_phrase(code: u16) -> String {
         414 => "URI Too Long",
         417 => "Expectation Failed",
         426 => "Upgrade Required",
+        429 => "Too Many Requests",
         431 => "Request Header Fields Too Large",
         500 => "Internal Server Error",
         501 => "Not Implemented",

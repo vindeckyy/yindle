@@ -29,6 +29,71 @@ pub struct Subject<'a> {
     pub encrypted: bool,
 }
 
+/// Authentication scheme used to establish a [`Subject`]'s identity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthScheme {
+    /// Anonymous / unauthenticated connection.
+    None,
+    /// HTTP `Basic` (PAM / local shadow).
+    Basic,
+    /// HTTP `Bearer` (`OAuth2` / OIDC token).
+    Bearer,
+    /// HTTP `Negotiate` (Kerberos / SPNEGO).
+    Negotiate,
+    /// Unix domain socket `SO_PEERCRED`.
+    PeerCred,
+}
+
+impl AuthScheme {
+    /// Parse a runtime auth-method identifier (`"none"`, `"basic"`, `"bearer"`,
+    /// `"negotiate"`, `"peercred"`) case-insensitively.
+    #[must_use]
+    pub fn parse(method: &str) -> Self {
+        if method.eq_ignore_ascii_case("basic") {
+            Self::Basic
+        } else if method.eq_ignore_ascii_case("bearer") {
+            Self::Bearer
+        } else if method.eq_ignore_ascii_case("peercred") {
+            Self::PeerCred
+        } else if method.eq_ignore_ascii_case("negotiate") {
+            Self::Negotiate
+        } else {
+            Self::None
+        }
+    }
+}
+
+/// Resolve an effective [`AuthType`] by substituting `default_auth` for
+/// [`AuthType::Default`] (mapping a nested `Default` to [`AuthType::Auto`]).
+#[must_use]
+pub const fn resolve_auth_type(loc_auth: AuthType, default_auth: AuthType) -> AuthType {
+    let eff = match loc_auth {
+        AuthType::Default => default_auth,
+        other => other,
+    };
+    match eff {
+        AuthType::Default => AuthType::Auto,
+        other => other,
+    }
+}
+
+/// Returns `true` iff `scheme` satisfies `effective` [`AuthType`].
+///
+/// Unimplemented [`AuthType::Negotiate`] and unauthenticated [`AuthType::None`]
+/// always return `false`.
+#[must_use]
+pub const fn scheme_matches_auth_type(effective: AuthType, scheme: AuthScheme) -> bool {
+    match effective {
+        AuthType::Basic => matches!(scheme, AuthScheme::Basic | AuthScheme::PeerCred),
+        AuthType::Bearer => matches!(scheme, AuthScheme::Bearer),
+        AuthType::Auto => matches!(
+            scheme,
+            AuthScheme::Basic | AuthScheme::PeerCred | AuthScheme::Bearer
+        ),
+        AuthType::Negotiate | AuthType::None | AuthType::Default => false,
+    }
+}
+
 /// Detailed authorization decision for HTTP `<Location>` and IPP `<Policy>` checks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AccessDecision {
@@ -172,25 +237,18 @@ fn is_loopback_addr(addr: IpAddr) -> bool {
     }
 }
 
-/// Evaluate a single [`Location`] ACL against `s` and optional resource `owner`
-/// (job/subscription owner for `@OWNER` checks), returning a structured [`AccessDecision`].
+/// Evaluate host `Allow`/`Deny` + `Order` rules for `loc` against `(addr, host)`.
 #[must_use]
-pub fn check_access(loc: &Location, s: &Subject, owner: Option<&str>) -> AccessDecision {
-    // 1. Encryption requirement.
-    if matches!(loc.encryption, Encryption::Required | Encryption::Always) && !s.encrypted {
-        return AccessDecision::UpgradeRequired;
-    }
-
-    // 2. Host allow/deny + Order evaluation.
+pub fn host_allowed(loc: &Location, addr: IpAddr, host: &str) -> bool {
     let allowed = loc
         .allow
         .iter()
-        .any(|m| m.matches(&s.addr) || m.matches_name(s.host));
+        .any(|m| m.matches(&addr) || m.matches_name(host));
     let denied = loc
         .deny
         .iter()
-        .any(|m| m.matches(&s.addr) || m.matches_name(s.host));
-    let host_ok = match loc.order {
+        .any(|m| m.matches(&addr) || m.matches_name(host));
+    match loc.order {
         // `Order deny,allow` — allow evaluated last, wins ties; empty allows all.
         OrderType::Allow => allowed || !denied,
         // `Order allow,deny` — deny evaluated last, wins ties.
@@ -198,15 +256,61 @@ pub fn check_access(loc: &Location, s: &Subject, owner: Option<&str>) -> AccessD
         // `Deny` masks are configured, loopback is permitted and remote hosts are denied.
         OrderType::Deny => {
             if loc.allow.is_empty() && loc.deny.is_empty() {
-                is_loopback_addr(s.addr)
+                is_loopback_addr(addr)
             } else {
                 !denied && allowed
             }
         }
-    };
+    }
+}
 
-    // 3. Authentication & Require user/group/valid-user/@OWNER/@SYSTEM evaluation.
-    let auth_ok = satisfies_auth(loc, s, owner);
+/// Evaluate a single [`Location`] ACL against `s` and optional resource `owner`
+/// (job/subscription owner for `@OWNER` checks), returning a structured [`AccessDecision`].
+#[must_use]
+pub fn check_access(loc: &Location, s: &Subject, owner: Option<&str>) -> AccessDecision {
+    check_access_inner(loc, s, owner, None)
+}
+
+/// Evaluate a single [`Location`] ACL while also enforcing that `s`'s
+/// authentication [`AuthScheme`] satisfies the resolved `AuthType`.
+#[must_use]
+pub fn check_access_for_auth(
+    loc: &Location,
+    s: &Subject,
+    owner: Option<&str>,
+    auth_scheme: AuthScheme,
+    default_auth_type: AuthType,
+) -> AccessDecision {
+    check_access_inner(loc, s, owner, Some((auth_scheme, default_auth_type)))
+}
+
+fn check_access_inner(
+    loc: &Location,
+    s: &Subject,
+    owner: Option<&str>,
+    auth_ctx: Option<(AuthScheme, AuthType)>,
+) -> AccessDecision {
+    // 1. Encryption requirement.
+    if matches!(loc.encryption, Encryption::Required | Encryption::Always) && !s.encrypted {
+        return AccessDecision::UpgradeRequired;
+    }
+
+    // 2. Host allow/deny + Order evaluation.
+    let host_ok = host_allowed(loc, s.addr, s.host);
+
+    // 3. Authentication, scheme match, & Require user/group/valid-user/@OWNER/@SYSTEM evaluation.
+    let requires_auth = loc.auth_level != AuthLevel::Anon || !loc.names.is_empty();
+    let (scheme_mismatch, challenge_auth) = if let Some((scheme, default_auth)) = auth_ctx {
+        let effective = resolve_auth_type(loc.auth_type, default_auth);
+        let mismatch = loc.auth_type == AuthType::Negotiate
+            || (requires_auth && !scheme_matches_auth_type(effective, scheme));
+        (mismatch, effective)
+    } else {
+        let mismatch = loc.auth_type == AuthType::Negotiate
+            || (requires_auth && loc.auth_type == AuthType::None);
+        (mismatch, loc.auth_type)
+    };
+    let auth_ok = !scheme_mismatch && satisfies_auth(loc, s, owner);
 
     // 4. Combine host & auth under `Satisfy` (default `Satisfy::All`).
     match loc.satisfy {
@@ -215,8 +319,11 @@ pub fn check_access(loc: &Location, s: &Subject, owner: Option<&str>) -> AccessD
                 return AccessDecision::Forbidden;
             }
             if !auth_ok {
-                return if s.user.is_none() {
-                    AccessDecision::AuthRequired(loc.auth_type)
+                if requires_auth && challenge_auth == AuthType::None {
+                    return AccessDecision::Forbidden;
+                }
+                return if s.user.is_none() || scheme_mismatch {
+                    AccessDecision::AuthRequired(challenge_auth)
                 } else {
                     AccessDecision::Forbidden
                 };
@@ -227,8 +334,12 @@ pub fn check_access(loc: &Location, s: &Subject, owner: Option<&str>) -> AccessD
             if host_ok || auth_ok {
                 return AccessDecision::Allowed;
             }
-            if s.user.is_none() && (loc.auth_level != AuthLevel::Anon || !loc.names.is_empty()) {
-                AccessDecision::AuthRequired(loc.auth_type)
+            if requires_auth && (s.user.is_none() || scheme_mismatch) {
+                if challenge_auth == AuthType::None {
+                    AccessDecision::Forbidden
+                } else {
+                    AccessDecision::AuthRequired(challenge_auth)
+                }
             } else {
                 AccessDecision::Forbidden
             }
@@ -251,6 +362,25 @@ pub fn check_location(
     let bit = http_method_bit(method);
     match find_best_location(locations, path, bit) {
         Some(loc) => check_access(loc, s, owner),
+        None => AccessDecision::Forbidden,
+    }
+}
+
+/// Evaluate `<Location>` ACLs while enforcing [`AuthScheme`] against the
+/// location's resolved `AuthType`.
+#[must_use]
+pub fn check_location_for_auth(
+    locations: &[Location],
+    path: &str,
+    method: &str,
+    s: &Subject,
+    owner: Option<&str>,
+    auth_scheme: AuthScheme,
+    default_auth_type: AuthType,
+) -> AccessDecision {
+    let bit = http_method_bit(method);
+    match find_best_location(locations, path, bit) {
+        Some(loc) => check_access_for_auth(loc, s, owner, auth_scheme, default_auth_type),
         None => AccessDecision::Forbidden,
     }
 }
@@ -390,6 +520,28 @@ pub fn check_op(
     };
     match policy_op(pol, op) {
         Some(loc) => check_access(loc, s, owner),
+        None => AccessDecision::Forbidden,
+    }
+}
+
+/// Evaluate an IPP `op` against a named policy while enforcing [`AuthScheme`]
+/// against the resolved `<Limit>` `AuthType`.
+#[must_use]
+pub fn check_op_for_auth(
+    policies: &[Policy],
+    policy_name: Option<&str>,
+    op: u32,
+    s: &Subject,
+    owner: Option<&str>,
+    auth_scheme: AuthScheme,
+    default_auth_type: AuthType,
+) -> AccessDecision {
+    let name = policy_name.unwrap_or("default");
+    let Some(pol) = policies.iter().find(|p| p.name == name) else {
+        return AccessDecision::Forbidden;
+    };
+    match policy_op(pol, op) {
+        Some(loc) => check_access_for_auth(loc, s, owner, auth_scheme, default_auth_type),
         None => AccessDecision::Forbidden,
     }
 }
@@ -1067,5 +1219,182 @@ mod tests {
                 }
             ));
         }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    #[test]
+    fn auth_scheme_enforced_against_effective_auth_type() {
+        assert_eq!(AuthScheme::parse("basic"), AuthScheme::Basic);
+        assert_eq!(AuthScheme::parse("Bearer"), AuthScheme::Bearer);
+        assert_eq!(AuthScheme::parse("peercred"), AuthScheme::PeerCred);
+        assert_eq!(AuthScheme::parse("Negotiate"), AuthScheme::Negotiate);
+        assert_eq!(AuthScheme::parse("unknown"), AuthScheme::None);
+
+        assert_eq!(
+            resolve_auth_type(AuthType::Default, AuthType::Bearer),
+            AuthType::Bearer
+        );
+        assert_eq!(
+            resolve_auth_type(AuthType::Default, AuthType::Default),
+            AuthType::Auto
+        );
+        assert_eq!(
+            resolve_auth_type(AuthType::Basic, AuthType::Bearer),
+            AuthType::Basic
+        );
+
+        let sys_groups = vec!["lpadmin".to_string()];
+        let admin_groups = vec!["lpadmin".to_string()];
+        let alice = Subject {
+            user: Some("alice"),
+            groups: &admin_groups,
+            system_groups: &sys_groups,
+            addr: "127.0.0.1".parse().unwrap(),
+            host: "localhost",
+            encrypted: true,
+        };
+
+        let mut bearer_loc = Location::new("/admin");
+        bearer_loc.auth_type = AuthType::Bearer;
+        bearer_loc.auth_level = AuthLevel::User;
+        bearer_loc.names = vec!["@SYSTEM".into()];
+        assert_eq!(
+            check_access_for_auth(
+                &bearer_loc,
+                &alice,
+                None,
+                AuthScheme::Basic,
+                AuthType::Basic
+            ),
+            AccessDecision::AuthRequired(AuthType::Bearer)
+        );
+        assert_eq!(
+            check_access_for_auth(
+                &bearer_loc,
+                &alice,
+                None,
+                AuthScheme::PeerCred,
+                AuthType::Basic
+            ),
+            AccessDecision::AuthRequired(AuthType::Bearer)
+        );
+        assert_eq!(
+            check_access_for_auth(
+                &bearer_loc,
+                &alice,
+                None,
+                AuthScheme::Bearer,
+                AuthType::Basic
+            ),
+            AccessDecision::Allowed
+        );
+
+        let mut basic_loc = Location::new("/basic");
+        basic_loc.auth_type = AuthType::Basic;
+        basic_loc.auth_level = AuthLevel::ValidUser;
+        assert_eq!(
+            check_access_for_auth(
+                &basic_loc,
+                &alice,
+                None,
+                AuthScheme::Bearer,
+                AuthType::Basic
+            ),
+            AccessDecision::AuthRequired(AuthType::Basic)
+        );
+        assert_eq!(
+            check_access_for_auth(
+                &basic_loc,
+                &alice,
+                None,
+                AuthScheme::PeerCred,
+                AuthType::Basic
+            ),
+            AccessDecision::Allowed
+        );
+
+        // Negotiate fails closed even with Basic/Bearer/PeerCred.
+        let mut neg_loc = Location::new("/neg");
+        neg_loc.auth_type = AuthType::Negotiate;
+        neg_loc.auth_level = AuthLevel::ValidUser;
+        assert_eq!(
+            check_access_for_auth(&neg_loc, &alice, None, AuthScheme::Basic, AuthType::Basic),
+            AccessDecision::AuthRequired(AuthType::Negotiate)
+        );
+
+        // DefaultAuthType Negotiate MUST NOT block anonymous `<Location />` (`AuthLevel::Anon`).
+        let mut anon_loc = Location::new("/");
+        anon_loc.order = OrderType::Allow;
+        assert_eq!(
+            check_access_for_auth(
+                &anon_loc,
+                &local_anon(),
+                None,
+                AuthScheme::None,
+                AuthType::Negotiate
+            ),
+            AccessDecision::Allowed
+        );
+
+        // AuthType None with non-anon Require fails closed as Forbidden.
+        let mut none_req = Location::new("/broken");
+        none_req.auth_type = AuthType::None;
+        none_req.auth_level = AuthLevel::ValidUser;
+        assert_eq!(
+            check_access_for_auth(&none_req, &alice, None, AuthScheme::Basic, AuthType::Basic),
+            AccessDecision::Forbidden
+        );
+
+        // AuthType Auto accepts Basic, PeerCred, and Bearer, rejects Negotiate/None.
+        let mut auto_loc = Location::new("/auto");
+        auto_loc.auth_type = AuthType::Default;
+        auto_loc.auth_level = AuthLevel::ValidUser;
+        for ok in [AuthScheme::Basic, AuthScheme::PeerCred, AuthScheme::Bearer] {
+            assert_eq!(
+                check_access_for_auth(&auto_loc, &alice, None, ok, AuthType::Auto),
+                AccessDecision::Allowed
+            );
+        }
+        assert_eq!(
+            check_access_for_auth(&auto_loc, &alice, None, AuthScheme::None, AuthType::Auto),
+            AccessDecision::AuthRequired(AuthType::Auto)
+        );
+
+        // Policy op enforcement via check_op_for_auth.
+        let pol = Policy {
+            name: "default".into(),
+            ops: vec![PolicyOp {
+                op: 0x4003,
+                loc: bearer_loc.clone(),
+            }],
+            job_access: vec![],
+            job_values: vec![],
+            sub_access: vec![],
+            sub_values: vec![],
+        };
+        assert_eq!(
+            check_op_for_auth(
+                std::slice::from_ref(&pol),
+                None,
+                0x4003,
+                &alice,
+                None,
+                AuthScheme::Basic,
+                AuthType::Basic
+            ),
+            AccessDecision::AuthRequired(AuthType::Bearer)
+        );
+        assert_eq!(
+            check_op_for_auth(
+                &[pol],
+                None,
+                0x4003,
+                &alice,
+                None,
+                AuthScheme::Bearer,
+                AuthType::Basic
+            ),
+            AccessDecision::Allowed
+        );
     }
 }

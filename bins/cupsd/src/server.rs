@@ -16,20 +16,20 @@
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
-use std::io;
+use std::io::{self, Read};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
+use std::time::{Duration, Instant};
 
-use authn::{AuthBackend, Authenticator};
-use authz::{AccessDecision, Subject};
+use authn::{AuthBackend, AuthSchemePolicy, Authenticator};
+use authz::{AccessDecision, AuthScheme, Subject};
 use cups_config::{
-    AuthType, Config, ListenAddr, Location, OrderType, PeerCred, Satisfy, TlsOptions,
-    TlsVersion as CfgTlsVersion,
+    AuthLevel, AuthType, Config, Encryption, ListenAddr, Location, OrderType, PeerCred, Satisfy,
+    TlsOptions, TlsVersion as CfgTlsVersion,
 };
 use cups_dbus::Notifier;
 use cups_log::{AccessCategory, AuditEvent, AuditOutcome, Level};
@@ -47,6 +47,8 @@ use printer::Registry;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, UnixListener};
 use tokio::sync::{watch, Notify, OwnedSemaphorePermit, Semaphore};
+use tokio_rustls::rustls;
+use tokio_rustls::rustls::pki_types::pem::PemObject;
 
 use crate::cgi::{self, CgiContext, DEFAULT_CGI_TIMEOUT};
 use crate::logging::{classify_ipp_op, emit_dbus_event, LogManager};
@@ -57,7 +59,113 @@ use crate::web;
 /// Timeout applied to every TLS handshake (`SSLListen` and RFC 2817 upgrade).
 pub const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 
+const AUTH_FAILURE_WINDOW: Duration = Duration::from_secs(60);
+const AUTH_LOCKOUT_THRESHOLD: u32 = 5;
+const AUTH_LOCKOUT_DURATION: Duration = Duration::from_secs(30);
+const AUTH_THROTTLE_MAX_SOURCES: usize = 4096;
+
 static UNIX_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug, Clone)]
+struct SourceAuthState {
+    failures: u32,
+    last_failure: Instant,
+    blocked_until: Option<Instant>,
+}
+
+struct StateAuthThrottle {
+    metrics_ref: Weak<Metrics>,
+    sources: HashMap<IpAddr, SourceAuthState>,
+}
+
+static AUTH_THROTTLES: OnceLock<Mutex<HashMap<usize, StateAuthThrottle>>> = OnceLock::new();
+
+fn with_state_throttle<R>(
+    state: &DaemonState,
+    f: impl FnOnce(&mut HashMap<IpAddr, SourceAuthState>) -> R,
+) -> R {
+    let lock = AUTH_THROTTLES.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut all = lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    all.retain(|_, entry| entry.metrics_ref.strong_count() > 0);
+    let key = Arc::as_ptr(&state.metrics) as usize;
+    let entry = all.entry(key).or_insert_with(|| StateAuthThrottle {
+        metrics_ref: Arc::downgrade(&state.metrics),
+        sources: HashMap::new(),
+    });
+    f(&mut entry.sources)
+}
+
+fn check_auth_throttle(state: &DaemonState, addr: IpAddr, now: Instant) -> Result<(), u64> {
+    with_state_throttle(state, |sources| {
+        let Some(rec) = sources.get_mut(&addr) else {
+            return Ok(());
+        };
+        if let Some(until) = rec.blocked_until {
+            if now < until {
+                return Err(until.duration_since(now).as_secs().max(1));
+            }
+            rec.blocked_until = None;
+            rec.failures = 0;
+        }
+        if now.saturating_duration_since(rec.last_failure) > AUTH_FAILURE_WINDOW {
+            sources.remove(&addr);
+        }
+        Ok(())
+    })
+}
+
+fn record_auth_failure(state: &DaemonState, addr: IpAddr, now: Instant) -> Duration {
+    with_state_throttle(state, |sources| {
+        if sources.len() >= AUTH_THROTTLE_MAX_SOURCES && !sources.contains_key(&addr) {
+            sources.retain(|_, v| {
+                now.saturating_duration_since(v.last_failure) <= AUTH_FAILURE_WINDOW
+                    || v.blocked_until.is_some_and(|u| u > now)
+            });
+            if sources.len() >= AUTH_THROTTLE_MAX_SOURCES {
+                if let Some(oldest) = sources
+                    .iter()
+                    .min_by_key(|(_, v)| v.last_failure)
+                    .map(|(&ip, _)| ip)
+                {
+                    sources.remove(&oldest);
+                }
+            }
+        }
+
+        let rec = sources.entry(addr).or_insert(SourceAuthState {
+            failures: 0,
+            last_failure: now,
+            blocked_until: None,
+        });
+        if now.saturating_duration_since(rec.last_failure) > AUTH_FAILURE_WINDOW {
+            rec.failures = 0;
+            rec.blocked_until = None;
+        }
+        rec.failures = rec.failures.saturating_add(1);
+        rec.last_failure = now;
+
+        match rec.failures {
+            0 | 1 => Duration::ZERO,
+            2 => Duration::from_millis(25),
+            3 => Duration::from_millis(50),
+            4 => Duration::from_millis(100),
+            _ => {
+                if rec.failures >= AUTH_LOCKOUT_THRESHOLD {
+                    rec.blocked_until = Some(now + AUTH_LOCKOUT_DURATION);
+                }
+                Duration::from_millis(200)
+            }
+        }
+    })
+}
+
+fn record_auth_success(state: &DaemonState, addr: IpAddr) {
+    with_state_throttle(state, |sources| {
+        sources.remove(&addr);
+    });
+}
 
 /// All shared runtime state held by the daemon and passed to listeners & handlers.
 pub struct DaemonState {
@@ -222,9 +330,133 @@ pub fn build_server_config(cfg: &Config) -> ServerConfig {
     }
 }
 
+fn read_env_pair(primary: &str, fallback: &str) -> io::Result<Option<String>> {
+    match std::env::var(primary) {
+        Ok(v) => Ok(Some(v)),
+        Err(std::env::VarError::NotPresent) => match std::env::var(fallback) {
+            Ok(v) => Ok(Some(v)),
+            Err(std::env::VarError::NotPresent) => Ok(None),
+            Err(std::env::VarError::NotUnicode(_)) => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{fallback} is not valid UTF-8"),
+            )),
+        },
+        Err(std::env::VarError::NotUnicode(_)) => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{primary} is not valid UTF-8"),
+        )),
+    }
+}
+
+fn parse_mtls_env(
+    ca: Option<&str>,
+    require_raw: Option<&str>,
+) -> io::Result<Option<(PathBuf, bool)>> {
+    let require = match require_raw {
+        None => false,
+        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" | "on" => true,
+            "false" | "0" | "no" | "off" => false,
+            other => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "invalid YINDLE_MTLS_REQUIRE/PRESSWORK_MTLS_REQUIRE value {other:?}: expected true/false/1/0/yes/no/on/off"
+                    ),
+                ));
+            }
+        },
+    };
+    let ca_trimmed = ca.map(str::trim).filter(|s| !s.is_empty());
+    match (ca_trimmed, require) {
+        (Some(path), req) => Ok(Some((PathBuf::from(path), req))),
+        (None, true) => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "YINDLE_MTLS_REQUIRE/PRESSWORK_MTLS_REQUIRE is enabled without YINDLE_MTLS_CA/PRESSWORK_MTLS_CA",
+        )),
+        (None, false) => Ok(None),
+    }
+}
+
+fn resolve_mtls_env() -> io::Result<Option<(PathBuf, bool)>> {
+    let ca = read_env_pair("YINDLE_MTLS_CA", "PRESSWORK_MTLS_CA")?;
+    let req = read_env_pair("YINDLE_MTLS_REQUIRE", "PRESSWORK_MTLS_REQUIRE")?;
+    parse_mtls_env(ca.as_deref(), req.as_deref())
+}
+
+fn validate_optional_client_ca(path: &Path) -> Result<bool, String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if !meta.file_type().is_file() {
+                return Err(format!(
+                    "ignoring optional client CA {}: must be a regular non-symlink file",
+                    path.display()
+                ));
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => {
+            return Err(format!(
+                "unable to inspect optional client CA {}: {e}",
+                path.display()
+            ));
+        }
+    }
+
+    let file = sys::open_readonly_nofollow(path).map_err(|e| {
+        format!(
+            "unable to safely open optional client CA {}: {e}",
+            path.display()
+        )
+    })?;
+    let mut pem = Vec::new();
+    let max_bytes = 1024 * 1024usize;
+    if let Err(e) = file.take((max_bytes + 1) as u64).read_to_end(&mut pem) {
+        return Err(format!(
+            "unable to read optional client CA {}: {e}",
+            path.display()
+        ));
+    }
+    if pem.len() > max_bytes {
+        return Err(format!(
+            "ignoring optional client CA {}: exceeds 1 MiB limit",
+            path.display()
+        ));
+    }
+
+    let certs = rustls::pki_types::CertificateDer::pem_slice_iter(&pem)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("invalid optional client CA PEM {}: {e}", path.display()))?;
+    let mut roots = rustls::RootCertStore::empty();
+    let (added, _ignored) = roots.add_parsable_certificates(certs);
+    if added == 0 {
+        return Err(format!(
+            "optional client CA {} contains no valid certificates",
+            path.display()
+        ));
+    }
+    let provider = rustls::crypto::CryptoProvider::get_default().map_or_else(
+        || Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
+        Arc::clone,
+    );
+    rustls::server::WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider)
+        .allow_unauthenticated()
+        .build()
+        .map_err(|e| format!("invalid optional client CA {}: {e}", path.display()))?;
+    Ok(true)
+}
+
 /// Convert `cups_config::TlsOptions` + optional mTLS CA path into [`cups_tls::TlsConfig`],
 /// validating through [`TlsConfig::from_ssl_options_str`].
 pub fn build_tls_config(opts: &TlsOptions, ssl_dir: &Path) -> io::Result<TlsConfig> {
+    build_tls_config_with_mtls(opts, ssl_dir, resolve_mtls_env()?)
+}
+
+fn build_tls_config_with_mtls(
+    opts: &TlsOptions,
+    ssl_dir: &Path,
+    mtls_env: Option<(PathBuf, bool)>,
+) -> io::Result<TlsConfig> {
     let mut tokens: Vec<&'static str> = Vec::new();
     match opts.min_version {
         CfgTlsVersion::V1_3 | CfgTlsVersion::Max => tokens.push("MinTLS1.3"),
@@ -242,26 +474,25 @@ pub fn build_tls_config(opts: &TlsOptions, ssl_dir: &Path) -> io::Result<TlsConf
     }
     let mut tls_cfg = TlsConfig::from_ssl_options_str(&tokens.join(" "))?;
 
-    // Optional mTLS client certificate verification when configured via env or `{ssl_dir}/client-ca.pem`.
-    if let Ok(ca_path) =
-        std::env::var("YINDLE_MTLS_CA").or_else(|_| std::env::var("PRESSWORK_MTLS_CA"))
-    {
-        if !ca_path.trim().is_empty() {
-            let require = std::env::var("YINDLE_MTLS_REQUIRE")
-                .or_else(|_| std::env::var("PRESSWORK_MTLS_REQUIRE"))
-                .is_ok_and(|v| {
-                    v.eq_ignore_ascii_case("true") || v == "1" || v.eq_ignore_ascii_case("yes")
-                });
-            tls_cfg.client_auth = if require {
-                ClientAuth::RequiredCaFile(PathBuf::from(ca_path))
-            } else {
-                ClientAuth::OptionalCaFile(PathBuf::from(ca_path))
-            };
-        }
+    // Explicit mTLS env configuration (strictly parsed — invalid values or REQUIRE without CA fail).
+    if let Some((ca_path, require)) = mtls_env {
+        tls_cfg.client_auth = if require {
+            ClientAuth::RequiredCaFile(ca_path)
+        } else {
+            ClientAuth::OptionalCaFile(ca_path)
+        };
     } else {
+        // Optional auto-discovered `{ssl_dir}/client-ca.pem`: must be a valid non-symlink CA file;
+        // malformed/symlinked files log an error and NEVER disable server TLS.
         let default_ca = ssl_dir.join("client-ca.pem");
-        if default_ca.is_file() {
-            tls_cfg.client_auth = ClientAuth::OptionalCaFile(default_ca);
+        match validate_optional_client_ca(&default_ca) {
+            Ok(true) => {
+                tls_cfg.client_auth = ClientAuth::OptionalCaFile(default_ca);
+            }
+            Ok(false) => {}
+            Err(msg) => {
+                tracing::error!("{msg}");
+            }
         }
     }
     Ok(tls_cfg)
@@ -291,23 +522,42 @@ pub fn init_tls(
     server_root: &Path,
     log: &LogManager,
 ) -> io::Result<Option<ReloadableTls>> {
+    init_tls_with_mtls(cfg, server_root, log, resolve_mtls_env())
+}
+
+fn init_tls_with_mtls(
+    cfg: &Config,
+    server_root: &Path,
+    log: &LogManager,
+    mtls_env_res: io::Result<Option<(PathBuf, bool)>>,
+) -> io::Result<Option<ReloadableTls>> {
     let ssl_dir = effective_ssl_dir(cfg, server_root);
     let cn = cfg.cupsd.server_name.clone().unwrap_or_else(local_hostname);
     let has_ssl_listener = cfg.cupsd.listeners.iter().any(|l| l.ssl);
 
-    let tls_cfg = match build_tls_config(&cfg.cupsd.tls_options, &ssl_dir) {
-        Ok(c) => c,
-        Err(e) => {
-            if has_ssl_listener {
-                return Err(e);
-            }
-            log.err(
-                Level::Warn,
-                format!("Invalid TLS options ({e}); encryption disabled"),
-            );
-            return Ok(None);
+    let mtls_env = mtls_env_res.inspect_err(|e| {
+        log.err(Level::Error, format!("Invalid mTLS configuration: {e}"));
+    })?;
+    if mtls_env.is_none() {
+        if let Err(msg) = validate_optional_client_ca(&ssl_dir.join("client-ca.pem")) {
+            log.err(Level::Error, msg);
         }
-    };
+    }
+
+    let tls_cfg =
+        match build_tls_config_with_mtls(&cfg.cupsd.tls_options, &ssl_dir, mtls_env.clone()) {
+            Ok(c) => c,
+            Err(e) => {
+                if has_ssl_listener {
+                    return Err(e);
+                }
+                log.err(
+                    Level::Warn,
+                    format!("Invalid TLS options ({e}); encryption disabled"),
+                );
+                return Ok(None);
+            }
+        };
 
     match ReloadableTls::load_or_create(&ssl_dir, &cn, cfg.files.create_self_signed_certs, tls_cfg)
     {
@@ -319,10 +569,10 @@ pub fn init_tls(
             Ok(Some(handle))
         }
         Err(e) => {
-            if has_ssl_listener {
+            if has_ssl_listener || mtls_env.is_some_and(|(_, require)| require) {
                 log.err(
                     Level::Error,
-                    format!("TLS required by SSLListen/SSLPort but failed to initialize: {e}"),
+                    format!("TLS required by configuration but failed to initialize: {e}"),
                 );
                 return Err(e);
             }
@@ -832,12 +1082,15 @@ enum AuthResult {
 }
 
 /// Authenticate a request using `Authorization` header (offloaded via
-/// `spawn_blocking`) OR `SO_PEERCRED` (only when NO `Authorization` header was sent).
+/// `spawn_blocking` and constrained by `scheme_policy`) OR `SO_PEERCRED`
+/// (only when NO `Authorization` header was sent and `allow_peercred` is true).
 async fn authenticate_request(
     req: &Request,
     conn: &ConnContext,
     cfg: &Config,
     authenticator: &Arc<Authenticator>,
+    scheme_policy: AuthSchemePolicy,
+    allow_peercred: bool,
 ) -> AuthResult {
     if let Some(raw_header) = req.headers.get("authorization") {
         let Some(creds) = authn::parse(raw_header) else {
@@ -848,14 +1101,17 @@ async fn authenticate_request(
         };
         let method = if creds.scheme.eq_ignore_ascii_case("bearer") {
             "bearer"
-        } else {
+        } else if creds.scheme.eq_ignore_ascii_case("basic") {
             "basic"
+        } else {
+            "negotiate"
         };
         let auth = Arc::clone(authenticator);
-        let verified = tokio::task::spawn_blocking(move || auth.authenticate(&creds))
-            .await
-            .ok()
-            .flatten();
+        let verified =
+            tokio::task::spawn_blocking(move || auth.authenticate_for(&creds, scheme_policy))
+                .await
+                .ok()
+                .flatten();
         return match verified {
             Some((user, groups)) => AuthResult::Authenticated {
                 user,
@@ -864,34 +1120,37 @@ async fn authenticate_request(
             },
             None => AuthResult::InvalidAuthHeader {
                 reason: "invalid_credentials",
-                detail: "Invalid credentials supplied in Authorization header",
+                detail: "Invalid or disallowed credentials supplied in Authorization header",
             },
         };
     }
 
-    // `SO_PEERCRED` applies ONLY on Unix domain sockets when no Authorization header was sent.
-    if let Some(uid) = conn.peer_uid {
-        let allowed = match cfg.files.peer_cred {
-            PeerCred::Off => false,
-            PeerCred::RootOnly => uid == 0,
-            PeerCred::On => true,
-        };
-        if allowed {
-            let resolved = tokio::task::spawn_blocking(move || {
-                sys::name_of_uid(uid).map(|u| {
-                    let groups = sys::groups_of(&u);
-                    (u, groups)
+    // `SO_PEERCRED` applies ONLY on Unix domain sockets when no Authorization header was sent
+    // and the effective AuthType permits local peer credentials.
+    if allow_peercred {
+        if let Some(uid) = conn.peer_uid {
+            let allowed = match cfg.files.peer_cred {
+                PeerCred::Off => false,
+                PeerCred::RootOnly => uid == 0,
+                PeerCred::On => true,
+            };
+            if allowed {
+                let resolved = tokio::task::spawn_blocking(move || {
+                    sys::name_of_uid(uid).map(|u| {
+                        let groups = sys::groups_of(&u);
+                        (u, groups)
+                    })
                 })
-            })
-            .await
-            .ok()
-            .flatten();
-            if let Some((user, groups)) = resolved {
-                return AuthResult::Authenticated {
-                    user,
-                    groups,
-                    method: "peercred",
-                };
+                .await
+                .ok()
+                .flatten();
+                if let Some((user, groups)) = resolved {
+                    return AuthResult::Authenticated {
+                        user,
+                        groups,
+                        method: "peercred",
+                    };
+                }
             }
         }
     }
@@ -899,17 +1158,188 @@ async fn authenticate_request(
     AuthResult::Anonymous
 }
 
+/// Resolve `AuthType` and build a `WWW-Authenticate` header value if a supported
+/// scheme applies; returns `None` for unimplemented `Negotiate` and `None`.
+#[must_use]
+pub fn try_www_authenticate_header(required: AuthType, default_auth: AuthType) -> Option<String> {
+    match authz::resolve_auth_type(required, default_auth) {
+        AuthType::Bearer => Some(authn::bearer_challenge("CUPS", None)),
+        AuthType::Basic | AuthType::Auto => Some(authn::basic_challenge("CUPS")),
+        AuthType::Negotiate | AuthType::None | AuthType::Default => None,
+    }
+}
+
 /// Build the `WWW-Authenticate` header value honoring `AuthType` and `DefaultAuthType`.
+///
+/// Returns an empty string for unimplemented [`AuthType::Negotiate`] and
+/// unauthenticated [`AuthType::None`]; callers handling HTTP responses should use
+/// [`try_www_authenticate_header`] and fail closed (`501`/`403`) on `None`.
 #[must_use]
 pub fn www_authenticate_header(required: AuthType, default_auth: AuthType) -> String {
-    let effective = if required == AuthType::Default {
-        default_auth
-    } else {
-        required
-    };
+    try_www_authenticate_header(required, default_auth).unwrap_or_default()
+}
+
+fn policy_accepts_scheme(cfg: &Config, scheme: AuthScheme) -> bool {
+    cfg.cupsd.policies.iter().any(|pol| {
+        pol.ops.iter().any(|p| {
+            let req_auth = p.loc.auth_level != AuthLevel::Anon || !p.loc.names.is_empty();
+            if !req_auth {
+                return false;
+            }
+            let eff = authz::resolve_auth_type(p.loc.auth_type, cfg.cupsd.default_auth_type);
+            authz::scheme_matches_auth_type(eff, scheme)
+        })
+    })
+}
+
+const fn scheme_policy_for_auth_type(effective: AuthType) -> AuthSchemePolicy {
     match effective {
-        AuthType::Bearer => authn::bearer_challenge("CUPS", None),
-        _ => authn::basic_challenge("CUPS"),
+        AuthType::Basic => AuthSchemePolicy::BasicOnly,
+        AuthType::Bearer => AuthSchemePolicy::BearerOnly,
+        AuthType::Auto => AuthSchemePolicy::Auto,
+        AuthType::Negotiate | AuthType::None | AuthType::Default => AuthSchemePolicy::RejectAll,
+    }
+}
+
+fn resolve_request_auth_policy(
+    loc: &Location,
+    cfg: &Config,
+    is_ipp: bool,
+) -> (AuthSchemePolicy, bool, AuthType) {
+    let loc_requires_auth = loc.auth_level != AuthLevel::Anon || !loc.names.is_empty();
+    let loc_effective = authz::resolve_auth_type(loc.auth_type, cfg.cupsd.default_auth_type);
+
+    if loc_requires_auth {
+        let policy = scheme_policy_for_auth_type(loc_effective);
+        let allow_peercred = authz::scheme_matches_auth_type(loc_effective, AuthScheme::PeerCred);
+        return (policy, allow_peercred, loc_effective);
+    }
+
+    if is_ipp {
+        let allow_basic = policy_accepts_scheme(cfg, AuthScheme::Basic)
+            || authz::scheme_matches_auth_type(loc_effective, AuthScheme::Basic);
+        let allow_bearer = policy_accepts_scheme(cfg, AuthScheme::Bearer)
+            || authz::scheme_matches_auth_type(loc_effective, AuthScheme::Bearer);
+        let policy = match (allow_basic, allow_bearer) {
+            (true, true) => AuthSchemePolicy::Auto,
+            (true, false) => AuthSchemePolicy::BasicOnly,
+            (false, true) => AuthSchemePolicy::BearerOnly,
+            (false, false) => AuthSchemePolicy::RejectAll,
+        };
+        let challenge = if !allow_basic && allow_bearer {
+            AuthType::Bearer
+        } else if !allow_basic && !allow_bearer {
+            loc_effective
+        } else {
+            AuthType::Basic
+        };
+        return (policy, true, challenge);
+    }
+
+    if loc.auth_type == AuthType::None {
+        return (AuthSchemePolicy::RejectAll, true, AuthType::None);
+    }
+
+    (
+        scheme_policy_for_auth_type(loc_effective),
+        true,
+        loc_effective,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn deny_response_with_log(
+    state: &DaemonState,
+    conn: &ConnContext,
+    req: &Request,
+    http_ver: (u8, u8),
+    actor: Option<&str>,
+    auth_method: &str,
+    status: StatusCode,
+    metric_reason: &str,
+    detail: &str,
+) -> Response {
+    let host_log = conn.client_addr.to_string();
+    state.metrics.record_auth_failure(metric_reason);
+    state
+        .metrics
+        .record_http_request(req.method.as_str(), status.0);
+    state.log.audit(&AuditEvent {
+        timestamp: None,
+        actor: actor.unwrap_or("anonymous"),
+        peer_ip: &host_log,
+        auth_method,
+        operation: req.method.as_str(),
+        target: &req.uri,
+        outcome: AuditOutcome::Denied,
+        detail,
+    });
+    state.log.access(
+        AccessCategory::Action,
+        &host_log,
+        actor,
+        req.method.as_str(),
+        &req.uri,
+        http_ver,
+        status.0,
+        0,
+        "-",
+        "-",
+    );
+    Response::status(status).with_security_headers()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn auth_challenge_or_fail_closed(
+    state: &DaemonState,
+    conn: &ConnContext,
+    req: &Request,
+    http_ver: (u8, u8),
+    auth_method: &str,
+    required: AuthType,
+    default_auth: AuthType,
+    detail: &str,
+) -> Response {
+    if let Some(chal) = try_www_authenticate_header(required, default_auth) {
+        let mut resp = deny_response_with_log(
+            state,
+            conn,
+            req,
+            http_ver,
+            None,
+            auth_method,
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            detail,
+        );
+        resp.headers.set("WWW-Authenticate", chal);
+        return resp;
+    }
+    let effective = authz::resolve_auth_type(required, default_auth);
+    if effective == AuthType::Negotiate {
+        deny_response_with_log(
+            state,
+            conn,
+            req,
+            http_ver,
+            None,
+            auth_method,
+            StatusCode::NOT_IMPLEMENTED,
+            "unsupported_auth",
+            "AuthType Negotiate is not implemented",
+        )
+    } else {
+        deny_response_with_log(
+            state,
+            conn,
+            req,
+            http_ver,
+            None,
+            auth_method,
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Authentication required but no supported scheme is enabled",
+        )
     }
 }
 
@@ -941,65 +1371,23 @@ pub async fn dispatch_http_request(
         HttpVersion::V10 => (1, 0),
         _ => (1, 1),
     };
+    let locs = effective_locations(&cfg);
+    let peer_host = conn.peer_host.as_deref().unwrap_or("");
 
-    // 1. Authenticate (strict 401 on invalid Authorization header — NEVER fall back to SO_PEERCRED!).
-    let (auth_user, auth_groups, auth_method) =
-        match authenticate_request(&req, &conn, &cfg, &state.authenticator).await {
-            AuthResult::Anonymous => (None, Vec::new(), "none"),
-            AuthResult::Authenticated {
-                user,
-                groups,
-                method,
-            } => (Some(user), groups, method),
-            AuthResult::InvalidAuthHeader { reason, detail } => {
-                state.metrics.record_auth_failure(reason);
-                state.metrics.record_http_request(req.method.as_str(), 401);
-                state.log.audit(&AuditEvent {
-                    timestamp: None,
-                    actor: "anonymous",
-                    peer_ip: &host_log,
-                    auth_method: "invalid",
-                    operation: req.method.as_str(),
-                    target: &req.uri,
-                    outcome: AuditOutcome::Denied,
-                    detail,
-                });
-                state.log.access(
-                    AccessCategory::Action,
-                    &host_log,
-                    None,
-                    req.method.as_str(),
-                    &req.uri,
-                    http_ver,
-                    401,
-                    0,
-                    "-",
-                    "-",
-                );
-                let mut resp = Response::status(StatusCode::UNAUTHORIZED).with_security_headers();
-                resp.headers.set(
-                    "WWW-Authenticate",
-                    www_authenticate_header(AuthType::Default, cfg.cupsd.default_auth_type),
-                );
-                return resp;
-            }
-        };
-
-    // 2. RFC 2817 `OPTIONS *` + `Upgrade: TLS/1.x` pre-TLS handshake seam.
-    if req.method == Method::Options && req.wants_tls_upgrade {
-        let locs = effective_locations(&cfg);
-        let mut upgrade_subj = Subject {
-            user: auth_user.as_deref(),
-            groups: &auth_groups,
+    // 1. RFC 2817 `OPTIONS *` + `Upgrade: TLS/1.x` pre-TLS handshake seam.
+    //    Evaluates host ACL first (`403`) without verifying any Authorization header,
+    //    and returns `101` even if `<Location />` specifies `Encryption Required`.
+    if req.method == Method::Options && req.wants_tls_upgrade && !conn.encrypted {
+        let upgrade_subj = Subject {
+            user: None,
+            groups: &[],
             system_groups: &cfg.files.system_group_names,
             addr: conn.client_addr,
-            host: conn.peer_host.as_deref().unwrap_or(""),
+            host: peer_host,
             encrypted: true, // evaluate host ACL without blocking on pre-upgrade encryption
         };
         let dec = authz::check_location(&locs, "/", "OPTIONS", &upgrade_subj, None);
         if dec == AccessDecision::Forbidden {
-            upgrade_subj.encrypted = conn.encrypted;
-            let _ = upgrade_subj;
             state.metrics.record_auth_failure("forbidden");
             state.metrics.record_http_request("OPTIONS", 403);
             return Response::status(StatusCode::FORBIDDEN).with_security_headers();
@@ -1015,116 +1403,232 @@ pub async fn dispatch_http_request(
         return Response::status(StatusCode::NOT_IMPLEMENTED).with_security_headers();
     }
 
-    // 3. Enforce `<Location>` ACLs via `authz::check_location` on EVERY request!
+    // 2. Resolve matching `<Location>` BEFORE parsing/verifying `Authorization` (M-1).
     let loc_path = if req.method == Method::Options && req.uri == "*" {
         "/"
     } else {
         req.uri.as_str()
     };
+    let method_bit = authz::http_method_bit(req.method.as_str());
+    let Some(loc) = authz::find_best_location(&locs, loc_path, method_bit) else {
+        return deny_response_with_log(
+            &state,
+            &conn,
+            &req,
+            http_ver,
+            None,
+            "none",
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Denied by <Location> ACL",
+        );
+    };
+
+    // Evaluate host ACL first under `Satisfy All` so disallowed hosts never leak 401/426 oracles.
+    let host_ok = authz::host_allowed(loc, conn.client_addr, peer_host);
+    if !host_ok && loc.satisfy == Satisfy::All {
+        return deny_response_with_log(
+            &state,
+            &conn,
+            &req,
+            http_ver,
+            None,
+            "none",
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Denied by <Location> ACL",
+        );
+    }
+
+    // Enforce `<Location>` TLS requirement BEFORE parsing/verifying `Authorization`.
+    if matches!(loc.encryption, Encryption::Required | Encryption::Always) && !conn.encrypted {
+        let mut resp = deny_response_with_log(
+            &state,
+            &conn,
+            &req,
+            http_ver,
+            None,
+            "none",
+            StatusCode::UPGRADE_REQUIRED,
+            "upgrade_required",
+            "TLS encryption required by <Location>",
+        );
+        resp.headers.set("Connection", "Upgrade");
+        resp.headers.set("Upgrade", "TLS/1.2");
+        return resp;
+    }
+
+    let loc_requires_auth = loc.auth_level != AuthLevel::Anon || !loc.names.is_empty();
+    let loc_effective_auth = authz::resolve_auth_type(loc.auth_type, cfg.cupsd.default_auth_type);
+    if loc.satisfy == Satisfy::All || !host_ok {
+        if loc.auth_type == AuthType::Negotiate
+            || (loc_requires_auth && loc_effective_auth == AuthType::Negotiate)
+        {
+            return deny_response_with_log(
+                &state,
+                &conn,
+                &req,
+                http_ver,
+                None,
+                "none",
+                StatusCode::NOT_IMPLEMENTED,
+                "unsupported_auth",
+                "AuthType Negotiate is not implemented",
+            );
+        }
+        if loc_requires_auth && loc_effective_auth == AuthType::None {
+            return deny_response_with_log(
+                &state,
+                &conn,
+                &req,
+                http_ver,
+                None,
+                "none",
+                StatusCode::FORBIDDEN,
+                "forbidden",
+                "AuthType None cannot satisfy authentication requirement",
+            );
+        }
+    }
+
+    let clean_path = req.uri.split(['?', '#']).next().unwrap_or(&req.uri);
+    let is_probe = matches!(req.method, Method::Get | Method::Head)
+        && matches!(clean_path, "/healthz" | "/readyz" | "/metrics");
+    let is_ipp = req.method == Method::Post && is_ipp_content_type(req.content_type());
+
+    // 3. Authenticate (skip PAM/shadow on unauthenticated probe endpoints; enforce throttling
+    //    and strict AuthType scheme matching; NEVER fall back to SO_PEERCRED on invalid header!).
+    let (auth_user, auth_groups, auth_method) = if (is_probe && !loc_requires_auth)
+        || (!is_ipp && !loc_requires_auth && loc.auth_type == AuthType::None)
+    {
+        (None, Vec::new(), "none")
+    } else {
+        if req.headers.contains("authorization") {
+            if let Err(retry_after) = check_auth_throttle(&state, conn.client_addr, Instant::now())
+            {
+                let mut resp = deny_response_with_log(
+                    &state,
+                    &conn,
+                    &req,
+                    http_ver,
+                    None,
+                    "throttled",
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "throttled",
+                    "Authentication attempts temporarily throttled",
+                );
+                resp.headers.set("Retry-After", retry_after.to_string());
+                return resp;
+            }
+        }
+
+        let (scheme_policy, allow_peercred, challenge_type) =
+            resolve_request_auth_policy(loc, &cfg, is_ipp);
+        match authenticate_request(
+            &req,
+            &conn,
+            &cfg,
+            &state.authenticator,
+            scheme_policy,
+            allow_peercred,
+        )
+        .await
+        {
+            AuthResult::Anonymous => (None, Vec::new(), "none"),
+            AuthResult::Authenticated {
+                user,
+                groups,
+                method,
+            } => {
+                if req.headers.contains("authorization") {
+                    record_auth_success(&state, conn.client_addr);
+                }
+                (Some(user), groups, method)
+            }
+            AuthResult::InvalidAuthHeader { reason, detail } => {
+                let delay = record_auth_failure(&state, conn.client_addr, Instant::now());
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+                state.metrics.record_auth_failure(reason);
+                return auth_challenge_or_fail_closed(
+                    &state,
+                    &conn,
+                    &req,
+                    http_ver,
+                    "invalid",
+                    challenge_type,
+                    cfg.cupsd.default_auth_type,
+                    detail,
+                );
+            }
+        }
+    };
+
+    // 4. Enforce `<Location>` ACLs via `authz::check_location_for_auth` on EVERY request!
     let subject = Subject {
         user: auth_user.as_deref(),
         groups: &auth_groups,
         system_groups: &cfg.files.system_group_names,
         addr: conn.client_addr,
-        host: conn.peer_host.as_deref().unwrap_or(""),
+        host: peer_host,
         encrypted: conn.encrypted,
     };
-    let locs = effective_locations(&cfg);
-    match authz::check_location(&locs, loc_path, req.method.as_str(), &subject, None) {
+    let auth_scheme = AuthScheme::parse(auth_method);
+    match authz::check_location_for_auth(
+        &locs,
+        loc_path,
+        req.method.as_str(),
+        &subject,
+        None,
+        auth_scheme,
+        cfg.cupsd.default_auth_type,
+    ) {
         AccessDecision::Allowed => {}
         AccessDecision::UpgradeRequired => {
-            state.metrics.record_auth_failure("upgrade_required");
-            state.metrics.record_http_request(req.method.as_str(), 426);
-            state.log.audit(&AuditEvent {
-                timestamp: None,
-                actor: auth_user.as_deref().unwrap_or("anonymous"),
-                peer_ip: &host_log,
-                auth_method,
-                operation: req.method.as_str(),
-                target: &req.uri,
-                outcome: AuditOutcome::Denied,
-                detail: "TLS encryption required by <Location>",
-            });
-            state.log.access(
-                AccessCategory::Action,
-                &host_log,
-                auth_user.as_deref(),
-                req.method.as_str(),
-                &req.uri,
+            let mut resp = deny_response_with_log(
+                &state,
+                &conn,
+                &req,
                 http_ver,
-                426,
-                0,
-                "-",
-                "-",
+                auth_user.as_deref(),
+                auth_method,
+                StatusCode::UPGRADE_REQUIRED,
+                "upgrade_required",
+                "TLS encryption required by <Location>",
             );
-            let mut resp = Response::status(StatusCode::UPGRADE_REQUIRED).with_security_headers();
             resp.headers.set("Connection", "Upgrade");
             resp.headers.set("Upgrade", "TLS/1.2");
             return resp;
         }
         AccessDecision::AuthRequired(required_auth) => {
-            state.metrics.record_auth_failure("unauthorized");
-            state.metrics.record_http_request(req.method.as_str(), 401);
-            state.log.audit(&AuditEvent {
-                timestamp: None,
-                actor: "anonymous",
-                peer_ip: &host_log,
-                auth_method,
-                operation: req.method.as_str(),
-                target: &req.uri,
-                outcome: AuditOutcome::Denied,
-                detail: "Authentication required by <Location>",
-            });
-            state.log.access(
-                AccessCategory::Action,
-                &host_log,
-                None,
-                req.method.as_str(),
-                &req.uri,
+            return auth_challenge_or_fail_closed(
+                &state,
+                &conn,
+                &req,
                 http_ver,
-                401,
-                0,
-                "-",
-                "-",
+                auth_method,
+                required_auth,
+                cfg.cupsd.default_auth_type,
+                "Authentication required by <Location>",
             );
-            let mut resp = Response::status(StatusCode::UNAUTHORIZED).with_security_headers();
-            resp.headers.set(
-                "WWW-Authenticate",
-                www_authenticate_header(required_auth, cfg.cupsd.default_auth_type),
-            );
-            return resp;
         }
         AccessDecision::Forbidden => {
-            state.metrics.record_auth_failure("forbidden");
-            state.metrics.record_http_request(req.method.as_str(), 403);
-            state.log.audit(&AuditEvent {
-                timestamp: None,
-                actor: auth_user.as_deref().unwrap_or("anonymous"),
-                peer_ip: &host_log,
-                auth_method,
-                operation: req.method.as_str(),
-                target: &req.uri,
-                outcome: AuditOutcome::Denied,
-                detail: "Denied by <Location> ACL",
-            });
-            state.log.access(
-                AccessCategory::Action,
-                &host_log,
-                auth_user.as_deref(),
-                req.method.as_str(),
-                &req.uri,
+            return deny_response_with_log(
+                &state,
+                &conn,
+                &req,
                 http_ver,
-                403,
-                0,
-                "-",
-                "-",
+                auth_user.as_deref(),
+                auth_method,
+                StatusCode::FORBIDDEN,
+                "forbidden",
+                "Denied by <Location> ACL",
             );
-            return Response::status(StatusCode::FORBIDDEN).with_security_headers();
         }
     }
 
-    // 4. Built-in observability probes (`/healthz`, `/readyz`, `/metrics`).
-    let clean_path = req.uri.split(['?', '#']).next().unwrap_or(&req.uri);
+    // 5. Built-in observability probes (`/healthz`, `/readyz`, `/metrics`).
     if matches!(req.method, Method::Get | Method::Head) {
         let probe_resp = match clean_path {
             "/healthz" => Some(state.metrics.healthz_response()),
@@ -1424,16 +1928,21 @@ async fn dispatch_ipp_async(
         r.headers.set("Upgrade", "TLS/1.2");
         (426u16, r)
     } else if outcome.need_auth {
-        state.metrics.record_auth_failure("unauthorized");
-        let mut r = Response::ipp(StatusCode::UNAUTHORIZED, encoded);
-        r.headers.set(
-            "WWW-Authenticate",
-            www_authenticate_header(
-                outcome.auth_type.unwrap_or(AuthType::Default),
-                cfg.cupsd.default_auth_type,
-            ),
-        );
-        (401u16, r)
+        let req_auth = outcome.auth_type.unwrap_or(AuthType::Default);
+        if let Some(chal) = try_www_authenticate_header(req_auth, cfg.cupsd.default_auth_type) {
+            state.metrics.record_auth_failure("unauthorized");
+            let mut r = Response::ipp(StatusCode::UNAUTHORIZED, encoded);
+            r.headers.set("WWW-Authenticate", chal);
+            (401u16, r)
+        } else if authz::resolve_auth_type(req_auth, cfg.cupsd.default_auth_type)
+            == AuthType::Negotiate
+        {
+            state.metrics.record_auth_failure("unsupported_auth");
+            (501u16, Response::ipp(StatusCode::NOT_IMPLEMENTED, encoded))
+        } else {
+            state.metrics.record_auth_failure("forbidden");
+            (403u16, Response::ipp(StatusCode::FORBIDDEN, encoded))
+        }
     } else {
         if matches!(
             outcome.response.code,
@@ -1653,7 +2162,7 @@ DefaultAuthType Basic
   Order allow,deny
   Allow from 127.0.0.1
 </Location>
-<Location /admin>
+<Location /admin-gate>
   AuthType Bearer
   Require user @SYSTEM
   Encryption Required
@@ -1691,13 +2200,13 @@ DefaultAuthType Basic
         let r2 = dispatch_http_request(Arc::clone(&state), local_conn.clone(), bad_creds).await;
         assert_eq!(r2.status, StatusCode::UNAUTHORIZED);
 
-        // 2. `/admin` requires TLS -> 426 Upgrade Required on plaintext
-        let admin_plain = make_req(Method::Get, "/admin", &[], vec![]);
+        // 2. `/admin-gate` requires TLS -> 426 Upgrade Required on plaintext
+        let admin_plain = make_req(Method::Get, "/admin-gate", &[], vec![]);
         let r3 = dispatch_http_request(Arc::clone(&state), local_conn.clone(), admin_plain).await;
         assert_eq!(r3.status, StatusCode::UPGRADE_REQUIRED);
         assert_eq!(r3.headers.get("upgrade"), Some("TLS/1.2"));
 
-        // 3. `/admin` over TLS without auth (and no peercred) -> 401 with Bearer challenge
+        // 3. `/admin-gate` over TLS without auth (and no peercred) -> 401 with Bearer challenge
         let tls_anon = ConnContext {
             encrypted: true,
             peer_uid: None,
@@ -1706,7 +2215,7 @@ DefaultAuthType Basic
         let r4 = dispatch_http_request(
             Arc::clone(&state),
             tls_anon.clone(),
-            make_req(Method::Get, "/admin", &[], vec![]),
+            make_req(Method::Get, "/admin-gate", &[], vec![]),
         )
         .await;
         assert_eq!(r4.status, StatusCode::UNAUTHORIZED);
@@ -1782,7 +2291,7 @@ DefaultAuthType Basic
         let ipp_bytes = ipp_codec::encode(&ipp).unwrap();
         let ipp_req = make_req(
             Method::Post,
-            "/",
+            "/admin-gate",
             &[
                 ("Content-Type", "application/ipp"),
                 ("Authorization", "Bearer good-token"),
@@ -2017,7 +2526,7 @@ DefaultAuthType Basic
 </Location>
 <Policy default>
   <Limit CUPS-Add-Modify-Printer>
-    AuthType Basic
+    AuthType Bearer
     Require user @SYSTEM
     Order deny,allow
   </Limit>
@@ -2183,7 +2692,7 @@ DefaultAuthType Basic
             .await;
         assert_eq!(r.status, StatusCode::BAD_REQUEST);
 
-        // Anonymous CUPS-Add-Modify-Printer -> IPP need_auth -> HTTP 401 + Basic challenge.
+        // Anonymous CUPS-Add-Modify-Printer -> IPP need_auth -> HTTP 401 + Bearer challenge.
         let mut add = ipp_request(op::CUPS_ADD_MODIFY_PRINTER, Some("q1"));
         add.group_mut(tags::PRINTER).attributes.push(Attribute::new(
             "device-uri",
@@ -2202,7 +2711,7 @@ DefaultAuthType Basic
             .headers
             .get("www-authenticate")
             .unwrap()
-            .starts_with("Basic"));
+            .starts_with("Bearer"));
 
         // Authenticated (Bearer -> admin-user in @SYSTEM) succeeds and fires events.
         let r = dispatch_http_request(
@@ -2445,10 +2954,13 @@ DefaultAuthType Basic
             &covered
         ));
 
-        // TLS option variants and mTLS CA discovery.
+        // TLS option variants and valid mTLS CA discovery.
+        let ca_seed_dir = dir.join("ca_seed");
+        let _ = cups_tls::load_or_create(&ca_seed_dir, "test-client-ca").unwrap();
+        let valid_ca_pem = std::fs::read(ca_seed_dir.join("server.crt")).unwrap();
         let ssl_dir = dir.join("ssl");
         std::fs::create_dir_all(&ssl_dir).unwrap();
-        std::fs::write(ssl_dir.join("client-ca.pem"), b"pem").unwrap();
+        std::fs::write(ssl_dir.join("client-ca.pem"), &valid_ca_pem).unwrap();
         let mut opts = cfg.cupsd.tls_options.clone();
         opts.min_version = CfgTlsVersion::V1_3;
         opts.max_version = CfgTlsVersion::V1_3;
@@ -2484,6 +2996,532 @@ DefaultAuthType Basic
         let mut sized = cfg.clone();
         sized.cupsd.max_request_size = 4096;
         assert_eq!(build_server_config(&sized).max_body, Some(4096));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[allow(clippy::too_many_lines)]
+    #[tokio::test]
+    async fn m1_encryption_and_host_acl_precede_auth_and_throttling() {
+        let dir = tmp_dir("m1_order_throttle");
+        let conf = "\
+DefaultAuthType Basic
+<Location />
+  Order allow,deny
+  Allow from 127.0.0.1
+</Location>
+<Location /admin-gate>
+  AuthType Bearer
+  Require user @SYSTEM
+  Encryption Required
+  Order allow,deny
+  Allow from 127.0.0.1
+</Location>
+";
+        let state = test_state(&dir, conf);
+        let local_plain = ConnContext {
+            local: true,
+            port: 631,
+            client_addr: "127.0.0.1".parse().unwrap(),
+            peer_host: Some("localhost".into()),
+            peer_uid: None,
+            encrypted: false,
+        };
+        let remote_plain = ConnContext {
+            local: false,
+            port: 631,
+            client_addr: "203.0.113.5".parse().unwrap(),
+            peer_host: None,
+            peer_uid: None,
+            encrypted: false,
+        };
+
+        // 1. M-1: Plaintext `/admin-gate` returns 426 BEFORE parsing/verifying credentials
+        //    (valid Bearer, invalid Basic, and malformed header all return identical 426!).
+        for auth in [
+            "Bearer good-token",
+            "Basic bm9ib2R5Ondyb25n",
+            "MalformedNoParam",
+        ] {
+            let r = dispatch_http_request(
+                Arc::clone(&state),
+                local_plain.clone(),
+                make_req(
+                    Method::Get,
+                    "/admin-gate",
+                    &[("Authorization", auth)],
+                    vec![],
+                ),
+            )
+            .await;
+            assert_eq!(r.status, StatusCode::UPGRADE_REQUIRED, "auth={auth}");
+            assert_eq!(r.headers.get("upgrade"), Some("TLS/1.2"));
+        }
+
+        // 2. M-1: Disallowed remote host gets 403 (never 426 on /admin-gate or 401 oracle on /healthz).
+        let r_rem_admin = dispatch_http_request(
+            Arc::clone(&state),
+            remote_plain.clone(),
+            make_req(
+                Method::Get,
+                "/admin-gate",
+                &[("Authorization", "Basic bm9ib2R5Ondyb25n")],
+                vec![],
+            ),
+        )
+        .await;
+        assert_eq!(r_rem_admin.status, StatusCode::FORBIDDEN);
+
+        let r_rem_hz = dispatch_http_request(
+            Arc::clone(&state),
+            remote_plain,
+            make_req(
+                Method::Get,
+                "/healthz",
+                &[("Authorization", "Basic bm9ib2R5Ondyb25n")],
+                vec![],
+            ),
+        )
+        .await;
+        assert_eq!(r_rem_hz.status, StatusCode::FORBIDDEN);
+
+        // 3. M-1: Allowed host hitting `/healthz` with bad Authorization never invokes auth or leaks 401.
+        let r_local_hz = dispatch_http_request(
+            Arc::clone(&state),
+            local_plain.clone(),
+            make_req(
+                Method::Get,
+                "/healthz",
+                &[("Authorization", "Basic bm9ib2R5Ondyb25n")],
+                vec![],
+            ),
+        )
+        .await;
+        assert_eq!(r_local_hz.status, StatusCode::OK);
+
+        // 4. M-1: Bounded per-source auth-failure throttling locks out repeated failures -> 429.
+        let tls_local = ConnContext {
+            encrypted: true,
+            ..local_plain
+        };
+        for attempt in 0..AUTH_LOCKOUT_THRESHOLD {
+            let r = dispatch_http_request(
+                Arc::clone(&state),
+                tls_local.clone(),
+                make_req(
+                    Method::Get,
+                    "/admin-gate",
+                    &[("Authorization", "Bearer wrong-token")],
+                    vec![],
+                ),
+            )
+            .await;
+            assert_eq!(
+                r.status,
+                StatusCode::UNAUTHORIZED,
+                "attempt {attempt} should still return 401 before lockout"
+            );
+        }
+        // Even a valid token from the throttled source IP is blocked with 429 during cooldown!
+        let r_locked = dispatch_http_request(
+            Arc::clone(&state),
+            tls_local,
+            make_req(
+                Method::Get,
+                "/admin-gate",
+                &[("Authorization", "Bearer good-token")],
+                vec![],
+            ),
+        )
+        .await;
+        assert_eq!(r_locked.status, StatusCode::TOO_MANY_REQUESTS);
+        assert!(r_locked.headers.get("retry-after").is_some());
+
+        // Different source IP / fresh state is unaffected, and successful auth resets failures
+        // before lockout.
+        let dir2 = tmp_dir("m1_reset");
+        let state2 = test_state(&dir2, conf);
+        std::fs::create_dir_all(dir2.join("doc-root").join("admin-gate")).unwrap();
+        std::fs::write(dir2.join("doc-root").join("admin-gate").join("ok"), b"ok").unwrap();
+        let tls_local2 = ConnContext {
+            local: true,
+            port: 631,
+            client_addr: "127.0.0.1".parse().unwrap(),
+            peer_host: Some("localhost".into()),
+            peer_uid: None,
+            encrypted: true,
+        };
+        for _ in 0..(AUTH_LOCKOUT_THRESHOLD - 1) {
+            let r = dispatch_http_request(
+                Arc::clone(&state2),
+                tls_local2.clone(),
+                make_req(
+                    Method::Get,
+                    "/admin-gate/ok",
+                    &[("Authorization", "Bearer wrong-token")],
+                    vec![],
+                ),
+            )
+            .await;
+            assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+        }
+        let r_ok = dispatch_http_request(
+            Arc::clone(&state2),
+            tls_local2,
+            make_req(
+                Method::Get,
+                "/admin-gate/ok",
+                &[("Authorization", "Bearer good-token")],
+                vec![],
+            ),
+        )
+        .await;
+        assert_eq!(r_ok.status, StatusCode::OK);
+        assert_eq!(r_ok.body, b"ok");
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    #[allow(clippy::too_many_lines)]
+    #[tokio::test]
+    async fn m2_i17_auth_type_scheme_enforcement_and_negotiate_fail_closed() {
+        let dir = tmp_dir("m2_schemes");
+        let conf = "\
+DefaultAuthType Negotiate
+<Location />
+  Encryption Required
+  Order allow,deny
+  Allow from 127.0.0.1
+</Location>
+<Location /bearer>
+  AuthType Bearer
+  Require user @SYSTEM
+  Order allow,deny
+  Allow from 127.0.0.1
+</Location>
+<Location /basic>
+  AuthType Basic
+  Require valid-user
+  Order allow,deny
+  Allow from 127.0.0.1
+</Location>
+<Location /neg>
+  AuthType Negotiate
+  Require valid-user
+  Order allow,deny
+  Allow from 127.0.0.1
+</Location>
+<Location /def>
+  AuthType Default
+  Require valid-user
+  Order allow,deny
+  Allow from 127.0.0.1
+</Location>
+<Location /any.html>
+  AuthType Bearer
+  Require user @SYSTEM
+  Order deny,allow
+  Deny from all
+  Allow from 127.0.0.1
+  Satisfy Any
+</Location>
+";
+        let state = test_state(&dir, conf);
+        let plain_conn = ConnContext {
+            local: true,
+            port: 631,
+            client_addr: "127.0.0.1".parse().unwrap(),
+            peer_host: Some("localhost".into()),
+            peer_uid: Some(0),
+            encrypted: false,
+        };
+        let tls_conn = ConnContext {
+            encrypted: true,
+            ..plain_conn.clone()
+        };
+
+        // 1. RFC 2817 OPTIONS * upgrade still yields 101 even when `<Location />` has Encryption Required,
+        //    and ignores any attached Authorization header without running PAM/shadow!
+        let mut opt_up = make_req(
+            Method::Options,
+            "*",
+            &[
+                ("Connection", "Upgrade"),
+                ("Upgrade", "TLS/1.2"),
+                ("Authorization", "Basic bm9ib2R5Ondyb25n"),
+            ],
+            vec![],
+        );
+        opt_up.wants_tls_upgrade = true;
+        let r_up = dispatch_http_request(Arc::clone(&state), plain_conn, opt_up).await;
+        assert_eq!(r_up.status, StatusCode::SWITCHING_PROTOCOLS);
+
+        // 2. `/bearer` (`AuthType Bearer`) rejects Basic and Unix peercred -> 401 + Bearer challenge!
+        let r_basic_on_bearer = dispatch_http_request(
+            Arc::clone(&state),
+            tls_conn.clone(),
+            make_req(
+                Method::Get,
+                "/bearer",
+                &[("Authorization", "Basic cm9vdDpzZWNyZXQ=")],
+                vec![],
+            ),
+        )
+        .await;
+        assert_eq!(r_basic_on_bearer.status, StatusCode::UNAUTHORIZED);
+        assert!(r_basic_on_bearer
+            .headers
+            .get("www-authenticate")
+            .unwrap()
+            .starts_with("Bearer "));
+
+        let r_peer_on_bearer = dispatch_http_request(
+            Arc::clone(&state),
+            tls_conn.clone(),
+            make_req(Method::Get, "/bearer", &[], vec![]),
+        )
+        .await;
+        assert_eq!(r_peer_on_bearer.status, StatusCode::UNAUTHORIZED);
+        assert!(r_peer_on_bearer
+            .headers
+            .get("www-authenticate")
+            .unwrap()
+            .starts_with("Bearer "));
+
+        // 3. `/basic` (`AuthType Basic`) rejects even a valid Bearer token -> 401 + Basic challenge!
+        let r_bearer_on_basic = dispatch_http_request(
+            Arc::clone(&state),
+            tls_conn.clone(),
+            make_req(
+                Method::Get,
+                "/basic",
+                &[("Authorization", "Bearer good-token")],
+                vec![],
+            ),
+        )
+        .await;
+        assert_eq!(r_bearer_on_basic.status, StatusCode::UNAUTHORIZED);
+        assert!(r_bearer_on_basic
+            .headers
+            .get("www-authenticate")
+            .unwrap()
+            .starts_with("Basic "));
+
+        // 4. `/neg` (`AuthType Negotiate`) and `/def` (`DefaultAuthType Negotiate`) fail closed (501, NO Basic challenge!).
+        for path in ["/neg", "/def"] {
+            for auth in [None, Some("Bearer good-token"), Some("Negotiate YIIF")] {
+                let mut hdrs = Vec::new();
+                if let Some(a) = auth {
+                    hdrs.push(("Authorization", a));
+                }
+                let r = dispatch_http_request(
+                    Arc::clone(&state),
+                    tls_conn.clone(),
+                    make_req(Method::Get, path, &hdrs, vec![]),
+                )
+                .await;
+                assert_eq!(
+                    r.status,
+                    StatusCode::NOT_IMPLEMENTED,
+                    "path={path} auth={auth:?}"
+                );
+                assert!(r.headers.get("www-authenticate").is_none());
+            }
+        }
+
+        // 5. `Satisfy Any` over TLS allows remote client (`!host_ok`) when valid Bearer token is presented!
+        std::fs::write(dir.join("doc-root").join("any.html"), b"any-ok").unwrap();
+        let remote_tls = ConnContext {
+            local: false,
+            client_addr: "203.0.113.9".parse().unwrap(),
+            peer_host: None,
+            peer_uid: None,
+            encrypted: true,
+            port: 631,
+        };
+        let r_any_ok = dispatch_http_request(
+            Arc::clone(&state),
+            remote_tls,
+            make_req(
+                Method::Get,
+                "/any.html",
+                &[("Authorization", "Bearer good-token")],
+                vec![],
+            ),
+        )
+        .await;
+        assert_eq!(r_any_ok.status, StatusCode::OK);
+        assert_eq!(r_any_ok.body, b"any-ok");
+
+        // 5b. `DefaultAuthType Negotiate` MUST NOT break anonymous `<Location />` (`AuthLevel::Anon`).
+        let r_anon_health = dispatch_http_request(
+            Arc::clone(&state),
+            tls_conn,
+            make_req(Method::Get, "/healthz", &[], vec![]),
+        )
+        .await;
+        assert_eq!(r_anon_health.status, StatusCode::OK);
+
+        // 6. I-17: `try_www_authenticate_header` never falls back to Basic for Negotiate or None.
+        assert_eq!(
+            try_www_authenticate_header(AuthType::Negotiate, AuthType::Basic),
+            None
+        );
+        assert_eq!(
+            try_www_authenticate_header(AuthType::Default, AuthType::Negotiate),
+            None
+        );
+        assert_eq!(
+            try_www_authenticate_header(AuthType::None, AuthType::Basic),
+            None
+        );
+        assert!(
+            try_www_authenticate_header(AuthType::Default, AuthType::Auto)
+                .unwrap()
+                .starts_with("Basic ")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn m3_mtls_client_cert_remains_anonymous_without_http_auth() {
+        let dir = tmp_dir("m3_mtls_gate");
+        let conf = "\
+LogLevel info
+DefaultAuthType Bearer
+<Location /admin-gate>
+  AuthType Bearer
+  Require user @SYSTEM
+  Encryption Required
+  Order allow,deny
+  Allow from 127.0.0.1
+</Location>
+";
+        let state = test_state(&dir, conf);
+
+        // Install an optional client CA in `dir/ssl/client-ca.pem` using a generated self-signed cert.
+        let ca_seed_dir = dir.join("ca_seed");
+        let _ = cups_tls::load_or_create(&ca_seed_dir, "client.local").unwrap();
+        let cli_crt_pem = std::fs::read(ca_seed_dir.join("server.crt")).unwrap();
+        let cli_key_pem = std::fs::read(ca_seed_dir.join("server.key")).unwrap();
+        let ssl_dir = dir.join("ssl");
+        std::fs::write(ssl_dir.join("client-ca.pem"), &cli_crt_pem).unwrap();
+
+        let cfg = state.current_cfg();
+        let tls_cfg = build_tls_config(&cfg.cupsd.tls_options, &ssl_dir).unwrap();
+        assert!(matches!(tls_cfg.client_auth, ClientAuth::OptionalCaFile(_)));
+        let reloadable =
+            ReloadableTls::load_or_create(&ssl_dir, "localhost", true, tls_cfg).unwrap();
+        *state.tls.write().unwrap() = Some(reloadable);
+
+        let (tx, rx) = watch::channel(false);
+        let ssl_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ssl_addr = ssl_listener.local_addr().unwrap();
+        let srv_task = tokio::spawn(accept_tcp_loop(ssl_listener, true, Arc::clone(&state), rx));
+
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let cli_certs: Vec<_> = rustls::pki_types::CertificateDer::pem_slice_iter(&cli_crt_pem)
+            .map(Result::unwrap)
+            .collect();
+        let cli_key = rustls::pki_types::PrivateKeyDer::from_pem_slice(&cli_key_pem).unwrap();
+        let cli_cfg = rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(AcceptAnyCert(provider)))
+            .with_client_auth_cert(cli_certs, cli_key)
+            .unwrap();
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(cli_cfg));
+        let sni = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+
+        let tcp = tokio::net::TcpStream::connect(ssl_addr).await.unwrap();
+        let mut tls = connector.connect(sni, tcp).await.unwrap();
+        // Handshake succeeded with client certificate, yet without Authorization header
+        // the request remains anonymous and MUST fail closed with 401 Unauthorized!
+        let resp = http_roundtrip(
+            &mut tls,
+            b"GET /admin-gate HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(
+            resp.starts_with("HTTP/1.1 401 Unauthorized\r\n"),
+            "expected 401 for mTLS-only client without Authorization header, got: {resp}"
+        );
+
+        tx.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), srv_task)
+            .await
+            .unwrap()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn l5_l6_mtls_env_validation_and_malformed_or_symlinked_client_ca() {
+        let dir = tmp_dir("l5_l6");
+        let mut cfg = Config {
+            cupsd: cups_config::CupsdConfig::defaults(),
+            files: cups_config::CupsFilesConfig::defaults(),
+        };
+        cfg.files.server_root = Some(dir.to_string_lossy().into_owned());
+        let log = LogManager::new(&cfg, cups_log::LogFormat::Text, false);
+
+        // L-5a: malformed `{ssl_dir}/client-ca.pem` logs error and leaves TLS enabled (ClientAuth::None).
+        let ssl_dir = dir.join("ssl");
+        std::fs::create_dir_all(&ssl_dir).unwrap();
+        let ca_file = ssl_dir.join("client-ca.pem");
+        std::fs::write(&ca_file, b"not-a-pem-cert").unwrap();
+        let tc_bad = build_tls_config(&cfg.cupsd.tls_options, &ssl_dir).unwrap();
+        assert_eq!(tc_bad.client_auth, ClientAuth::None);
+        assert!(init_tls(&cfg, &dir, &log).unwrap().is_some());
+
+        // L-5b: symlinked `client-ca.pem` is ignored (ClientAuth::None) and does NOT disable TLS.
+        let target_dir = dir.join("seed");
+        let _ = cups_tls::load_or_create(&target_dir, "seed-ca").unwrap();
+        let _ = std::fs::remove_file(&ca_file);
+        std::os::unix::fs::symlink(target_dir.join("server.crt"), &ca_file).unwrap();
+        let tc_sym = build_tls_config(&cfg.cupsd.tls_options, &ssl_dir).unwrap();
+        assert_eq!(tc_sym.client_auth, ClientAuth::None);
+        assert!(init_tls(&cfg, &dir, &log).unwrap().is_some());
+
+        // L-6: strict parsing of YINDLE_MTLS_REQUIRE (whitespace trimming, boolean set, errors).
+        assert_eq!(parse_mtls_env(None, None).unwrap(), None);
+        assert_eq!(parse_mtls_env(None, Some("  false \n")).unwrap(), None);
+        assert_eq!(parse_mtls_env(None, Some("0")).unwrap(), None);
+        assert_eq!(parse_mtls_env(None, Some("NO")).unwrap(), None);
+        assert_eq!(parse_mtls_env(None, Some("off")).unwrap(), None);
+        assert_eq!(
+            parse_mtls_env(Some("/etc/ca.pem"), Some(" true ")).unwrap(),
+            Some((PathBuf::from("/etc/ca.pem"), true))
+        );
+        assert_eq!(
+            parse_mtls_env(Some("/etc/ca.pem"), Some("1")).unwrap(),
+            Some((PathBuf::from("/etc/ca.pem"), true))
+        );
+        assert_eq!(
+            parse_mtls_env(Some("/etc/ca.pem"), Some("YES")).unwrap(),
+            Some((PathBuf::from("/etc/ca.pem"), true))
+        );
+        assert_eq!(
+            parse_mtls_env(Some("/etc/ca.pem"), Some("on")).unwrap(),
+            Some((PathBuf::from("/etc/ca.pem"), true))
+        );
+        // Invalid values and REQUIRE without CA fail strictly.
+        for bad in ["", "   ", "maybe", "required", "2", "yep"] {
+            assert!(
+                parse_mtls_env(Some("/etc/ca.pem"), Some(bad)).is_err(),
+                "expected invalid value error for {bad:?}"
+            );
+        }
+        assert!(parse_mtls_env(None, Some("true")).is_err());
+        assert!(parse_mtls_env(Some("   "), Some("yes")).is_err());
+
+        // Verify init_tls fails startup (even without SSLListen) when YINDLE_MTLS_REQUIRE is invalid
+        // or set to true without YINDLE_MTLS_CA (tested without process-global env mutation).
+        assert!(init_tls_with_mtls(&cfg, &dir, &log, parse_mtls_env(None, Some("bogus"))).is_err());
+        assert!(init_tls_with_mtls(&cfg, &dir, &log, parse_mtls_env(None, Some("true"))).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
