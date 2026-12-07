@@ -1360,7 +1360,7 @@ mod tests {
             AccessDecision::AuthRequired(AuthType::Auto)
         );
 
-        // Policy op enforcement via check_op_for_auth.
+        // Policy op enforcement via check_op_for_auth + check_location_for_auth.
         let pol = Policy {
             name: "default".into(),
             ops: vec![PolicyOp {
@@ -1372,29 +1372,94 @@ mod tests {
             sub_access: vec![],
             sub_values: vec![],
         };
-        assert_eq!(
-            check_op_for_auth(
-                std::slice::from_ref(&pol),
-                None,
-                0x4003,
-                &alice,
-                None,
-                AuthScheme::Basic,
-                AuthType::Basic
-            ),
-            AccessDecision::AuthRequired(AuthType::Bearer)
+        let pols = [pol];
+        let d1 = check_op_for_auth(
+            &pols,
+            None,
+            0x4003,
+            &alice,
+            None,
+            AuthScheme::Basic,
+            AuthType::Basic,
         );
-        assert_eq!(
-            check_op_for_auth(
-                &[pol],
-                None,
-                0x4003,
-                &alice,
-                None,
-                AuthScheme::Bearer,
-                AuthType::Basic
-            ),
-            AccessDecision::Allowed
+        assert_eq!(d1, AccessDecision::AuthRequired(AuthType::Bearer));
+        let d2 = check_op_for_auth(
+            &pols,
+            None,
+            0x4003,
+            &alice,
+            None,
+            AuthScheme::Bearer,
+            AuthType::Basic,
         );
+        assert_eq!(d2, AccessDecision::Allowed);
+        let d3 = check_op_for_auth(
+            &pols,
+            Some("missing"),
+            0x4003,
+            &alice,
+            None,
+            AuthScheme::Bearer,
+            AuthType::Basic,
+        );
+        assert_eq!(d3, AccessDecision::Forbidden);
+        let d4 = check_op_for_auth(
+            &pols,
+            None,
+            0x0002,
+            &alice,
+            None,
+            AuthScheme::Bearer,
+            AuthType::Basic,
+        );
+        assert_eq!(d4, AccessDecision::Forbidden);
+
+        // check_location_for_auth (match and no-match) + Satisfy::Any with AuthType::None.
+        let locs = [bearer_loc];
+        let dl1 = check_location_for_auth(
+            &locs,
+            "/admin",
+            "GET",
+            &alice,
+            None,
+            AuthScheme::Basic,
+            AuthType::Basic,
+        );
+        assert_eq!(dl1, AccessDecision::AuthRequired(AuthType::Bearer));
+        let dl2 = check_location_for_auth(
+            &locs,
+            "/admin",
+            "GET",
+            &alice,
+            None,
+            AuthScheme::Bearer,
+            AuthType::Basic,
+        );
+        assert_eq!(dl2, AccessDecision::Allowed);
+        let dl3 = check_location_for_auth(
+            &locs,
+            "/unmatched",
+            "GET",
+            &alice,
+            None,
+            AuthScheme::Bearer,
+            AuthType::Basic,
+        );
+        assert_eq!(dl3, AccessDecision::Forbidden);
+
+        let mut any_none = Location::new("/any-none");
+        any_none.satisfy = Satisfy::Any;
+        any_none.order = OrderType::Deny;
+        any_none.deny.push(HostMask::All);
+        any_none.auth_type = AuthType::None;
+        any_none.auth_level = AuthLevel::ValidUser;
+        let da = check_access_for_auth(
+            &any_none,
+            &local_anon(),
+            None,
+            AuthScheme::None,
+            AuthType::Basic,
+        );
+        assert_eq!(da, AccessDecision::Forbidden);
     }
 }

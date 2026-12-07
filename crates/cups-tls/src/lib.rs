@@ -1377,22 +1377,24 @@ mod tests {
         let dir = temp_dir("profile");
         let id = load_or_create(&dir, "printer.local").unwrap();
         let crt_pem = std::fs::read_to_string(dir.join("server.crt")).unwrap();
-        let der = id.certs()[0].as_ref();
+        let leaf_der = id.certs()[0].as_ref();
 
         // OID 2.5.29.15 (KeyUsage) and OID 1.3.6.1.5.5.7.3.1 (id-kp-serverAuth EKU) must be encoded.
         let key_usage_oid: &[u8] = &[0x06, 0x03, 0x55, 0x1d, 0x0f];
         let server_auth_eku_oid: &[u8] =
             &[0x06, 0x08, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01];
-        assert!(der.windows(key_usage_oid.len()).any(|w| w == key_usage_oid));
-        assert!(der
+        assert!(leaf_der
+            .windows(key_usage_oid.len())
+            .any(|w| w == key_usage_oid));
+        assert!(leaf_der
             .windows(server_auth_eku_oid.len())
             .any(|w| w == server_auth_eku_oid));
         // Must NOT use rcgen's unbounded 4096-01-01 default.
-        assert!(!der.windows(4).any(|w| w == b"4096"));
+        assert!(!leaf_der.windows(4).any(|w| w == b"4096"));
 
         // Verify rustls/webpki accepts the generated cert for TLS server authentication.
         let leaf = handshake_served_leaf_der(id.server_config(), &crt_pem, "printer.local");
-        assert_eq!(leaf.as_ref(), der);
+        assert_eq!(leaf.as_ref(), leaf_der);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

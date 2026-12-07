@@ -30,13 +30,13 @@ unsafe fn sockaddr_to_ip(sa: *const libc::sockaddr) -> Option<IpAddr> {
     let family = i32::from(unsafe { (*sa).sa_family });
     if family == libc::AF_INET {
         // SAFETY: `AF_INET` guarantees `sa` points to a valid `sockaddr_in`.
-        let sin = unsafe { &*(sa.cast::<libc::sockaddr_in>()) };
+        let sin = unsafe { ptr::read_unaligned(sa.cast::<libc::sockaddr_in>()) };
         Some(IpAddr::V4(Ipv4Addr::from(u32::from_be(
             sin.sin_addr.s_addr,
         ))))
     } else if family == libc::AF_INET6 {
         // SAFETY: `AF_INET6` guarantees `sa` points to a valid `sockaddr_in6`.
-        let sin6 = unsafe { &*(sa.cast::<libc::sockaddr_in6>()) };
+        let sin6 = unsafe { ptr::read_unaligned(sa.cast::<libc::sockaddr_in6>()) };
         Some(IpAddr::V6(Ipv6Addr::from(sin6.sin6_addr.s6_addr)))
     } else {
         None

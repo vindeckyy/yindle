@@ -170,15 +170,14 @@ fn print_with(
         return bc::code::FAILED;
     };
     let Some(real_uri) = resolve_fn(&query_uri) else {
-        bc::error(format_args!(
-            "dnssd: could not resolve {redacted} to an IPP address"
-        ));
+        let msg = format!("dnssd: could not resolve {redacted} to an IPP address");
+        bc::error(format_args!("{msg}"));
         return bc::code::RETRY;
     };
     if let Err(reason) = validate_resolved_uri(&real_uri, ssrf) {
+        let red_real = bc::redact_uri(&real_uri);
         bc::error(format_args!(
-            "dnssd: rejecting resolved target {}: {reason}",
-            bc::redact_uri(&real_uri)
+            "dnssd: rejecting resolved target {red_real}: {reason}"
         ));
         return bc::code::FAILED;
     }
@@ -197,11 +196,21 @@ fn forward_to(ipp: &Path, argv: &[String], real_uri: &str) -> i32 {
 }
 
 #[cfg(unix)]
+fn forward_with_env(
+    argv: &[String],
+    real_uri: &str,
+    exe: Option<&Path>,
+    server_bin: Option<&str>,
+) -> i32 {
+    let ipp = locate_ipp_backend(exe, server_bin);
+    forward_to(&ipp, argv, real_uri)
+}
+
+#[cfg(unix)]
 fn forward(argv: &[String], real_uri: &str) -> i32 {
     let exe = std::env::current_exe().ok();
     let server_bin = std::env::var("CUPS_SERVERBIN").ok();
-    let ipp = locate_ipp_backend(exe.as_deref(), server_bin.as_deref());
-    forward_to(&ipp, argv, real_uri)
+    forward_with_env(argv, real_uri, exe.as_deref(), server_bin.as_deref())
 }
 
 fn main() {
@@ -237,49 +246,36 @@ mod tests {
 
     #[test]
     fn build_dnssd_uri_encodes_properly_and_uses_dnssd_scheme() {
-        let p1 = dnssd::RemotePrinter {
-            uri: "ipp://printer.local:631/ipp/print".into(),
-            name: "Office HP @ Server._ipp._tcp.local.".into(),
-            make_model: "HP LaserJet".into(),
-        };
-        assert_eq!(
-            build_dnssd_uri(&p1).as_deref(),
-            Some("dnssd://Office%20HP%20%40%20Server._ipp._tcp.local./ipp/print")
-        );
-
-        let p2 = dnssd::RemotePrinter {
-            uri: "ipps://secure.local:631/printers/Color Queue".into(),
-            name: "Secure Printer._ipps._tcp.local.".into(),
-            make_model: String::new(),
-        };
-        assert_eq!(
-            build_dnssd_uri(&p2).as_deref(),
-            Some("dnssd://Secure%20Printer._ipps._tcp.local./printers/Color%20Queue")
-        );
-
-        let p3 = dnssd::RemotePrinter {
-            uri: "ipp://h:631/".into(),
-            name: "Solo".into(),
-            make_model: "M".into(),
-        };
-        assert_eq!(
-            build_dnssd_uri(&p3).as_deref(),
-            Some("dnssd://Solo._ipp._tcp.local./")
-        );
-
-        let empty = dnssd::RemotePrinter {
-            uri: "ipp://h:631/ipp".into(),
-            name: "   ".into(),
-            make_model: String::new(),
-        };
-        assert!(build_dnssd_uri(&empty).is_none());
-
-        let only_suffix = dnssd::RemotePrinter {
-            uri: "ipp://h:631/ipp".into(),
-            name: "._ipp._tcp.local.".into(),
-            make_model: String::new(),
-        };
-        assert!(build_dnssd_uri(&only_suffix).is_none());
+        for (uri, name, mm, want) in [
+            (
+                "ipp://printer.local:631/ipp/print",
+                "Office HP @ Server._ipp._tcp.local.",
+                "HP LaserJet",
+                Some("dnssd://Office%20HP%20%40%20Server._ipp._tcp.local./ipp/print"),
+            ),
+            (
+                "ipps://secure.local:631/printers/Color Queue",
+                "Secure Printer._ipps._tcp.local.",
+                "",
+                Some("dnssd://Secure%20Printer._ipps._tcp.local./printers/Color%20Queue"),
+            ),
+            (
+                "ipp://h:631/",
+                "Solo",
+                "M",
+                Some("dnssd://Solo._ipp._tcp.local./"),
+            ),
+            ("ipp://h:631/ipp", "   ", "", None),
+            ("ipp://h:631/ipp", "._ipp._tcp.local.", "", None),
+        ] {
+            let p = dnssd::RemotePrinter {
+                uri: uri.into(),
+                name: name.into(),
+                make_model: mm.into(),
+            };
+            let got = build_dnssd_uri(&p);
+            assert_eq!(got.as_deref(), want);
+        }
     }
 
     #[test]
@@ -323,23 +319,28 @@ mod tests {
     fn resolve_preparation_and_ssrf_enforcement() {
         // Preserves percent-encoding (%20, %2F, %25) intact so dnssd::resolve_uri
         // splits authority/path cleanly without double-decoding or `/` corruption.
-        assert_eq!(
-            prepare_resolve_uri("dnssd://Office%20HP._ipp._tcp.local./ipp/print").as_deref(),
-            Some("dnssd://Office%20HP._ipp._tcp.local./ipp/print")
-        );
-        assert_eq!(
-            prepare_resolve_uri("DNSSD://A%2FB%20100%25._ipp._tcp.local./ipp/print").as_deref(),
-            Some("dnssd://A%2FB%20100%25._ipp._tcp.local./ipp/print")
-        );
-        assert_eq!(
-            prepare_resolve_uri("dnssd://Printer._ipp._tcp.local.").as_deref(),
-            Some("dnssd://Printer._ipp._tcp.local.")
-        );
-        assert!(prepare_resolve_uri("ipp://host/ipp").is_none());
-        assert!(prepare_resolve_uri("dnssd:///ipp/print").is_none());
-        assert!(prepare_resolve_uri("dnssd://bad\r\n._ipp._tcp.local./ipp").is_none());
-        assert!(prepare_resolve_uri("dnssd://bad%0a._ipp._tcp.local./ipp").is_none());
-        assert!(prepare_resolve_uri("dnssd://ok._ipp._tcp.local./bad%0a").is_none());
+        for (raw, want) in [
+            (
+                "dnssd://Office%20HP._ipp._tcp.local./ipp/print",
+                Some("dnssd://Office%20HP._ipp._tcp.local./ipp/print"),
+            ),
+            (
+                "DNSSD://A%2FB%20100%25._ipp._tcp.local./ipp/print",
+                Some("dnssd://A%2FB%20100%25._ipp._tcp.local./ipp/print"),
+            ),
+            (
+                "dnssd://Printer._ipp._tcp.local.",
+                Some("dnssd://Printer._ipp._tcp.local."),
+            ),
+            ("ipp://host/ipp", None),
+            ("dnssd:///ipp/print", None),
+            ("dnssd://bad\r\n._ipp._tcp.local./ipp", None),
+            ("dnssd://bad%0a._ipp._tcp.local./ipp", None),
+            ("dnssd://ok._ipp._tcp.local./bad%0a", None),
+        ] {
+            let got = prepare_resolve_uri(raw);
+            assert_eq!(got.as_deref(), want);
+        }
 
         let strict = SsrfPolicy {
             allow_loopback: false,
@@ -427,10 +428,8 @@ mod tests {
             device_uri: "socket://host:9100".into(),
             ..inv
         };
-        assert_eq!(
-            print_with(&args, &inv_bad, allow_lo, |_| None, |_, _| bc::code::OK),
-            bc::code::FAILED
-        );
+        let rc_bad = print_with(&args, &inv_bad, allow_lo, |_| None, |_, _| bc::code::OK);
+        assert_eq!(rc_bad, bc::code::FAILED);
 
         // locate_ipp_backend prefers sibling, then CUPS_SERVERBIN, then stock path.
         let dir = std::env::temp_dir().join(format!("pw-dnssd-loc-{}", std::process::id()));
@@ -438,18 +437,19 @@ mod tests {
         std::fs::create_dir_all(&bin_dir).unwrap();
         let fake_ipp = bin_dir.join("ipp");
         std::fs::write(&fake_ipp, b"#!/bin/sh\n").unwrap();
-        assert_eq!(
-            locate_ipp_backend(Some(&bin_dir.join("dnssd")), None),
-            fake_ipp
-        );
-        assert_eq!(
-            locate_ipp_backend(None, Some(&dir.to_string_lossy())),
-            fake_ipp
-        );
-        assert_eq!(
-            locate_ipp_backend(None, None),
-            PathBuf::from("/usr/lib/cups/backend/ipp")
-        );
+        let sib = locate_ipp_backend(Some(&bin_dir.join("dnssd")), None);
+        assert_eq!(sib, fake_ipp);
+        let srv = locate_ipp_backend(None, Some(&dir.to_string_lossy()));
+        assert_eq!(srv, fake_ipp);
+        let stock = locate_ipp_backend(None, None);
+        assert_eq!(stock, PathBuf::from("/usr/lib/cups/backend/ipp"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&fake_ipp, std::fs::Permissions::from_mode(0o644)).unwrap();
+            let rc_fwd = forward_with_env(&args, "ipp://10.0.0.1/ipp", None, dir.to_str());
+            assert_eq!(rc_fwd, bc::code::FAILED);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

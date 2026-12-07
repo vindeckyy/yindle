@@ -133,12 +133,12 @@ pub fn parse_job_spec(raw: &str) -> Result<(i32, u32), String> {
 
 /// Validate a `super/type` MIME type token.
 pub fn validate_mime_type(raw: &str) -> Result<String, String> {
-    let Some((sup, sub)) = raw.split_once('/') else {
+    let Some((media_type, subtype)) = raw.split_once('/') else {
         return Err(format!("invalid MIME type '{raw}' (expected type/subtype)"));
     };
-    if sup.is_empty()
-        || sub.is_empty()
-        || sub.contains('/')
+    if media_type.is_empty()
+        || subtype.is_empty()
+        || subtype.contains('/')
         || raw
             .bytes()
             .any(|b| b <= 0x20 || b == 0x7f || b == b'\\' || b == b'"')

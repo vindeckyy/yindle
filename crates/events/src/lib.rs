@@ -339,14 +339,14 @@ impl EventNotifier {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         while state.version == seen_version {
-            let rem = deadline.checked_duration_since(Instant::now())?;
-            let (guard, res) = self
+            let remaining = deadline.checked_duration_since(Instant::now())?;
+            let (guard, wait_res) = self
                 .inner
                 .1
-                .wait_timeout(state, rem)
+                .wait_timeout(state, remaining)
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             state = guard;
-            if res.timed_out() && state.version == seen_version {
+            if wait_res.timed_out() && state.version == seen_version {
                 return None;
             }
         }

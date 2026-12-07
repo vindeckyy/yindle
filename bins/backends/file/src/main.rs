@@ -123,16 +123,13 @@ fn print_with_policy(
     server_root: Option<&Path>,
 ) -> i32 {
     if !is_file_device_allowed(env_val, server_root) {
-        bc::error(format_args!(
-            "file: FileDevice is disabled (set CUPS_FILE_DEVICE=yes or FileDevice Yes)"
-        ));
+        let msg = "file: FileDevice is disabled (set CUPS_FILE_DEVICE=yes or FileDevice Yes)";
+        bc::error(format_args!("{msg}"));
         return bc::code::FAILED;
     }
     let Some(path) = parse_file_uri(&inv.device_uri) else {
-        bc::error(format_args!(
-            "file: bad device URI {}",
-            bc::redact_uri(&inv.device_uri)
-        ));
+        let redacted = bc::redact_uri(&inv.device_uri);
+        bc::error(format_args!("file: bad device URI {redacted}"));
         return bc::code::FAILED;
     };
     let mut out = match open_target(&path) {
@@ -199,6 +196,12 @@ mod tests {
         )
         .unwrap();
         assert!(!is_file_device_allowed(None, Some(&dir)));
+        std::fs::write(
+            dir.join("cups-files.conf"),
+            "# comment only\nOtherKey 1\nFileDevice\n",
+        )
+        .unwrap();
+        assert!(!is_file_device_allowed(None, Some(&dir)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -206,13 +209,14 @@ mod tests {
     #[allow(clippy::too_many_lines)]
     fn truncates_rejects_symlink_and_traversal() {
         let dir = env::temp_dir().join(format!("pw-file-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let src = dir.join("input.txt");
         let dst = dir.join("out.txt");
+        let fresh = dir.join("brand-new.txt");
         std::fs::write(&src, b"second-job").unwrap();
         std::fs::write(&dst, b"first-job-that-must-be-truncated").unwrap();
 
-        // Policy disabled -> rejected.
         let inv = bc::Invocation {
             job_id: 1,
             user: "u".into(),
@@ -222,24 +226,41 @@ mod tests {
             file: Some(src.to_string_lossy().into_owned()),
             device_uri: format!("file://{}", dst.display()),
         };
+
+        // Policy disabled -> rejected.
         assert_eq!(print_with_policy(&inv, None, None), bc::code::FAILED);
 
-        // Single-slash `file:/path` and `file://localhost/path` are supported; remote hosts rejected.
-        assert_eq!(
-            parse_file_uri("file:/tmp/out.ps").as_deref(),
-            Some("/tmp/out.ps")
-        );
-        assert_eq!(
-            parse_file_uri("file://localhost/tmp/out.ps").as_deref(),
-            Some("/tmp/out.ps")
-        );
-        assert!(parse_file_uri("file://remote.example/tmp/out").is_none());
-        assert!(parse_file_uri("file://remote").is_none());
-        assert!(parse_file_uri("file:relative").is_none());
+        // URI parsing matrix (`file:/path`, `file://localhost/path`, queries, bad hosts/schemes).
+        for (uri, want) in [
+            ("file:/tmp/out.ps", Some("/tmp/out.ps")),
+            ("file://localhost/tmp/out.ps", Some("/tmp/out.ps")),
+            (
+                "file://localhost/tmp/out%201.ps?x=1#f",
+                Some("/tmp/out 1.ps"),
+            ),
+            ("file://remote.example/tmp/out", None),
+            ("file://remote", None),
+            ("file:relative", None),
+            ("http://localhost/tmp/out", None),
+        ] {
+            let got = parse_file_uri(uri);
+            assert_eq!(got.as_deref(), want, "uri={uri}");
+        }
 
-        // Policy enabled -> truncates and writes exact content (also test `file:/path`).
+        // Policy enabled -> truncates existing and creates brand-new file (`NotFound` branch).
         assert_eq!(print_with_policy(&inv, Some("yes"), None), bc::code::OK);
         assert_eq!(std::fs::read(&dst).unwrap(), b"second-job");
+
+        let inv_fresh = bc::Invocation {
+            device_uri: format!("file://{}", fresh.display()),
+            ..inv.clone()
+        };
+        assert_eq!(
+            print_with_policy(&inv_fresh, Some("yes"), None),
+            bc::code::OK
+        );
+        assert_eq!(std::fs::read(&fresh).unwrap(), b"second-job");
+
         let inv_single = bc::Invocation {
             device_uri: format!("file:{}", dst.display()),
             ..inv.clone()
@@ -247,6 +268,16 @@ mod tests {
         assert_eq!(
             print_with_policy(&inv_single, Some("yes"), None),
             bc::code::OK
+        );
+
+        // Parent path is a regular file (`ENOTDIR` from `symlink_metadata`) -> fails cleanly.
+        let inv_notdir = bc::Invocation {
+            device_uri: format!("file://{}/child", fresh.display()),
+            ..inv.clone()
+        };
+        assert_eq!(
+            print_with_policy(&inv_notdir, Some("yes"), None),
+            bc::code::FAILED
         );
 
         // FIFO target must be rejected before open without blocking!
@@ -277,59 +308,39 @@ mod tests {
             bc::code::OK
         );
 
-        // Traversal rejected.
-        let inv_trav = bc::Invocation {
-            device_uri: format!("file://{}/../escape.txt", dir.display()),
-            ..inv.clone()
-        };
-        assert_eq!(
-            print_with_policy(&inv_trav, Some("yes"), None),
-            bc::code::FAILED
-        );
-
-        // Symlink rejected (O_NOFOLLOW).
+        // Traversal, symlink, non-regular `/dev/zero`, bad URI, and missing document fail cleanly.
         #[cfg(unix)]
-        {
-            let link = dir.join("sym.txt");
-            let _ = std::fs::remove_file(&link);
-            std::os::unix::fs::symlink(&dst, &link).unwrap();
-            let inv_sym = bc::Invocation {
-                device_uri: format!("file://{}", link.display()),
+        let link = {
+            let l = dir.join("sym.txt");
+            let _ = std::fs::remove_file(&l);
+            std::os::unix::fs::symlink(&dst, &l).unwrap();
+            l
+        };
+        let mut fail_cases = vec![
+            (
+                format!("file://{}/../escape.txt", dir.display()),
+                inv.file.clone(),
+            ),
+            ("file:///dev/zero".into(), inv.file.clone()),
+            ("ipp://host/p".into(), inv.file.clone()),
+            (
+                format!("file://{}", dst.display()),
+                Some(dir.join("missing").to_string_lossy().into_owned()),
+            ),
+        ];
+        #[cfg(unix)]
+        fail_cases.push((format!("file://{}", link.display()), inv.file.clone()));
+        for (uri, file_arg) in fail_cases {
+            let case_inv = bc::Invocation {
+                device_uri: uri,
+                file: file_arg,
                 ..inv.clone()
             };
             assert_eq!(
-                print_with_policy(&inv_sym, Some("yes"), None),
+                print_with_policy(&case_inv, Some("yes"), None),
                 bc::code::FAILED
             );
         }
-
-        // Non-regular target (/dev/zero is a char device other than /dev/null) rejected.
-        let inv_zero = bc::Invocation {
-            device_uri: "file:///dev/zero".into(),
-            ..inv.clone()
-        };
-        assert_eq!(
-            print_with_policy(&inv_zero, Some("yes"), None),
-            bc::code::FAILED
-        );
-
-        // Bad URI and missing document file fail cleanly.
-        let inv_bad = bc::Invocation {
-            device_uri: "ipp://host/p".into(),
-            ..inv.clone()
-        };
-        assert_eq!(
-            print_with_policy(&inv_bad, Some("yes"), None),
-            bc::code::FAILED
-        );
-        let inv_nf = bc::Invocation {
-            file: Some(dir.join("missing").to_string_lossy().into_owned()),
-            ..inv
-        };
-        assert_eq!(
-            print_with_policy(&inv_nf, Some("yes"), None),
-            bc::code::FAILED
-        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

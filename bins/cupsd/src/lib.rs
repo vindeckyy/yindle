@@ -33,7 +33,7 @@ use cli::{
 };
 
 /// Execute `cupsd` from an iterator of CLI arguments (excluding `argv[0]`).
-#[must_use]
+#[must_use = "use the returned exit status"]
 pub fn run_cli<I>(args: I) -> ExitCode
 where
     I: IntoIterator<Item = OsString>,

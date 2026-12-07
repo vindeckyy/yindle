@@ -415,7 +415,12 @@ pub fn parse_posix_tz_offset(tz: &str) -> Option<time::UtcOffset> {
 /// Resolve the local [`time::UtcOffset`] for `unix_ts` safely in multi-threaded processes.
 #[must_use]
 pub fn local_offset_at(unix_ts: i64) -> time::UtcOffset {
-    if let Ok(tz) = std::env::var("TZ") {
+    let tz_env = std::env::var("TZ").ok();
+    local_offset_at_with_tz(unix_ts, tz_env.as_deref())
+}
+
+fn local_offset_at_with_tz(unix_ts: i64, tz_env: Option<&str>) -> time::UtcOffset {
+    if let Some(tz) = tz_env {
         let trimmed = tz.trim();
         if !trimmed.is_empty() {
             let file_path = trimmed.strip_prefix(':').unwrap_or(trimmed);
@@ -1383,10 +1388,27 @@ mod tests {
             "2023-11-14T22:13:20.000000Z"
         );
 
-        // Multi-threaded local_now() resolves cleanly (and honors /etc/localtime if present).
+        // Multi-threaded local_now() resolves cleanly (and honors /etc/localtime + TZ overrides).
         let _ = std::thread::spawn(|| datetime(TimeFormat::Usecs))
             .join()
             .unwrap();
+        let tz_dir = temp_path("tz");
+        let tz_file = tz_dir.join("test.tzif");
+        std::fs::write(&tz_file, &tzif).unwrap();
+        let tz_colon = format!(":{}", tz_file.display());
+        assert_eq!(
+            local_offset_at_with_tz(500_000, Some(&tz_colon)),
+            time::UtcOffset::from_hms(-5, 0, 0).unwrap()
+        );
+        assert_eq!(
+            local_offset_at_with_tz(1_500_000, Some("CET-1")),
+            time::UtcOffset::from_hms(1, 0, 0).unwrap()
+        );
+        assert_eq!(
+            local_offset_at_with_tz(1_500_000, Some("")),
+            local_offset_at_with_tz(1_500_000, None)
+        );
+        let _ = std::fs::remove_dir_all(&tz_dir);
     }
 
     #[test]
@@ -1584,12 +1606,7 @@ mod tests {
         ];
         let pg = page_line(
             "%p %u %j %T %P %C %{job-billing} %{media} %{duplex} %{title} %{raw} %{empty} %{missing} %% %z",
-            "office",
-            Some("bob"),
-            7,
-            "3 2",
-            &attrs,
-            TimeFormat::Standard,
+            "office", Some("bob"), 7, "3 2", &attrs, TimeFormat::Standard,
         );
         assert!(pg.starts_with("office bob 7 ["));
         assert!(pg.contains(" 3 2 acct-42\\n na_letter,1 1 Report - - - % %z"));

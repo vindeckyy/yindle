@@ -84,12 +84,19 @@ mod tests {
     fn erange_dynamic_buffer_growth() {
         // Start with tiny 4-byte scratch buffer to force ERANGE retries.
         assert_eq!(nss::gid_of_with_buf("root", 4), Some(0));
+        assert_eq!(nss::gid_of_with_buf("definitely-not-a-group-xyz", 4), None);
         assert_eq!(nss::passwd_ids_of_with_buf("root", 4), Some((0, 0)));
+        assert_eq!(
+            nss::passwd_ids_of_with_buf("definitely-not-a-user-xyz", 4),
+            None
+        );
         assert_eq!(nss::name_of_uid_with_buf(0, 4).as_deref(), Some("root"));
+        assert_eq!(nss::name_of_uid_with_buf(u32::MAX - 7, 4), None);
         assert_eq!(
             nss::group_name_of_gid_with_buf(0, 4).as_deref(),
             Some("root")
         );
+        assert_eq!(nss::group_name_of_gid_with_buf(u32::MAX - 7, 4), None);
         // Exercise `getgrouplist` growth loop starting with capacity 0.
         assert_ne!(nss::groups_of_with_cap("root", 0), Vec::<String>::new());
         // Exercise dynamic symbol resolver fallback chain (missing lib, missing sym, RTLD_DEFAULT).
@@ -163,19 +170,21 @@ mod tests {
         aging_entry.lstchg = 19_000;
         aging_entry.max = 90;
         aging_entry.inact = -1;
+        let ok_edge = nss::ShadowEntry {
+            pwdp: aging_entry.pwdp.clone(),
+            ..aging_entry
+        };
         assert!(nss::verify_shadow_entry(
-            Some(nss::ShadowEntry {
-                pwdp: aging_entry.pwdp.clone(),
-                ..aging_entry
-            }),
+            Some(ok_edge),
             "CorrectHorse99!",
             19_090
         ));
+        let exp_edge = nss::ShadowEntry {
+            pwdp: aging_entry.pwdp.clone(),
+            ..aging_entry
+        };
         assert!(!nss::verify_shadow_entry(
-            Some(nss::ShadowEntry {
-                pwdp: aging_entry.pwdp.clone(),
-                ..aging_entry
-            }),
+            Some(exp_edge),
             "CorrectHorse99!",
             19_091
         ));
@@ -394,12 +403,19 @@ mod tests {
             _s: *const libc::c_char,
             _u: *const libc::c_char,
             _c: *const pam::PamConv,
-            _h: *mut *mut pam::PamHandle,
+            h: *mut *mut pam::PamHandle,
         ) -> libc::c_int {
+            // SAFETY: caller passes valid out-pointer `h`; stub handle is never dereferenced.
+            unsafe {
+                *h = std::ptr::NonNull::<pam::PamHandle>::dangling().as_ptr();
+            }
             0
         }
         unsafe extern "C" fn stub_auth(_h: *mut pam::PamHandle, _f: libc::c_int) -> libc::c_int {
             0
+        }
+        unsafe extern "C" fn stub_fail(_h: *mut pam::PamHandle, _f: libc::c_int) -> libc::c_int {
+            7
         }
         unsafe extern "C" fn stub_acct(_h: *mut pam::PamHandle, _f: libc::c_int) -> libc::c_int {
             0
@@ -436,10 +452,33 @@ mod tests {
         // Third call hits cache without calling loader again.
         let r3 = pam::load_pam_cached_with(&cache, || {
             calls.fetch_add(1, Ordering::SeqCst);
-            panic!("loader must not be invoked once PamApi is cached");
+            None
         });
         assert!(r3.is_some());
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+        // Exercise stub function pointers, failure stages, and NUL rejection in run_pam_with_api.
+        let ok_res = pam::run_pam_with_api(api, "cups", "alice", "secret");
+        assert_eq!(ok_res, PamOutcome::Authenticated);
+        let auth_fail = pam::PamApi {
+            authenticate: stub_fail,
+            ..api
+        };
+        assert_eq!(
+            pam::run_pam_with_api(auth_fail, "cups", "alice", "secret"),
+            PamOutcome::Denied(7)
+        );
+        let acct_fail = pam::PamApi {
+            acct_mgmt: stub_fail,
+            ..api
+        };
+        assert_eq!(
+            pam::run_pam_with_api(acct_fail, "cups", "alice", "secret"),
+            PamOutcome::Denied(7)
+        );
+        assert!(matches!(
+            pam::run_pam_with_api(api, "cups", "bad\0user", "secret"),
+            PamOutcome::Denied(_)
+        ));
     }
 
     #[test]
@@ -449,35 +488,28 @@ mod tests {
         let zeroed = z.into_zeroized_bytes();
         assert_eq!(zeroed.len(), "s3cr3t-pass".len() + 1);
         assert!(zeroed.iter().all(|&b| b == 0));
+        assert!(nss::ZeroizingCString::new("bad\0pw").is_none());
+        let empty_zeroed = nss::ZeroizingCString(None).into_zeroized_bytes();
+        assert_eq!(empty_zeroed, [] as [u8; 0]);
 
         #[cfg(target_os = "linux")]
         {
-            assert_eq!(
-                nss::parse_login_defs_crypt_config(
-                    "# comment\nENCRYPT_METHOD YESCRYPT\nYESCRYPT_COST_FACTOR 7\n"
-                ),
-                Some((c"$y$", 7))
-            );
-            assert_eq!(
-                nss::parse_login_defs_crypt_config(
-                    "ENCRYPT_METHOD SHA512\nSHA_CRYPT_MIN_ROUNDS 20000\nSHA_CRYPT_MAX_ROUNDS 10000\n"
-                ),
-                Some((c"$6$", 20_000))
-            );
-            assert_eq!(
-                nss::parse_login_defs_crypt_config(
-                    "ENCRYPT_METHOD BCRYPT\nBCRYPT_WORK_FACTOR 10\n"
-                ),
-                Some((c"$2b$", 10))
-            );
-            assert_eq!(
-                nss::parse_login_defs_crypt_config("ENCRYPT_METHOD SHA256\n"),
-                Some((c"$5$", 0))
-            );
-            assert_eq!(
-                nss::parse_login_defs_crypt_config("ENCRYPT_METHOD DES\n"),
-                None
-            );
+            for (defs, want) in [
+                ("# comment\nBARE_DIRECTIVE\nENCRYPT_METHOD YESCRYPT\nYESCRYPT_COST_FACTOR 7\n", Some((c"$y$", 7))),
+                ("ENCRYPT_METHOD SHA512\nSHA_CRYPT_MIN_ROUNDS 20000\nSHA_CRYPT_MAX_ROUNDS 10000\n", Some((c"$6$", 20_000))),
+                ("ENCRYPT_METHOD BCRYPT\nBCRYPT_WORK_FACTOR 10\n", Some((c"$2b$", 10))),
+                ("ENCRYPT_METHOD SHA256\n", Some((c"$5$", 0))),
+                ("ENCRYPT_METHOD DES\n", None),
+                ("ENCRYPT_METHOD\n", None),
+            ] {
+                let got = nss::parse_login_defs_crypt_config(defs);
+                assert_eq!(got, want);
+            }
+            if let Some(gf) = nss::resolve_crypt_gensalt_rn() {
+                assert!(nss::gensalt_setting(gf, Some(c"$6$"), 5000).is_some());
+                assert!(nss::gensalt_setting(gf, None, 0).is_some());
+                assert!(nss::gensalt_setting(gf, Some(c"$invalid-prefix$"), 0).is_none());
+            }
 
             let crypt_fn = nss::resolve_crypt_r().expect("crypt_r available");
             let dummy = nss::dummy_crypt_setting(crypt_fn);
@@ -950,6 +982,7 @@ mod tests {
         assert!(open_readonly_nofollow(std::path::Path::new("bad\0path")).is_err());
         assert!(open_append_nofollow(&link, 0o600).is_err());
         assert!(open_append_nofollow(&dir, 0o600).is_err());
+        assert!(open_append_nofollow(std::path::Path::new("/dev/null"), 0o600).is_err());
         assert!(atomic_write_secure(&dir, b"x", 0o600, false).is_err());
         assert!(atomic_write_secure(&dir.join("no-such-dir/file"), b"x", 0o600, false).is_err());
         assert!(atomic_write_secure(&dir.join("bad\0name"), b"x", 0o600, false).is_err());

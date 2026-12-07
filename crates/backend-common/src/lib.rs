@@ -1346,10 +1346,8 @@ mod tests {
 
         let mut buf = Vec::new();
         report_to(&mut buf, "direct", "usb://hp/lj", "HP", "HP USB", None).unwrap();
-        assert_eq!(
-            String::from_utf8(buf).unwrap(),
-            "direct usb://hp/lj \"HP\" \"HP USB\"\n"
-        );
+        let rep = String::from_utf8(buf).unwrap();
+        assert_eq!(rep, "direct usb://hp/lj \"HP\" \"HP USB\"\n");
         // Empty class writes nothing.
         let mut buf2 = Vec::new();
         report_to(&mut buf2, "", "usb://hp/lj", "HP", "HP USB", None).unwrap();
@@ -1358,153 +1356,124 @@ mod tests {
 
     #[test]
     fn uri_credential_redaction() {
-        assert_eq!(
-            redact_uri("ipp://alice:s3cr3t@printer.local:631/ipp/print"),
-            "ipp://***@printer.local:631/ipp/print"
-        );
-        assert_eq!(
-            redact_uri("ipps://user:p@ss:word@192.168.1.5/ipp/print?a=b"),
-            "ipps://***@192.168.1.5/ipp/print?a=b"
-        );
-        assert_eq!(
-            redact_uri("ipp://printer.local:631/printers/user@dept"),
-            "ipp://printer.local:631/printers/user@dept"
-        );
-        assert_eq!(
-            redact_uri("ipp://printer.local:631/printers/user@dept?waitjob=false"),
-            "ipp://printer.local:631/printers/user@dept?waitjob=false"
-        );
-        assert_eq!(
-            redact_uri("ipp://printer.local:631/ipp/print?email=user@dept.example"),
-            "ipp://printer.local:631/ipp/print?email=user@dept.example"
-        );
-        assert_eq!(redact_uri("socket://[::1]:9100"), "socket://[::1]:9100");
-        assert_eq!(
-            redact_uri(
-                "dnssd://HP%20Office%20%40%20srv._ipps._tcp.local./printers/q?uuid=urn:uuid:1111"
+        let cases = [
+            ("ipp://alice:s3cr3t@printer.local:631/ipp/print", "ipp://***@printer.local:631/ipp/print"),
+            ("ipps://user:p@ss:word@192.168.1.5/ipp/print?a=b", "ipps://***@192.168.1.5/ipp/print?a=b"),
+            ("ipp://printer.local:631/printers/user@dept", "ipp://printer.local:631/printers/user@dept"),
+            ("ipp://printer.local:631/printers/user@dept?waitjob=false", "ipp://printer.local:631/printers/user@dept?waitjob=false"),
+            ("ipp://printer.local:631/ipp/print?email=user@dept.example", "ipp://printer.local:631/ipp/print?email=user@dept.example"),
+            ("socket://[::1]:9100", "socket://[::1]:9100"),
+            (
+                "dnssd://HP%20Office%20%40%20srv._ipps._tcp.local./printers/q?uuid=urn:uuid:1111",
+                "dnssd://HP%20Office%20%40%20srv._ipps._tcp.local./printers/q?uuid=urn:uuid:1111",
             ),
-            "dnssd://HP%20Office%20%40%20srv._ipps._tcp.local./printers/q?uuid=urn:uuid:1111"
-        );
-        assert_eq!(redact_uri("file:///dev/null"), "file:///dev/null");
-        assert_eq!(redact_uri("not-a-uri"), "not-a-uri");
+            ("file:///dev/null", "file:///dev/null"),
+            ("not-a-uri", "not-a-uri"),
+            // Unescaped '/', '?', '#' in userinfo.
+            ("ipp://user:pa/ss@host/ipp/print", "ipp://***@host/ipp/print"),
+            ("ipp://user:pa?ss@host/ipp/print", "ipp://***@host/ipp/print"),
+            ("ipp://user:pa#ss@host/ipp/print", "ipp://***@host/ipp/print"),
+            ("ipp://user:1234/56@host/ipp/print", "ipp://***@host/ipp/print"),
+            ("smb://DOMAIN/user:pass@host/share", "smb://***@host/share"),
+            ("ipp://user/pass@host/ipp/print", "ipp://***@host/ipp/print"),
+            ("ipp://user?pass@host/ipp/print", "ipp://***@host/ipp/print"),
+            ("ipp://user#pass@host/ipp/print", "ipp://***@host/ipp/print"),
+            ("ipp://user:p@ss/word@host/ipp/print", "ipp://***@host/ipp/print"),
+            ("ipp://user:pa/ss@[::1]:631/ipp/print?email=a@b", "ipp://***@[::1]:631/ipp/print?email=a@b"),
+            ("ipp://user:pa@:631/u2:p2@goodhost/p", "ipp://***@goodhost/p"),
+            ("ipp:///user:pass@goodhost/p", "ipp://***@goodhost/p"),
+            ("ipp:///user:pass@:631/p", "ipp://<redacted>"),
+            ("ipp://?password=s3cr3t", "ipp://?password=***"),
+            ("ipp://?justfrag", "ipp://<redacted>"),
+            ("ipp://?user:pass@goodhost/p", "ipp://***@goodhost/p"),
+            // `scheme:` without `//`.
+            ("parallel:/dev/lp0", "parallel:/dev/lp0"),
+            ("serial:/dev/ttyS0?baud=9600+bits=8", "serial:/dev/ttyS0?baud=9600+bits=8"),
+            ("serial:/dev/ttyS0?baud=9600+password=s3cr3t+bits=8", "serial:/dev/ttyS0?baud=9600+password=***+bits=8"),
+            ("ipp:alice:s3cr3t@printer.local:631/ipp/print", "ipp:***@printer.local:631/ipp/print"),
+            ("ipp:alice:pa/ss@printer.local:631/ipp/print", "ipp:***@printer.local:631/ipp/print"),
+            ("ipp:alice:s3cr3t@:631/bob:pw@goodhost/p", "ipp:***@goodhost/p"),
+            ("foo:alice:s3cr3t@:631/bob:pw@goodhost/p", "foo:***@goodhost/p"),
+            ("foo:alice@[bad/bob@goodhost/p", "***@goodhost/p"),
+            ("ipp:/alice:s3cr3t@printer.local:631/ipp/print", "ipp:/***@printer.local:631/ipp/print"),
+            ("ipp:/alice:s3cr3t@:631/p", "ipp:<redacted>"),
+            ("ipp:", "ipp:"),
+            ("foo:", "<redacted>"),
+            ("foo:user@goodhost/p", "***@goodhost/p"),
+            ("foo:user@:631/p", "<redacted>"),
+            ("ipp:user@:631/p", "ipp:<redacted>"),
+            ("file:relative/path?password=secret", "file:relative/path?password=***"),
+            ("urn:uuid:12345678-1234-1234-1234-123456789abc", "urn:uuid:12345678-1234-1234-1234-123456789abc"),
+            ("localhost:631", "localhost:631"),
+            ("192.168.1.1:631", "192.168.1.1:631"),
+            ("192.168.1.1:bad", "<redacted>"),
+            // Credential-like query and fragment parameters + schemeless inputs.
+            ("ipp://printer.local/ipp/print?password=s3cr3t&waitjob=false", "ipp://printer.local/ipp/print?password=***&waitjob=false"),
+            (
+                "ipps://printer.local/ipp/print?passwd=a&pwd=b&secret=c&token=d&auth=e&api_key=f&apikey=g",
+                "ipps://printer.local/ipp/print?passwd=***&pwd=***&secret=***&token=***&auth=***&api_key=***&apikey=***",
+            ),
+            (
+                "ipp://printer.local/ipp/print?TOKEN=abc+def==&X-Api-Key=xyz&%70assword=123#access_token=fragsec",
+                "ipp://printer.local/ipp/print?TOKEN=***&X-Api-Key=***&%70assword=***#access_token=***",
+            ),
+            ("ipp://printer.local/ipp/print?waitjob=false;secret=s1;copies=2", "ipp://printer.local/ipp/print?waitjob=false;secret=***;copies=2"),
+            ("ipp://printer.local/ipp/print#secret=frag", "ipp://printer.local/ipp/print#secret=***"),
+            ("ipp://printer.local/ipp/print#section", "ipp://printer.local/ipp/print#section"),
+            ("ipp://printer.local/ipp/print?", "ipp://printer.local/ipp/print?"),
+            ("ipp://printer.local/p?a=1+bad_key!=2", "ipp://printer.local/p?a=1+bad_key!=2"),
+            ("ipp://printer.local/p?flag+password=s3cr3t", "ipp://printer.local/p?flag+password=***"),
+            ("ipp://printer.local/p?_=1", "ipp://printer.local/p?_=1"),
+            ("/path?password=s3cr3t#token=t1", "/path?password=***#token=***"),
+            ("?password=s3cr3t", "?password=***"),
+            ("?justtok", "<redacted>"),
+            ("#secret=1", "#secret=***"),
+            ("password=s3cr3t", "password=***"),
+            ("alice:s3cr3t@:631/p", "<redacted>"),
+            ("", ""),
+            ("ipp://", "ipp://"),
+            ("ipp://alice:s3cr3t@printer.local/foo@[", "ipp://***@printer.local/foo@["),
+            ("ipp://alice:s3cr3t", "ipp://<redacted>"),
+            ("alice:s3cr3t@host/p", "***@host/p"),
+        ];
+        for (input, expected) in cases {
+            let got = redact_uri(input);
+            assert_eq!(got, expected, "input={input:?}");
+        }
 
-        // Unescaped '/', '?', '#' in userinfo.
-        assert_eq!(
-            redact_uri("ipp://user:pa/ss@host/ipp/print"),
-            "ipp://***@host/ipp/print"
-        );
-        assert_eq!(
-            redact_uri("ipp://user:pa?ss@host/ipp/print"),
-            "ipp://***@host/ipp/print"
-        );
-        assert_eq!(
-            redact_uri("ipp://user:pa#ss@host/ipp/print"),
-            "ipp://***@host/ipp/print"
-        );
-        assert_eq!(
-            redact_uri("ipp://user:1234/56@host/ipp/print"),
-            "ipp://***@host/ipp/print"
-        );
-        assert_eq!(
-            redact_uri("smb://DOMAIN/user:pass@host/share"),
-            "smb://***@host/share"
-        );
-        assert_eq!(
-            redact_uri("ipp://user/pass@host/ipp/print"),
-            "ipp://***@host/ipp/print"
-        );
-        assert_eq!(
-            redact_uri("ipp://user?pass@host/ipp/print"),
-            "ipp://***@host/ipp/print"
-        );
-        assert_eq!(
-            redact_uri("ipp://user#pass@host/ipp/print"),
-            "ipp://***@host/ipp/print"
-        );
-        assert_eq!(
-            redact_uri("ipp://user:p@ss/word@host/ipp/print"),
-            "ipp://***@host/ipp/print"
-        );
-        assert_eq!(
-            redact_uri("ipp://user:pa/ss@[::1]:631/ipp/print?email=a@b"),
-            "ipp://***@[::1]:631/ipp/print?email=a@b"
-        );
-
-        // `scheme:` without `//`.
-        assert_eq!(redact_uri("parallel:/dev/lp0"), "parallel:/dev/lp0");
-        assert_eq!(
-            redact_uri("serial:/dev/ttyS0?baud=9600+bits=8"),
-            "serial:/dev/ttyS0?baud=9600+bits=8"
-        );
-        assert_eq!(
-            redact_uri("serial:/dev/ttyS0?baud=9600+password=s3cr3t+bits=8"),
-            "serial:/dev/ttyS0?baud=9600+password=***+bits=8"
-        );
-        assert_eq!(
-            redact_uri("ipp:alice:s3cr3t@printer.local:631/ipp/print"),
-            "ipp:***@printer.local:631/ipp/print"
-        );
-        assert_eq!(
-            redact_uri("ipp:alice:pa/ss@printer.local:631/ipp/print"),
-            "ipp:***@printer.local:631/ipp/print"
-        );
-        assert_eq!(
-            redact_uri("ipp:/alice:s3cr3t@printer.local:631/ipp/print"),
-            "ipp:/***@printer.local:631/ipp/print"
-        );
-        assert_eq!(
-            redact_uri("urn:uuid:12345678-1234-1234-1234-123456789abc"),
-            "urn:uuid:12345678-1234-1234-1234-123456789abc"
-        );
-        assert_eq!(redact_uri("localhost:631"), "localhost:631");
-
-        // Credential-like query and fragment parameters.
-        assert_eq!(
-            redact_uri("ipp://printer.local/ipp/print?password=s3cr3t&waitjob=false"),
-            "ipp://printer.local/ipp/print?password=***&waitjob=false"
-        );
-        assert_eq!(
-            redact_uri("ipps://printer.local/ipp/print?passwd=a&pwd=b&secret=c&token=d&auth=e&api_key=f&apikey=g"),
-            "ipps://printer.local/ipp/print?passwd=***&pwd=***&secret=***&token=***&auth=***&api_key=***&apikey=***"
-        );
-        assert_eq!(
-            redact_uri("ipp://printer.local/ipp/print?TOKEN=abc+def==&X-Api-Key=xyz&%70assword=123#access_token=fragsec"),
-            "ipp://printer.local/ipp/print?TOKEN=***&X-Api-Key=***&%70assword=***#access_token=***"
-        );
-        assert_eq!(
-            redact_uri("ipp://printer.local/ipp/print?waitjob=false;secret=s1;copies=2"),
-            "ipp://printer.local/ipp/print?waitjob=false;secret=***;copies=2"
-        );
-
-        // Conservative fallback on unparseable URIs.
-        for (input, forbidden) in [
-            ("ipp://alice:s3cr3t", "s3cr3t"),
-            ("ipp://:s3cr3t", "s3cr3t"),
-            ("ipp://bad host/ipp/print?password=s3cr3t", "s3cr3t"),
-            ("ipp://alice:s3cr3t@host/p\r\nX: 1", "s3cr3t"),
-            ("ipp://alice:s3cr3t@:631/ipp/print", "s3cr3t"),
-            ("ipp://alice:s3cr3t@[bad", "s3cr3t"),
-            ("://alice:s3cr3t@host/p", "s3cr3t"),
-            ("1bad://alice:s3cr3t@host/p", "s3cr3t"),
-            ("ipp:alice:s3cr3t", "s3cr3t"),
-            ("alice:s3cr3t@host/p", "s3cr3t"),
-            ("alice:s3cr3t", "s3cr3t"),
-            ("password=s3cr3t", "s3cr3t"),
+        // Conservative fallback on unparseable URIs with control chars/whitespace.
+        for (input, forbidden, expected) in [
+            (
+                "ipp://alice:s3cr3t@host/p\r\nX: 1",
+                "s3cr3t",
+                "ipp://<redacted>",
+            ),
+            ("urn:bad\r\nsecret", "secret", "urn:<redacted>"),
+            ("ipp:bad\r\nsecret", "secret", "ipp:<redacted>"),
+            ("foo:bad\r\nsecret", "secret", "<redacted>"),
+            (
+                "ipp://bad host/ipp/print?password=s3cr3t",
+                "s3cr3t",
+                "ipp://<redacted>",
+            ),
+            (
+                "ipp://alice:s3cr3t@:631/ipp/print",
+                "s3cr3t",
+                "ipp://<redacted>",
+            ),
+            ("ipp://alice:s3cr3t@[bad", "s3cr3t", "ipp://<redacted>"),
+            ("://alice:s3cr3t@host/p", "s3cr3t", "<redacted>"),
+            ("1bad://alice:s3cr3t@host/p", "s3cr3t", "<redacted>"),
+            ("ipp:alice:s3cr3t", "s3cr3t", "ipp:<redacted>"),
+            ("alice:s3cr3t", "s3cr3t", "<redacted>"),
         ] {
             let out = redact_uri(input);
             assert!(
                 !out.contains(forbidden),
                 "secret leaked for {input:?} -> {out:?}"
             );
+            assert_eq!(out, expected, "input={input:?}");
         }
-        assert_eq!(redact_uri(""), "");
-        assert_eq!(redact_uri("ipp://"), "ipp://");
-        assert_eq!(
-            redact_uri("ipp://alice:s3cr3t@printer.local/foo@["),
-            "ipp://***@printer.local/foo@["
-        );
-        assert_eq!(redact_uri("ipp://alice:s3cr3t"), "ipp://<redacted>");
-        assert_eq!(redact_uri("alice:s3cr3t@host/p"), "***@host/p");
     }
 
     #[test]
@@ -1662,6 +1631,20 @@ mod tests {
             .unwrap();
         assert_eq!(addr.port(), port);
         drop(stream);
+        drop(listener);
+        let closed = (0..4)
+            .find_map(|_| {
+                let p = TcpListener::bind("127.0.0.1:0")
+                    .ok()?
+                    .local_addr()
+                    .ok()?
+                    .port();
+                let res = allow.connect_checked("127.0.0.1", p, Duration::from_secs(1));
+                (!matches!(res, Ok((ref s, _)) if s.local_addr().ok() == s.peer_addr().ok()))
+                    .then_some(res)
+            })
+            .expect("closed loopback probe");
+        assert!(closed.is_err());
         let _ = SsrfPolicy::from_env();
     }
 
@@ -1727,10 +1710,8 @@ mod tests {
     fn stderr_helpers_and_report_smoke() {
         let mut buf = Vec::new();
         emit_line(&mut buf, "STATE", "+connecting\r\nfake");
-        assert_eq!(
-            String::from_utf8(buf).unwrap(),
-            "STATE: +connecting  fake\n"
-        );
+        let emitted = String::from_utf8(buf).unwrap();
+        assert_eq!(emitted, "STATE: +connecting  fake\n");
         debug(format_args!("d"));
         info(format_args!("i"));
         warn(format_args!("w"));

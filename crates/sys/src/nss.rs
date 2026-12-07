@@ -29,7 +29,7 @@ type CryptRFn = unsafe extern "C" fn(
 
 /// Function signature of libxcrypt `crypt_gensalt_rn(3)`.
 #[cfg(target_os = "linux")]
-type CryptGensaltRnFn = unsafe extern "C" fn(
+pub(crate) type CryptGensaltRnFn = unsafe extern "C" fn(
     prefix: *const libc::c_char,
     count: libc::c_ulong,
     rbytes: *const libc::c_char,
@@ -99,7 +99,7 @@ pub(crate) fn resolve_crypt_r() -> Option<CryptRFn> {
 }
 
 #[cfg(target_os = "linux")]
-fn resolve_crypt_gensalt_rn() -> Option<CryptGensaltRnFn> {
+pub(crate) fn resolve_crypt_gensalt_rn() -> Option<CryptGensaltRnFn> {
     const CANDIDATES: &[&CStr] = &[c"libcrypt.so.2", c"libcrypt.so.1", c"libcrypt.so"];
     let ptr = resolve_sym_dynamic(CANDIDATES, c"crypt_gensalt_rn")?;
     // SAFETY: `crypt_gensalt_rn` matches the C ABI signature `CryptGensaltRnFn`.
@@ -130,7 +130,7 @@ fn zeroize_words(buf: &mut [u64]) {
 
 /// Owned C string whose heap allocation is scrubbed with volatile zero writes
 /// before deallocation.
-pub(crate) struct ZeroizingCString(Option<CString>);
+pub(crate) struct ZeroizingCString(pub(crate) Option<CString>);
 
 impl ZeroizingCString {
     pub(crate) fn new(s: &str) -> Option<Self> {
@@ -611,7 +611,7 @@ pub(crate) fn parse_login_defs_crypt_config(
 }
 
 #[cfg(target_os = "linux")]
-fn gensalt_setting(
+pub(crate) fn gensalt_setting(
     gensalt_fn: CryptGensaltRnFn,
     prefix: Option<&CStr>,
     count: libc::c_ulong,
