@@ -285,7 +285,26 @@ pub fn openat_nofollow(
     }
     // SAFETY: `raw` is a newly opened valid file descriptor.
     let owned = unsafe { OwnedFd::from_raw_fd(raw) };
+    #[cfg(target_os = "linux")]
+    reject_opath_symlink(&owned, flags)?;
     Ok(File::from(owned))
+}
+
+#[cfg(target_os = "linux")]
+fn reject_opath_symlink(fd: &OwnedFd, flags: i32) -> io::Result<()> {
+    if (flags & libc::O_PATH) == 0 {
+        return Ok(());
+    }
+    // SAFETY: `libc::stat` is plain old data and initialized by `fstat` on success.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `fd` is a live open descriptor and `st` is valid writable memory.
+    if unsafe { libc::fstat(fd.as_raw_fd(), &raw mut st) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if (st.st_mode & libc::S_IFMT) == libc::S_IFLNK {
+        return Err(io::Error::from_raw_os_error(libc::ELOOP));
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]
@@ -313,7 +332,9 @@ pub fn open_no_symlinks(path: impl AsRef<Path>, flags: i32) -> io::Result<File> 
     let disallow_create = {
         #[cfg(target_os = "linux")]
         {
-            (flags & (libc::O_CREAT | libc::O_TMPFILE)) != 0
+            // On Linux, `O_TMPFILE` includes `O_DIRECTORY` (`__O_TMPFILE | O_DIRECTORY`),
+            // so test exact mask equality to avoid falsely rejecting `O_DIRECTORY`.
+            (flags & libc::O_CREAT) != 0 || (flags & libc::O_TMPFILE) == libc::O_TMPFILE
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -432,7 +453,10 @@ pub(crate) fn open_no_symlinks_fallback(path: &Path, flags: i32) -> io::Result<F
         return Err(io::Error::last_os_error());
     }
     // SAFETY: `leaf_raw` is a newly opened valid descriptor.
-    Ok(File::from(unsafe { OwnedFd::from_raw_fd(leaf_raw) }))
+    let leaf_fd = unsafe { OwnedFd::from_raw_fd(leaf_raw) };
+    #[cfg(target_os = "linux")]
+    reject_opath_symlink(&leaf_fd, flags)?;
+    Ok(File::from(leaf_fd))
 }
 
 #[cfg(target_os = "linux")]

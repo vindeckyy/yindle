@@ -1809,12 +1809,58 @@ mod tests {
         let leaf_sym = sub.join("key_sym");
         std::os::unix::fs::symlink(&key_path, &leaf_sym).unwrap();
         assert!(openat_nofollow(&dir_fd, "key_sym", libc::O_RDONLY, 0).is_err());
+        #[cfg(target_os = "linux")]
+        {
+            assert!(openat_nofollow(&dir_fd, "server.key", libc::O_PATH, 0).is_ok());
+            assert_eq!(
+                openat_nofollow(&dir_fd, "key_sym", libc::O_PATH, 0)
+                    .unwrap_err()
+                    .raw_os_error(),
+                Some(libc::ELOOP)
+            );
+        }
 
         // open_no_symlinks + component-wise fallback
         assert!(open_no_symlinks(&key_path, libc::O_RDONLY).is_ok());
         assert!(open_no_symlinks(&leaf_sym, libc::O_RDONLY).is_err());
         assert!(open_no_symlinks(dir_sym.join("server.key"), libc::O_RDONLY).is_err());
-        assert!(open_no_symlinks(&key_path, libc::O_RDONLY | libc::O_CREAT).is_err());
+        assert_eq!(
+            open_no_symlinks(&key_path, libc::O_RDONLY | libc::O_CREAT)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        // O_DIRECTORY must work on real dirs (must NOT trip O_TMPFILE bit overlap) and fail on symlinks.
+        assert!(open_no_symlinks(&sub, libc::O_RDONLY | libc::O_DIRECTORY).is_ok());
+        assert!(open_no_symlinks(&dir_sym, libc::O_RDONLY | libc::O_DIRECTORY).is_err());
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(
+                open_no_symlinks(&sub, libc::O_RDWR | libc::O_TMPFILE)
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::InvalidInput
+            );
+            // O_PATH succeeds on real file and rejects trailing symlink with ELOOP on BOTH openat2 & fallback.
+            assert!(open_no_symlinks(&key_path, libc::O_PATH).is_ok());
+            assert_eq!(
+                open_no_symlinks(&leaf_sym, libc::O_PATH)
+                    .unwrap_err()
+                    .raw_os_error(),
+                Some(libc::ELOOP)
+            );
+            assert!(fs::open_no_symlinks_fallback(&key_path, libc::O_PATH).is_ok());
+            assert_eq!(
+                fs::open_no_symlinks_fallback(&leaf_sym, libc::O_PATH)
+                    .unwrap_err()
+                    .raw_os_error(),
+                Some(libc::ELOOP)
+            );
+        }
+        assert!(fs::open_no_symlinks_fallback(&sub, libc::O_RDONLY | libc::O_DIRECTORY).is_ok());
+        assert!(
+            fs::open_no_symlinks_fallback(&dir_sym, libc::O_RDONLY | libc::O_DIRECTORY).is_err()
+        );
         assert!(fs::open_no_symlinks_fallback(&key_path, libc::O_RDONLY).is_ok());
         assert!(fs::open_no_symlinks_fallback(&leaf_sym, libc::O_RDONLY).is_err());
         assert!(
