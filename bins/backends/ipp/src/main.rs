@@ -11,7 +11,9 @@
 use backend_common::{self as bc, NetworkUri, SsrfPolicy};
 use ipp_codec::{ops, tags, Attribute, Group, IppMessage, Text, Value};
 use rustls::pki_types::pem::PemObject;
+use std::collections::HashSet;
 use std::env;
+use std::fmt;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
@@ -24,6 +26,8 @@ const MAX_TRAILER_LINES: usize = 64;
 const MAX_INTERIM_RESPONSES: usize = 8;
 const STREAM_BUF_SIZE: usize = 16 * 1024;
 const MAX_PAGE_EVENTS_PER_UPDATE: u32 = 64;
+const MAX_STATE_REASONS_PER_POLL: usize = 32;
+const MAX_STATE_REASONS_PER_JOB: usize = 64;
 
 /// Runtime configuration (injectable for deterministic tests).
 struct Config {
@@ -72,7 +76,7 @@ impl Config {
 }
 
 /// Parsed IPP/HTTP target.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct Target {
     host: String,
     port: u16,
@@ -81,6 +85,53 @@ struct Target {
     tls: bool,
     credentials: Option<(String, String)>,
     wait_job: bool,
+}
+
+impl fmt::Debug for Target {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Target")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("resource", &self.resource)
+            .field("printer_uri", &self.printer_uri)
+            .field("tls", &self.tls)
+            .field(
+                "credentials",
+                &self.credentials.as_ref().map(|_| ("***", "***")),
+            )
+            .field("wait_job", &self.wait_job)
+            .finish()
+    }
+}
+
+/// Return `true` if `err` wraps a permanent rustls certificate/trust failure
+/// (IB-03) that should fail immediately rather than loop on transient `RETRY`.
+fn is_tls_trust_error(err: &io::Error) -> bool {
+    err.get_ref()
+        .and_then(|inner| inner.downcast_ref::<rustls::Error>())
+        .is_some_and(|tls_err| {
+            matches!(
+                tls_err,
+                rustls::Error::InvalidCertificate(_)
+                    | rustls::Error::InvalidCertRevocationList(_)
+                    | rustls::Error::NoCertificatesPresented
+                    | rustls::Error::UnsupportedNameType
+            )
+        })
+}
+
+/// Classify a transport I/O error, mapping TLS certificate verification
+/// failures to permanent `FAILED` and everything else to `transient_code`.
+fn classify_io_error(err: &io::Error, transient_code: i32, context: &str) -> i32 {
+    if is_tls_trust_error(err) {
+        bc::error(format_args!(
+            "ipp: TLS certificate verification failed ({context}): {err}"
+        ));
+        bc::code::FAILED
+    } else {
+        bc::error(format_args!("ipp: {context}: {err}"));
+        transient_code
+    }
 }
 
 /// Parse `ipp://`, `ipps://`, `http://`, `https://` URI into [`Target`].
@@ -272,8 +323,7 @@ fn http_round_trip(
                 .and_then(|()| stream.write_all(ipp_bytes))
                 .and_then(|()| stream.flush())
                 .map_err(|e| {
-                    bc::error(format_args!("ipp: send request failed: {e}"));
-                    bc::code::RETRY_CURRENT
+                    classify_io_error(&e, bc::code::RETRY_CURRENT, "send request failed")
                 })?;
         }
         BodySource::File(mut file, file_len) => {
@@ -289,8 +339,7 @@ fn http_round_trip(
                 .write_all(req.as_bytes())
                 .and_then(|()| stream.write_all(ipp_bytes))
                 .map_err(|e| {
-                    bc::error(format_args!("ipp: send header failed: {e}"));
-                    bc::code::RETRY_CURRENT
+                    classify_io_error(&e, bc::code::RETRY_CURRENT, "send header failed")
                 })?;
             stream_exact_to_writer(&mut file, stream, file_len)?;
             let _ = stream.flush();
@@ -301,8 +350,7 @@ fn http_round_trip(
                 target.resource
             );
             stream.write_all(req.as_bytes()).map_err(|e| {
-                bc::error(format_args!("ipp: send chunked header failed: {e}"));
-                bc::code::RETRY_CURRENT
+                classify_io_error(&e, bc::code::RETRY_CURRENT, "send chunked header failed")
             })?;
             write_chunk(stream, ipp_bytes)?;
             let mut buf = [0u8; STREAM_BUF_SIZE];
@@ -321,8 +369,7 @@ fn http_round_trip(
                 .write_all(b"0\r\n\r\n")
                 .and_then(|()| stream.flush())
                 .map_err(|e| {
-                    bc::error(format_args!("ipp: finish chunked body failed: {e}"));
-                    bc::code::RETRY_CURRENT
+                    classify_io_error(&e, bc::code::RETRY_CURRENT, "finish chunked body failed")
                 })?;
         }
     }
@@ -346,8 +393,7 @@ fn stream_exact_to_writer(
             }
             Ok(n) => {
                 writer.write_all(&buf[..n]).map_err(|e| {
-                    bc::error(format_args!("ipp: write document failed: {e}"));
-                    bc::code::RETRY_CURRENT
+                    classify_io_error(&e, bc::code::RETRY_CURRENT, "write document failed")
                 })?;
                 remaining -= n as u64;
             }
@@ -370,10 +416,7 @@ fn write_chunk(writer: &mut impl Write, data: &[u8]) -> Result<(), i32> {
         .write_all(hdr.as_bytes())
         .and_then(|()| writer.write_all(data))
         .and_then(|()| writer.write_all(b"\r\n"))
-        .map_err(|e| {
-            bc::error(format_args!("ipp: write chunk failed: {e}"));
-            bc::code::RETRY_CURRENT
-        })
+        .map_err(|e| classify_io_error(&e, bc::code::RETRY_CURRENT, "write chunk failed"))
 }
 
 /// Read an HTTP/1.x response with bounded header/body sizes and chunked decoding.
@@ -450,8 +493,11 @@ fn read_bounded_line(reader: &mut impl BufRead, budget: &mut usize) -> Result<St
             Ok(b) => b,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => {
-                bc::error(format_args!("ipp: read HTTP header failed: {e}"));
-                return Err(bc::code::RETRY);
+                return Err(classify_io_error(
+                    &e,
+                    bc::code::RETRY,
+                    "read HTTP header failed",
+                ));
             }
         };
         let take = available.len().min(*budget);
@@ -552,8 +598,11 @@ fn read_exact_bounded(reader: &mut impl Read, len: usize) -> Result<Vec<u8>, i32
             Ok(n) => off += n,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
             Err(e) => {
-                bc::error(format_args!("ipp: read response body failed: {e}"));
-                return Err(bc::code::RETRY);
+                return Err(classify_io_error(
+                    &e,
+                    bc::code::RETRY,
+                    "read response body failed",
+                ));
             }
         }
     }
@@ -580,8 +629,11 @@ fn read_to_eof_bounded(reader: &mut impl Read) -> Result<Vec<u8>, i32> {
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
             Err(e) => {
-                bc::error(format_args!("ipp: read response failed: {e}"));
-                return Err(bc::code::RETRY);
+                return Err(classify_io_error(
+                    &e,
+                    bc::code::RETRY,
+                    "read response failed",
+                ));
             }
         }
     }
@@ -923,20 +975,47 @@ fn find_job_int(msg: &IppMessage, name: &str) -> Option<i32> {
         })
 }
 
+/// Extract deduplicated `job-state-reasons` capped at [`MAX_STATE_REASONS_PER_POLL`]
+/// to prevent `STATE:` fan-out amplification from hostile remote IPP servers (IB-02).
 fn find_job_reasons(msg: &IppMessage) -> Vec<String> {
-    msg.find(tags::JOB, "job-state-reasons")
-        .map(|a| {
-            a.values
-                .iter()
-                .filter_map(|v| match v {
-                    Value::Keyword(t) | Value::Name(t) | Value::Text(t) => {
-                        Some(String::from_utf8_lossy(&t.0).into_owned())
-                    }
-                    _ => None,
-                })
-                .collect()
-        })
-        .unwrap_or_default()
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    if let Some(attr) = msg.find(tags::JOB, "job-state-reasons") {
+        for v in &attr.values {
+            let reason = match v {
+                Value::Keyword(t) | Value::Name(t) | Value::Text(t) => {
+                    String::from_utf8_lossy(&t.0).into_owned()
+                }
+                _ => continue,
+            };
+            if seen.insert(reason.clone()) {
+                out.push(reason);
+                if out.len() >= MAX_STATE_REASONS_PER_POLL {
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Emit newly observed `STATE:` reason updates bounded per job to prevent
+/// cross-poll amplification (IB-02).
+fn emit_job_state_reasons(reasons: &[String], emitted: &mut HashSet<String>) -> usize {
+    let mut count = 0usize;
+    for r in reasons {
+        if r == "none" || r == "job-printing" || r == "job-completed-successfully" {
+            continue;
+        }
+        if emitted.len() >= MAX_STATE_REASONS_PER_JOB {
+            break;
+        }
+        if emitted.insert(r.clone()) {
+            bc::state(&format!("+{r}"));
+            count += 1;
+        }
+    }
+    count
 }
 
 fn build_get_job_attributes(target: &Target, job_id: i32, user: &str) -> IppMessage {
@@ -1001,6 +1080,7 @@ fn poll_job(
     let mut last_pages = initial_pages;
     let mut state = initial_state.unwrap_or(3); // 3 = pending
     let mut polls = 0u32;
+    let mut emitted_reasons = HashSet::new();
 
     loop {
         match state {
@@ -1020,9 +1100,9 @@ fn poll_job(
         }
         if polls >= cfg.max_polls {
             bc::warn(format_args!(
-                "ipp: stopped polling remote job {remote_job_id} after {polls} polls"
+                "ipp: remote job {remote_job_id} did not complete after {polls} polls"
             ));
-            return bc::code::OK;
+            return bc::code::RETRY;
         }
         if !cfg.poll_interval.is_zero() {
             std::thread::sleep(cfg.poll_interval);
@@ -1056,13 +1136,15 @@ fn poll_job(
         let _ = emit_page_updates(&mut last_pages, completed);
 
         let reasons = find_job_reasons(&resp);
-        for r in &reasons {
-            if r != "none" && r != "job-printing" && r != "job-completed-successfully" {
-                bc::state(&format!("+{r}"));
-            }
-        }
+        let _ = emit_job_state_reasons(&reasons, &mut emitted_reasons);
 
-        state = find_job_int(&resp, "job-state").unwrap_or(9);
+        let Some(next_state) = find_job_int(&resp, "job-state") else {
+            bc::error(format_args!(
+                "ipp: remote Get-Job-Attributes for job {remote_job_id} missing job-state"
+            ));
+            return bc::code::FAILED;
+        };
+        state = next_state;
         if state == 4 {
             // pending-held
             if reasons
@@ -1942,11 +2024,16 @@ mod tests {
             poll_job(&t_poll, &cfg, 8, "u", Some(5), 0),
             bc::code::FAILED
         );
-        // max_polls = 0 returns OK immediately without hitting network.
+        // IB-01: max_polls = 0 when job is still processing returns RETRY (not OK).
         let mut cfg_zero = test_config();
         cfg_zero.max_polls = 0;
         assert_eq!(
             poll_job(&t_poll, &cfg_zero, 8, "u", Some(5), 0),
+            bc::code::RETRY
+        );
+        // Already-completed initial_state=9 still returns OK even with max_polls=0.
+        assert_eq!(
+            poll_job(&t_poll, &cfg_zero, 8, "u", Some(9), 0),
             bc::code::OK
         );
 
@@ -2253,5 +2340,180 @@ mod tests {
             read_http_response(&mut Cursor::new(excess_wire)),
             Err(bc::code::FAILED)
         );
+    }
+
+    #[test]
+    fn ib01_missing_job_state_and_max_polls_exhaustion() {
+        // 1. Missing `job-state` on Get-Job-Attributes is a protocol error -> FAILED (not OK!).
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = thread::spawn(move || {
+            // Conn 1: missing job-state -> must NOT default to completed (9).
+            let (mut s1, _) = listener.accept().unwrap();
+            let _ = read_http_request(&mut s1);
+            let no_state = ipp_reply(ops::status::OK, Some(77), None, Some(1), &["media-low"]);
+            let resp1 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+                no_state.len()
+            );
+            s1.write_all(resp1.as_bytes()).unwrap();
+            s1.write_all(&no_state).unwrap();
+
+            // Conn 2 & 3: job stays processing (5) for max_polls=2 polls -> must return RETRY.
+            for _ in 0..2 {
+                let (mut s, _) = listener.accept().unwrap();
+                let _ = read_http_request(&mut s);
+                let still_running = ipp_reply(
+                    ops::status::OK,
+                    Some(77),
+                    Some(5),
+                    Some(1),
+                    &["job-printing"],
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+                    still_running.len()
+                );
+                s.write_all(resp.as_bytes()).unwrap();
+                s.write_all(&still_running).unwrap();
+            }
+        });
+
+        let target = parse_uri(&format!("ipp://127.0.0.1:{port}/ipp/print")).unwrap();
+        let mut cfg = test_config();
+        cfg.max_polls = 2;
+
+        assert_eq!(
+            poll_job(&target, &cfg, 77, "u", Some(5), 0),
+            bc::code::FAILED
+        );
+        assert_eq!(
+            poll_job(&target, &cfg, 77, "u", Some(5), 0),
+            bc::code::RETRY
+        );
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn ib02_job_state_reasons_capped_and_deduplicated() {
+        // Build a response with duplicates, non-keyword values, and 200 distinct reasons.
+        let mut msg = IppMessage::new(ops::status::OK);
+        let mut job = Group::new(tags::JOB);
+        let mut vals = vec![
+            Value::Integer(42), // non-string value ignored
+            Value::Keyword(Text::from("media-low")),
+            Value::Keyword(Text::from("media-low")),
+            Value::Name(Text::from("toner-low")),
+            Value::Text(Text::from("toner-low")),
+        ];
+        for i in 0..200 {
+            vals.push(Value::Keyword(Text::from(format!("reason-{i}"))));
+        }
+        job.attributes
+            .push(Attribute::new("job-state-reasons", tags::KEYWORD, vals));
+        msg.groups.push(job);
+
+        let reasons = find_job_reasons(&msg);
+        assert_eq!(reasons.len(), MAX_STATE_REASONS_PER_POLL);
+        assert_eq!(reasons[0], "media-low");
+        assert_eq!(reasons[1], "toner-low");
+        let unique: HashSet<&String> = reasons.iter().collect();
+        assert_eq!(unique.len(), MAX_STATE_REASONS_PER_POLL);
+
+        // Cross-poll dedupe + total per-job cap.
+        let mut emitted = HashSet::new();
+        let batch1: Vec<String> = vec![
+            "none".into(),
+            "job-printing".into(),
+            "job-completed-successfully".into(),
+            "media-low".into(),
+            "media-low".into(),
+            "toner-low".into(),
+        ];
+        assert_eq!(emit_job_state_reasons(&batch1, &mut emitted), 2);
+        // Re-polling the exact same reasons emits 0 new events.
+        assert_eq!(emit_job_state_reasons(&batch1, &mut emitted), 0);
+
+        // Rotating distinct reasons across polls caps at MAX_STATE_REASONS_PER_JOB.
+        let batch2: Vec<String> = (0..100).map(|i| format!("rot-{i}")).collect();
+        let added = emit_job_state_reasons(&batch2, &mut emitted);
+        assert_eq!(added, MAX_STATE_REASONS_PER_JOB - 2);
+        assert_eq!(emitted.len(), MAX_STATE_REASONS_PER_JOB);
+        assert_eq!(emit_job_state_reasons(&["extra".into()], &mut emitted), 0);
+    }
+
+    #[test]
+    fn ib03_tls_cert_verification_failures_return_failed_not_retry() {
+        // 1. Unit classification of rustls trust errors vs transient transport errors.
+        for tls_err in [
+            rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer),
+            rustls::Error::NoCertificatesPresented,
+            rustls::Error::UnsupportedNameType,
+        ] {
+            let io_err = io::Error::new(io::ErrorKind::InvalidData, tls_err);
+            assert!(is_tls_trust_error(&io_err));
+            assert_eq!(
+                classify_io_error(&io_err, bc::code::RETRY, "handshake"),
+                bc::code::FAILED
+            );
+        }
+        let transient = io::Error::new(io::ErrorKind::ConnectionReset, "reset");
+        assert!(!is_tls_trust_error(&transient));
+        assert_eq!(
+            classify_io_error(&transient, bc::code::RETRY, "read"),
+            bc::code::RETRY
+        );
+
+        // 2. End-to-end untrusted self-signed cert (no ca_bundle) -> FAILED, not RETRY.
+        let dir = env::temp_dir().join(format!("pw-ipp-ib03-{}", std::process::id()));
+        let ssl_dir = dir.join("ssl");
+        let ssl_wrong = dir.join("ssl-wrong");
+        std::fs::create_dir_all(&ssl_dir).unwrap();
+        std::fs::create_dir_all(&ssl_wrong).unwrap();
+        let id_ok = cups_tls::load_or_create(&ssl_dir, "127.0.0.1").unwrap();
+        let id_wrong = cups_tls::load_or_create(&ssl_wrong, "other.example").unwrap();
+        let srv_cfg_untrusted = id_ok.server_config();
+        let srv_cfg_wrong = id_wrong.server_config();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = thread::spawn(move || {
+            for srv_cfg in [srv_cfg_untrusted, srv_cfg_wrong] {
+                let (mut tcp, _) = listener.accept().unwrap();
+                let mut conn = rustls::ServerConnection::new(srv_cfg).unwrap();
+                let _ = conn.complete_io(&mut tcp);
+            }
+        });
+
+        let doc = dir.join("doc.txt");
+        std::fs::write(&doc, b"hello").unwrap();
+
+        // Untrusted issuer: ca_bundle = None -> must return FAILED (not RETRY/RETRY_CURRENT).
+        let cfg_untrusted = test_config();
+        let inv = bc::Invocation {
+            job_id: 1,
+            user: "u".into(),
+            title: "t".into(),
+            copies: 1,
+            options: String::new(),
+            file: Some(doc.to_string_lossy().into_owned()),
+            device_uri: format!("ipps://127.0.0.1:{port}/ipp/print?waitjob=false"),
+        };
+        assert_eq!(print_with_config(&inv, &cfg_untrusted), bc::code::FAILED);
+
+        // Trusted CA, wrong SAN (`other.example` vs `127.0.0.1`) -> FAILED (not RETRY).
+        let mut cfg_wrong = test_config();
+        cfg_wrong.ca_bundle = Some(ssl_wrong.join("server.crt"));
+        assert_eq!(print_with_config(&inv, &cfg_wrong), bc::code::FAILED);
+
+        // Target Debug redacts credentials.
+        let t = parse_uri("ipps://alice:TopSec@127.0.0.1:631/ipp/print").unwrap();
+        let dbg = format!("{t:?}");
+        assert!(!dbg.contains("alice"));
+        assert!(!dbg.contains("TopSec"));
+        assert!(dbg.contains("***"));
+
+        srv.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

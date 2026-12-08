@@ -36,7 +36,7 @@ fuzz_target!(|data: &[u8]| {
     let prefixed = format!("ipp://{text}");
     let _ = NetworkUri::parse(&prefixed, 631);
 
-    // 2. redact_uri must never panic and must strip authority credentials.
+    // 2. redact_uri must never panic and must strip authority credentials (including schemeless //).
     let _ = redact_uri(&text);
     const SECRET: &str = "s3cr3tP4ssW0rd";
     let safe_path = sanitize_token(&text);
@@ -45,6 +45,15 @@ fuzz_target!(|data: &[u8]| {
         let redacted = redact_uri(&cred_uri);
         assert!(!redacted.contains(SECRET));
         assert!(redacted.starts_with("ipp://***@"));
+
+        let schemeless_uri = format!("//alice:{SECRET}@printer.example.com/{safe_path}");
+        let redacted_sl = redact_uri(&schemeless_uri);
+        assert!(!redacted_sl.contains(SECRET));
+        assert!(redacted_sl.starts_with("//***@"));
+
+        if let Some(nu) = NetworkUri::parse(&cred_uri, 631) {
+            assert!(!format!("{nu:?}").contains(SECRET));
+        }
     }
 
     // 3. percent_decode / percent_encode round-trip and malformed input safety.
@@ -112,8 +121,8 @@ fuzz_target!(|data: &[u8]| {
         let _ = strict_ssrf.check_socket_addr(SocketAddr::new(ip4, port));
         let _ = loopback_ssrf.check_socket_addr(SocketAddr::new(ip4, port));
 
-        // Unspecified, link-local/IMDS, broadcast, and multicast are always blocked.
-        if v4.is_unspecified()
+        // Unspecified/0.0.0.0/8, link-local/IMDS, broadcast, and multicast are always blocked.
+        if v4.octets()[0] == 0
             || v4.is_link_local()
             || v4 == Ipv4Addr::new(100, 100, 100, 200)
             || v4.is_broadcast()

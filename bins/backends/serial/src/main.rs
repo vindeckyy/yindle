@@ -11,6 +11,11 @@ use std::io::{self, Read, Write};
 use std::os::unix::io::AsRawFd;
 use std::path::Path;
 
+/// Strict `/dev` serial device allowlist (LEG-05): refuses dangerous char
+/// devices such as `/dev/mem`, `/dev/kmsg`, `/dev/port`, `/dev/full`, `/dev/null`.
+const ALLOWED_SERIAL_PREFIXES: &[&str] =
+    &["/dev/ttyS", "/dev/ttyUSB", "/dev/ttyACM", "/dev/ttyAMA"];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum FlowControl {
     #[default]
@@ -52,12 +57,16 @@ fn parse_uri(uri: &str) -> Option<(String, Vec<(String, String)>)> {
     if !path_raw.starts_with('/') {
         return None;
     }
+    let decoded = bc::percent_decode(path_raw);
+    if decoded.chars().any(char::is_control) {
+        return None;
+    }
     let params = query
         .split(['+', '&'])
         .filter_map(|kv| kv.split_once('='))
         .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_ascii_lowercase()))
         .collect();
-    Some((bc::percent_decode(path_raw), params))
+    Some((decoded, params))
 }
 
 /// Validate parsed serial URI parameters into [`SerialSettings`].
@@ -192,7 +201,7 @@ fn discover_to_with(out: &mut impl Write, dev_dir: &Path, can_open: impl Fn(&str
 
 fn discover_to(out: &mut impl Write, dev_dir: &Path) -> i32 {
     discover_to_with(out, dev_dir, |p| {
-        bc::open_char_device(p, true, true, true).is_ok()
+        bc::open_char_device_with_prefixes(p, ALLOWED_SERIAL_PREFIXES, true, true, true).is_ok()
     })
 }
 
@@ -224,6 +233,10 @@ fn transfer_on_device(
 }
 
 fn print_job(inv: &bc::Invocation) -> i32 {
+    print_job_with_prefixes(inv, ALLOWED_SERIAL_PREFIXES)
+}
+
+fn print_job_with_prefixes(inv: &bc::Invocation, allowed_prefixes: &[&str]) -> i32 {
     let redacted = bc::redact_uri(&inv.device_uri);
     let Some((path, raw_params)) = parse_uri(&inv.device_uri) else {
         bc::error(format_args!("serial: bad device-uri {redacted}"));
@@ -236,13 +249,15 @@ fn print_job(inv: &bc::Invocation) -> i32 {
             return bc::code::FAILED;
         }
     };
-    let mut dev = match bc::open_char_device(&path, true, true, true) {
-        Ok(f) => f,
-        Err(e) => {
-            bc::error(format_args!("serial: cannot open {path}: {e}"));
-            return bc::code::FAILED;
-        }
-    };
+    let safe_path = bc::sanitize_field(&path);
+    let mut dev =
+        match bc::open_char_device_with_prefixes(&path, allowed_prefixes, true, true, true) {
+            Ok(f) => f,
+            Err(e) => {
+                bc::error(format_args!("serial: cannot open {safe_path}: {e}"));
+                return bc::code::FAILED;
+            }
+        };
     let fd = dev.as_raw_fd();
     let saved = sys::Termios::get(fd);
     if let Err(e) = apply_params(fd, &settings) {
@@ -315,6 +330,9 @@ mod tests {
         assert!(parse_uri("usb:///dev/ttyS0").is_none());
         assert!(parse_uri("serial://").is_none());
         assert!(parse_uri("serial:relative").is_none());
+        // LEG-03: control chars in percent-decoded path rejected.
+        assert!(parse_uri("serial:///dev/ttyS0%0aERROR:%20forged").is_none());
+        assert!(parse_uri("serial:///dev/ttyS0%0d%0a").is_none());
 
         // Invalid params rejected.
         for bad in [
@@ -395,12 +413,35 @@ mod tests {
         };
         assert_eq!(print_job(&inv_bad_opt), bc::code::FAILED);
 
-        // /dev/null opens as char device, fails tcgetattr cleanly.
+        // LEG-05: non-serial `/dev` char devices are rejected by ALLOWED_SERIAL_PREFIXES.
+        for disallowed in [
+            "serial:///dev/null?baud=9600+flow=dtrdsr",
+            "serial:///dev/kmsg",
+            "serial:///dev/mem",
+            "serial:///dev/port",
+            "serial:///dev/full",
+            "serial:///dev/ptmx",
+        ] {
+            let inv_dis = bc::Invocation {
+                device_uri: disallowed.into(),
+                ..inv_reg.clone()
+            };
+            assert_eq!(
+                print_job(&inv_dis),
+                bc::code::FAILED,
+                "must reject {disallowed}"
+            );
+        }
+
+        // /dev/null opens as char device when explicitly permitted, fails tcgetattr cleanly.
         let inv_null = bc::Invocation {
             device_uri: "serial:///dev/null?baud=9600+flow=dtrdsr".into(),
             ..inv_reg.clone()
         };
-        assert_eq!(print_job(&inv_null), bc::code::FAILED);
+        assert_eq!(
+            print_job_with_prefixes(&inv_null, &["/dev/null"]),
+            bc::code::FAILED
+        );
 
         // Exercise real termios configuration + transfer_on_device on
         // /dev/ptmx when available. The loop also runs the guards
@@ -475,7 +516,10 @@ mod tests {
             file: Some(dir.join("missing").to_string_lossy().into_owned()),
             ..inv_reg.clone()
         };
-        assert_eq!(print_job(&inv_ptmx_nf), bc::code::FAILED);
+        assert_eq!(
+            print_job_with_prefixes(&inv_ptmx_nf, &["/dev/ptmx"]),
+            bc::code::FAILED
+        );
 
         // Discovery reports openable serial ports and skips non-char files / missing dirs.
         let mut out_mock = Vec::new();

@@ -204,16 +204,17 @@ fn print_with(inv: &bc::Invocation, devices: &[UsbDev], allowed_prefixes: &[&str
         ));
         return bc::code::FAILED;
     };
-    bc::info(format_args!("usb: opening {node}"));
+    let safe_node = bc::sanitize_field(&node);
+    bc::info(format_args!("usb: opening {safe_node}"));
     let mut dev =
         match bc::open_char_device_with_prefixes(&node, allowed_prefixes, false, true, true) {
             Ok(f) => f,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                bc::error(format_args!("usb: device {node} not connected: {e}"));
+                bc::error(format_args!("usb: device {safe_node} not connected: {e}"));
                 return bc::code::RETRY;
             }
             Err(e) => {
-                bc::error(format_args!("usb: cannot open {node}: {e}"));
+                bc::error(format_args!("usb: cannot open {safe_node}: {e}"));
                 return bc::code::FAILED;
             }
         };
@@ -329,8 +330,13 @@ mod tests {
             resolve_node("usb:///dev/usb/lp0", &devs),
             Some("/dev/usb/lp0".into())
         );
-        // Reject traversal & non-usb schemes.
+        // Reject traversal, control-char injection (LEG-03), & non-usb schemes.
         assert_eq!(resolve_node("usb:///dev/usb/../../etc/passwd", &devs), None);
+        assert_eq!(
+            resolve_node("usb:///dev/usb/lp0%0aERROR:%20forged", &devs),
+            None
+        );
+        assert_eq!(resolve_node("usb:///dev/usb/lp0%0d%0a", &devs), None);
         assert_eq!(resolve_node("ipp://host/p", &devs), None);
         assert_eq!(resolve_node("usb://", &devs), None);
 

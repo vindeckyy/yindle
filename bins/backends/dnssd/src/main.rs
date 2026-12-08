@@ -67,11 +67,34 @@ fn build_dnssd_uri(remote: &dnssd::RemotePrinter) -> Option<String> {
     let encoded_inst = bc::percent_encode(instance);
     let encoded_rp = encode_resource_path(rp);
 
-    if encoded_rp.is_empty() {
-        Some(format!("dnssd://{encoded_inst}.{regtype}/"))
+    let base = if encoded_rp.is_empty() {
+        format!("dnssd://{encoded_inst}.{regtype}/")
     } else {
-        Some(format!("dnssd://{encoded_inst}.{regtype}/{encoded_rp}"))
+        format!("dnssd://{encoded_inst}.{regtype}/{encoded_rp}")
+    };
+
+    // DN-02: pin discovery URIs to the printer's TXT UUID when advertised so
+    // resolution rejects LAN responders spoofing only the instance name.
+    if let Some(raw_uuid) = remote
+        .uuid
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let clean_uuid = if raw_uuid.len() >= 9
+            && raw_uuid.is_char_boundary(9)
+            && raw_uuid[..9].eq_ignore_ascii_case("urn:uuid:")
+        {
+            &raw_uuid[9..]
+        } else {
+            raw_uuid
+        };
+        if !clean_uuid.is_empty() {
+            return Some(format!("{base}?uuid={}", bc::percent_encode(clean_uuid)));
+        }
     }
+
+    Some(base)
 }
 
 /// Validate a `dnssd://` device URI (scheme, non-empty authority, no raw or
@@ -246,32 +269,40 @@ mod tests {
 
     #[test]
     fn build_dnssd_uri_encodes_properly_and_uses_dnssd_scheme() {
-        for (uri, name, mm, want) in [
+        for (uri, name, mm, uuid, want) in [
             (
                 "ipp://printer.local:631/ipp/print",
                 "Office HP @ Server._ipp._tcp.local.",
                 "HP LaserJet",
-                Some("dnssd://Office%20HP%20%40%20Server._ipp._tcp.local./ipp/print"),
+                Some("12345678-1234-1234-1234-123456789abc"),
+                Some(
+                    "dnssd://Office%20HP%20%40%20Server._ipp._tcp.local./ipp/print?uuid=12345678-1234-1234-1234-123456789abc",
+                ),
             ),
             (
                 "ipps://secure.local:631/printers/Color Queue",
                 "Secure Printer._ipps._tcp.local.",
                 "",
-                Some("dnssd://Secure%20Printer._ipps._tcp.local./printers/Color%20Queue"),
+                Some("urn:uuid:abcd-ef01"),
+                Some(
+                    "dnssd://Secure%20Printer._ipps._tcp.local./printers/Color%20Queue?uuid=abcd-ef01",
+                ),
             ),
             (
                 "ipp://h:631/",
                 "Solo",
                 "M",
+                None,
                 Some("dnssd://Solo._ipp._tcp.local./"),
             ),
-            ("ipp://h:631/ipp", "   ", "", None),
-            ("ipp://h:631/ipp", "._ipp._tcp.local.", "", None),
+            ("ipp://h:631/ipp", "   ", "", None, None),
+            ("ipp://h:631/ipp", "._ipp._tcp.local.", "", None, None),
         ] {
             let p = dnssd::RemotePrinter {
                 uri: uri.into(),
                 name: name.into(),
                 make_model: mm.into(),
+                uuid: uuid.map(String::from),
             };
             let got = build_dnssd_uri(&p);
             assert_eq!(got.as_deref(), want);
@@ -285,22 +316,26 @@ mod tests {
                 uri: "ipp://p1.local:631/ipp/print".into(),
                 name: "Evil \"Printer\"\nfake._ipp._tcp.local.".into(),
                 make_model: "HP \"Laser\"\r\nnetwork evil://x".into(),
+                uuid: Some("1111-2222".into()),
             },
             // Duplicate instance -> deduplicated.
             dnssd::RemotePrinter {
                 uri: "ipp://p1.local:631/ipp/print".into(),
                 name: "Evil \"Printer\"\nfake._ipp._tcp.local.".into(),
                 make_model: "HP".into(),
+                uuid: Some("1111-2222".into()),
             },
             dnssd::RemotePrinter {
                 uri: "ipps://p2.local:631/ipp/print".into(),
                 name: "Clean._ipps._tcp.local.".into(),
                 make_model: String::new(),
+                uuid: None,
             },
             dnssd::RemotePrinter {
                 uri: "ipp://bad:631/".into(),
                 name: String::new(),
                 make_model: String::new(),
+                uuid: None,
             },
         ];
         let mut out = Vec::new();
@@ -309,6 +344,7 @@ mod tests {
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines.len(), 2);
         assert!(lines[0].starts_with("network dnssd://"));
+        assert!(lines[0].contains("?uuid=1111-2222"));
         assert!(!lines[0].contains("network ipp://"));
         assert!(lines[0].contains("\"HP Laser  network evil://x\""));
         assert!(lines[1].starts_with("network dnssd://Clean._ipps._tcp.local./ipp/print"));

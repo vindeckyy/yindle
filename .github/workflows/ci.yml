@@ -149,8 +149,14 @@ jobs:
       - name: cargo audit
         run: cargo audit
 
+      - name: cargo audit (fuzz)
+        run: cargo audit --file fuzz/Cargo.lock
+
       - name: cargo deny
         run: cargo deny check
+
+      - name: cargo deny (fuzz)
+        run: cargo deny --manifest-path fuzz/Cargo.toml check
 
       - name: forbid external wildcard dependency versions
         run: |

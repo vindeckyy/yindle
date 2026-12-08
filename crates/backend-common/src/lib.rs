@@ -10,10 +10,11 @@
 //!    stdin (or `file`) to `DEVICE_URI`, exit a `CUPS_BACKEND_*` code.
 
 use std::env;
+use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs};
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 /// `CUPS_BACKEND_*` exit codes (`cups/backend.h`).
@@ -98,7 +99,7 @@ pub const O_NOCTTY: i32 = 0x20000;
 pub const O_NOCTTY: i32 = 0x8000;
 
 /// Parsed backend invocation.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Invocation {
     /// `argv[1]` job id (0 in discovery).
     pub job_id: i32,
@@ -114,6 +115,20 @@ pub struct Invocation {
     pub file: Option<String>,
     /// `DEVICE_URI` env var.
     pub device_uri: String,
+}
+
+impl fmt::Debug for Invocation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Invocation")
+            .field("job_id", &self.job_id)
+            .field("user", &self.user)
+            .field("title", &self.title)
+            .field("copies", &self.copies)
+            .field("options", &self.options)
+            .field("file", &self.file)
+            .field("device_uri", &redact_uri(&self.device_uri))
+            .finish()
+    }
 }
 
 /// Parse argv+env for a print invocation; `None` if run in discovery mode
@@ -250,6 +265,10 @@ pub fn redact_uri(uri: &str) -> String {
         return redact_unparseable_with_scheme(uri);
     }
 
+    if let Some(rest) = uri.strip_prefix("//") {
+        return redact_authority("//", rest);
+    }
+
     let Some((scheme_raw, after_colon)) = uri.split_once(':') else {
         return redact_schemeless(uri);
     };
@@ -261,7 +280,7 @@ pub fn redact_uri(uri: &str) -> String {
     }
 
     if let Some(rest) = after_colon.strip_prefix("//") {
-        redact_with_authority(scheme_raw, rest)
+        redact_authority(&format!("{scheme_raw}://"), rest)
     } else {
         redact_schemed_no_slashes(scheme_raw, after_colon, uri)
     }
@@ -321,7 +340,7 @@ fn redact_schemeless(uri: &str) -> String {
         return redact_tail(uri);
     }
     if uri.starts_with('?') || uri.starts_with('#') {
-        return if uri.contains('=') {
+        return if has_kv_eq(uri) {
             redact_tail(uri)
         } else {
             "<redacted>".to_string()
@@ -335,13 +354,13 @@ fn redact_schemeless(uri: &str) -> String {
         }
         return "<redacted>".to_string();
     }
-    if uri.contains('=') {
+    if has_kv_eq(uri) {
         return redact_kv_query(uri);
     }
     uri.to_string()
 }
 
-fn redact_with_authority(scheme: &str, rest: &str) -> String {
+fn redact_authority(prefix: &str, rest: &str) -> String {
     let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let cand_auth = &rest[..auth_end];
     let tail = &rest[auth_end..];
@@ -349,14 +368,14 @@ fn redact_with_authority(scheme: &str, rest: &str) -> String {
     if let Some((_, hp)) = cand_auth.rsplit_once('@') {
         if parse_host_port(hp, 631).is_some() {
             if let Some(later_at) = find_tail_userinfo_at(rest, auth_end) {
-                return format!("{scheme}://***@{}", redact_tail(&rest[later_at + 1..]));
+                return format!("{prefix}***@{}", redact_tail(&rest[later_at + 1..]));
             }
-            return format!("{scheme}://***@{hp}{}", redact_tail(tail));
+            return format!("{prefix}***@{hp}{}", redact_tail(tail));
         }
         if let Some(at) = find_any_valid_at(rest) {
-            return format!("{scheme}://***@{}", redact_tail(&rest[at + 1..]));
+            return format!("{prefix}***@{}", redact_tail(&rest[at + 1..]));
         }
-        return format!("{scheme}://<redacted>");
+        return format!("{prefix}<redacted>");
     }
 
     if cand_auth.is_empty() {
@@ -365,35 +384,35 @@ fn redact_with_authority(scheme: &str, rest: &str) -> String {
                 let after_at = &rest[at + 1..];
                 let hp_cand = after_at.split(['/', '?', '#']).next().unwrap_or("");
                 if parse_host_port(hp_cand, 631).is_some() {
-                    return format!("{scheme}://***@{}", redact_tail(after_at));
+                    return format!("{prefix}***@{}", redact_tail(after_at));
                 }
-                return format!("{scheme}://<redacted>");
+                return format!("{prefix}<redacted>");
             }
-            return format!("{scheme}://{}", redact_tail(tail));
+            return format!("{prefix}{}", redact_tail(tail));
         }
         if tail.is_empty() {
-            return format!("{scheme}://");
+            return prefix.to_string();
         }
         if let Some(at) = find_tail_userinfo_at(rest, auth_end) {
-            return format!("{scheme}://***@{}", redact_tail(&rest[at + 1..]));
+            return format!("{prefix}***@{}", redact_tail(&rest[at + 1..]));
         }
-        if tail.contains('=') {
-            return format!("{scheme}://{}", redact_tail(tail));
+        if has_kv_eq(tail) {
+            return format!("{prefix}{}", redact_tail(tail));
         }
-        return format!("{scheme}://<redacted>");
+        return format!("{prefix}<redacted>");
     }
 
     if parse_host_port(cand_auth, 631).is_none() {
         if let Some(at) = find_any_valid_at(rest) {
-            return format!("{scheme}://***@{}", redact_tail(&rest[at + 1..]));
+            return format!("{prefix}***@{}", redact_tail(&rest[at + 1..]));
         }
-        return format!("{scheme}://<redacted>");
+        return format!("{prefix}<redacted>");
     }
 
     if let Some(at) = find_tail_userinfo_at(rest, auth_end) {
-        return format!("{scheme}://***@{}", redact_tail(&rest[at + 1..]));
+        return format!("{prefix}***@{}", redact_tail(&rest[at + 1..]));
     }
-    format!("{scheme}://{cand_auth}{}", redact_tail(tail))
+    format!("{prefix}{cand_auth}{}", redact_tail(tail))
 }
 
 fn redact_schemed_no_slashes(scheme: &str, rest: &str, full: &str) -> String {
@@ -549,7 +568,7 @@ fn redact_tail(tail: &str) -> String {
 }
 
 fn redact_fragment(frag: &str) -> String {
-    if frag.contains('=') {
+    if has_kv_eq(frag) {
         redact_kv_query(frag)
     } else {
         frag.to_string()
@@ -570,29 +589,100 @@ fn redact_kv_query(query: &str) -> String {
     out
 }
 
-fn is_valid_param_key(key: &str) -> bool {
-    !key.is_empty()
-        && key
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'%'))
+fn eq_token_len_at(bytes: &[u8], i: usize) -> Option<usize> {
+    if bytes[i] == b'=' {
+        Some(1)
+    } else if bytes[i] == b'%'
+        && i + 2 < bytes.len()
+        && bytes[i + 1] == b'3'
+        && matches!(bytes[i + 2], b'd' | b'D')
+    {
+        Some(3)
+    } else {
+        None
+    }
 }
 
-fn find_next_kv_delim(s: &str, require_simple_value: bool) -> Option<usize> {
-    for (i, b) in s.bytes().enumerate() {
-        if b == b'+' || b == b';' {
-            let rest = &s[i + 1..];
-            if let Some((next_key, next_val)) = rest.split_once('=') {
+fn find_kv_eq(s: &str) -> Option<(usize, usize)> {
+    let bytes = s.as_bytes();
+    for i in 0..bytes.len() {
+        if let Some(len) = eq_token_len_at(bytes, i) {
+            return Some((i, len));
+        }
+    }
+    None
+}
+
+fn has_kv_eq(s: &str) -> bool {
+    find_kv_eq(s).is_some()
+}
+
+fn sub_delim_len_at(bytes: &[u8], i: usize) -> Option<usize> {
+    match bytes[i] {
+        b'+' | b';' => Some(1),
+        b'%' if i + 2 < bytes.len() => {
+            let (h, l) = (bytes[i + 1], bytes[i + 2]);
+            let is_encoded_delim = (h == b'2' && matches!(l, b'6' | b'b' | b'B' | b'3'))
+                || (h == b'3' && matches!(l, b'b' | b'B' | b'f' | b'F'));
+            is_encoded_delim.then_some(3)
+        }
+        _ => None,
+    }
+}
+
+fn rfind_sub_delim(s: &str) -> Option<(usize, usize)> {
+    let bytes = s.as_bytes();
+    let mut last = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        if let Some(len) = sub_delim_len_at(bytes, i) {
+            last = Some((i, len));
+            i += len;
+        } else {
+            i += 1;
+        }
+    }
+    last
+}
+
+fn first_sub_delim_offset(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    (0..bytes.len()).find(|&i| sub_delim_len_at(bytes, i).is_some())
+}
+
+fn is_valid_param_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'%' | b'[' | b']')
+        })
+}
+
+fn find_next_kv_delim(s: &str, require_simple_value: bool) -> Option<(usize, usize)> {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if let Some(dlen) = sub_delim_len_at(bytes, i) {
+            let rest = &s[i + dlen..];
+            if let Some((eq_pos, eq_len)) = find_kv_eq(rest) {
+                let next_key = &rest[..eq_pos];
+                let next_val = &rest[eq_pos + eq_len..];
                 if !is_valid_param_key(next_key) {
+                    i += dlen;
                     continue;
                 }
                 if require_simple_value {
-                    let val_head = next_val.split(['+', ';']).next().unwrap_or("");
-                    if val_head.is_empty() || val_head.contains('=') {
+                    let val_end = first_sub_delim_offset(next_val).unwrap_or(next_val.len());
+                    let val_head = &next_val[..val_end];
+                    if val_head.is_empty() || has_kv_eq(val_head) {
+                        i += dlen;
                         continue;
                     }
                 }
-                return Some(i);
+                return Some((i, dlen));
             }
+            i += dlen;
+        } else {
+            i += 1;
         }
     }
     None
@@ -602,30 +692,33 @@ fn redact_amp_segment(seg: &str, out: &mut String) {
     let mut pos = 0;
     while pos < seg.len() {
         let rem = &seg[pos..];
-        let Some((key_cand, after_eq)) = rem.split_once('=') else {
+        let Some((eq_pos, eq_len)) = find_kv_eq(rem) else {
             out.push_str(rem);
             break;
         };
-        let key = if let Some(sub_delim) = key_cand.rfind(['+', ';']) {
-            out.push_str(&key_cand[..=sub_delim]);
-            &key_cand[sub_delim + 1..]
+        let key_cand = &rem[..eq_pos];
+        let eq_tok = &rem[eq_pos..eq_pos + eq_len];
+        let after_eq = &rem[eq_pos + eq_len..];
+        let key = if let Some((sub_delim, dlen)) = rfind_sub_delim(key_cand) {
+            out.push_str(&key_cand[..sub_delim + dlen]);
+            &key_cand[sub_delim + dlen..]
         } else {
             key_cand
         };
         out.push_str(key);
-        out.push('=');
-        let eq_offset = key_cand.len() + 1;
+        out.push_str(eq_tok);
+        let eq_offset = eq_pos + eq_len;
         if is_sensitive_query_key(key) {
             out.push_str("***");
-            if let Some(delim_off) = find_next_kv_delim(after_eq, true) {
-                out.push(after_eq.as_bytes()[delim_off] as char);
-                pos += eq_offset + delim_off + 1;
+            if let Some((delim_off, dlen)) = find_next_kv_delim(after_eq, true) {
+                out.push_str(&after_eq[delim_off..delim_off + dlen]);
+                pos += eq_offset + delim_off + dlen;
             } else {
                 break;
             }
-        } else if let Some(delim_off) = find_next_kv_delim(after_eq, false) {
-            out.push_str(&after_eq[..=delim_off]);
-            pos += eq_offset + delim_off + 1;
+        } else if let Some((delim_off, dlen)) = find_next_kv_delim(after_eq, false) {
+            out.push_str(&after_eq[..delim_off + dlen]);
+            pos += eq_offset + delim_off + dlen;
         } else {
             out.push_str(after_eq);
             break;
@@ -633,22 +726,14 @@ fn redact_amp_segment(seg: &str, out: &mut String) {
     }
 }
 
-fn is_sensitive_query_key(raw_key: &str) -> bool {
-    let decoded = percent_decode(raw_key);
-    let norm: String = decoded
-        .chars()
-        .filter(|&c| c != '_' && c != '-')
-        .map(|c| c.to_ascii_lowercase())
-        .collect();
-    if norm.is_empty() {
-        return false;
-    }
+fn matches_sensitive_norm(norm: &str) -> bool {
     matches!(
-        norm.as_str(),
+        norm,
         "password"
             | "passwd"
             | "pass"
             | "pwd"
+            | "pw"
             | "passphrase"
             | "passcode"
             | "pin"
@@ -671,11 +756,20 @@ fn is_sensitive_query_key(raw_key: &str) -> bool {
             | "credentials"
             | "credential"
             | "cred"
+            | "creds"
+            | "key"
             | "apikey"
             | "accesskey"
             | "privatekey"
             | "signingkey"
             | "encryptionkey"
+            | "sig"
+            | "signature"
+            | "hmac"
+            | "oauth"
+            | "login"
+            | "userinfo"
+            | "userpass"
             | "session"
             | "sessionid"
             | "sid"
@@ -683,13 +777,37 @@ fn is_sensitive_query_key(raw_key: &str) -> bool {
     ) || norm.ends_with("password")
         || norm.ends_with("passwd")
         || norm.ends_with("pwd")
+        || norm.ends_with("pw")
+        || norm.ends_with("passphrase")
+        || norm.ends_with("passcode")
         || norm.ends_with("secret")
         || norm.ends_with("token")
-        || norm.ends_with("apikey")
-        || norm.ends_with("passphrase")
-        || norm.ends_with("secretkey")
-        || norm.ends_with("accesskey")
-        || norm.ends_with("privatekey")
+        || norm.ends_with("key")
+        || norm.ends_with("sig")
+        || norm.ends_with("signature")
+        || norm.ends_with("auth")
+        || norm.ends_with("credentials")
+        || norm.ends_with("credential")
+        || norm.ends_with("cred")
+        || norm.ends_with("login")
+        || norm.ends_with("userinfo")
+}
+
+fn is_sensitive_query_key(raw_key: &str) -> bool {
+    let decoded = percent_decode(raw_key);
+    let norm: String = decoded
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    if norm.is_empty() {
+        return false;
+    }
+    if matches_sensitive_norm(&norm) {
+        return true;
+    }
+    let trimmed = norm.trim_end_matches(|c: char| c.is_ascii_digit());
+    !trimmed.is_empty() && matches_sensitive_norm(trimmed)
 }
 
 /// Percent-encode a string for URI path/query/authority components (RFC 3986 unreserved).
@@ -747,7 +865,7 @@ pub fn format_host_port(host: &str, port: u16) -> String {
 }
 
 /// Parsed network URI (`scheme://[user[:pass]@]host[:port][/path][?query]`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct NetworkUri {
     /// Lowercased URI scheme (`ipp`, `ipps`, `http`, `https`, `lpd`, `socket`).
     pub scheme: String,
@@ -763,6 +881,21 @@ pub struct NetworkUri {
     pub path: String,
     /// Optional raw query string (without leading `?`).
     pub query: Option<String>,
+}
+
+impl fmt::Debug for NetworkUri {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let redacted_query = self.query.as_deref().map(redact_kv_query);
+        f.debug_struct("NetworkUri")
+            .field("scheme", &self.scheme)
+            .field("username", &self.username.as_ref().map(|_| "***"))
+            .field("password", &self.password.as_ref().map(|_| "***"))
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("path", &self.path)
+            .field("query", &redacted_query)
+            .finish()
+    }
 }
 
 impl NetworkUri {
@@ -945,8 +1078,8 @@ impl SsrfPolicy {
     }
 
     fn check_v4(self, v4: Ipv4Addr) -> io::Result<()> {
-        if v4.is_unspecified() {
-            return Err(ssrf_err("unspecified address is blocked"));
+        if v4.octets()[0] == 0 {
+            return Err(ssrf_err("unspecified/0.0.0.0/8 address is blocked"));
         }
         if v4.is_link_local() {
             return Err(ssrf_err("link-local/metadata address is blocked"));
@@ -969,6 +1102,27 @@ impl SsrfPolicy {
         if v6.is_unspecified() {
             return Err(ssrf_err("unspecified IPv6 address is blocked"));
         }
+        if v6.is_loopback() {
+            if self.allow_loopback {
+                return Ok(());
+            }
+            return Err(ssrf_err(
+                "IPv6 loopback address is blocked (set CUPS_ALLOW_LOOPBACK_BACKENDS=yes to allow)",
+            ));
+        }
+        // Normalize IPv6 transition/embedded IPv4 forms (`::/96` IPv4-compatible,
+        // `::ffff:0:0:0/96` IPv4-translated SIIT, `64:ff9b::/96` NAT64, `2002::/16` 6to4)
+        // and block private, CGNAT, loopback, link-local, metadata, and 0.0.0.0/8 targets.
+        if let Some(embedded) = embedded_transition_ipv4(v6) {
+            self.check_v4(embedded)?;
+            let o = embedded.octets();
+            let is_cgnat = o[0] == 100 && (o[1] & 0xc0) == 64;
+            if embedded.is_private() || embedded.is_loopback() || is_cgnat {
+                return Err(ssrf_err(
+                    "IPv6-embedded private/loopback IPv4 address is blocked",
+                ));
+            }
+        }
         // AWS IPv6 IMDS (`fd00:ec2::254`).
         if v6 == Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254) {
             return Err(ssrf_err("IPv6 cloud metadata address is blocked"));
@@ -979,11 +1133,6 @@ impl SsrfPolicy {
         }
         if v6.is_multicast() {
             return Err(ssrf_err("IPv6 multicast address is blocked"));
-        }
-        if v6.is_loopback() && !self.allow_loopback {
-            return Err(ssrf_err(
-                "IPv6 loopback address is blocked (set CUPS_ALLOW_LOOPBACK_BACKENDS=yes to allow)",
-            ));
         }
         Ok(())
     }
@@ -1048,13 +1197,29 @@ impl SsrfPolicy {
     }
 }
 
+fn embedded_transition_ipv4(v6: Ipv6Addr) -> Option<Ipv4Addr> {
+    let s = v6.segments();
+    let o = v6.octets();
+    if matches!(
+        s[..6],
+        [0, 0, 0, 0, 0 | 0xffff, 0] | [0x0064, 0xff9b, 0, 0, 0, 0]
+    ) {
+        return Some(Ipv4Addr::new(o[12], o[13], o[14], o[15]));
+    }
+    if s[0] == 0x2002 {
+        return Some(Ipv4Addr::new(o[2], o[3], o[4], o[5]));
+    }
+    None
+}
+
 fn ssrf_err(msg: &str) -> io::Error {
     io::Error::new(io::ErrorKind::PermissionDenied, format!("ssrf: {msg}"))
 }
 
-/// Reject relative paths, NUL bytes, and `..` traversal components.
+/// Reject relative paths, control characters (including NUL/CR/LF), and `..`
+/// traversal components.
 pub fn validate_no_traversal(path: &str) -> io::Result<()> {
-    if path.is_empty() || path.contains('\0') {
+    if path.is_empty() || path.chars().any(char::is_control) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid path"));
     }
     let p = Path::new(path);
@@ -1075,14 +1240,17 @@ pub fn validate_no_traversal(path: &str) -> io::Result<()> {
     Ok(())
 }
 
-/// Safely open a character device under `/dev/` (`canonicalize`, `/dev/` prefix,
-/// `O_NOFOLLOW`, optional `O_NOCTTY`, and `fstat` `S_ISCHR` verification).
+/// Safely open a character device under `/dev/` (prefix check, zero symlinks
+/// across all path components, `O_NOFOLLOW`, optional `O_NOCTTY`, and `fstat`
+/// `S_ISCHR` verification).
 pub fn open_char_device(path: &str, read: bool, write: bool, no_ctty: bool) -> io::Result<File> {
     open_char_device_with_prefixes(path, &["/dev/"], read, write, no_ctty)
 }
 
-/// Safely open a character device whose canonical path matches one of
-/// `allowed_prefixes` (each should be an absolute `/dev/...` path prefix).
+/// Safely open a character device whose lexical path matches one of
+/// `allowed_prefixes` (each should be an absolute `/dev/...` path prefix)
+/// without following symlinks in any path component (`O_NOFOLLOW` + per-component
+/// `symlink_metadata` check + pre/post-open `S_ISCHR`).
 pub fn open_char_device_with_prefixes(
     path: &str,
     allowed_prefixes: &[&str],
@@ -1091,35 +1259,59 @@ pub fn open_char_device_with_prefixes(
     no_ctty: bool,
 ) -> io::Result<File> {
     validate_no_traversal(path)?;
-    let canonical = std::fs::canonicalize(path)?;
-    let canon_str = canonical.to_string_lossy();
+    if path
+        .split('/')
+        .skip(1)
+        .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "non-canonical device path is forbidden",
+        ));
+    }
+    let safe_display = sanitize_field(path);
     let allowed = allowed_prefixes.iter().any(|prefix| {
         if prefix.ends_with('/') {
-            canon_str.starts_with(prefix) && canon_str.len() > prefix.len()
+            path.starts_with(prefix) && path.len() > prefix.len()
         } else {
-            canon_str.starts_with(prefix)
+            path.starts_with(prefix)
         }
     });
     if !allowed {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            format!(
-                "device path {} outside allowed /dev/ prefix",
-                canonical.display()
-            ),
+            format!("device path {safe_display} outside allowed /dev/ prefix"),
         ));
     }
 
-    // Pre-open check prevents hanging on a FIFO under `/dev/` (e.g. `/dev/shm`)
-    // or opening a non-char special file before rejecting it.
+    // Reject symlinks in every path component (never follow symlinks via `canonicalize`),
+    // and check `S_ISCHR` before open to prevent hanging on a FIFO under `/dev/`.
+    let mut cur = PathBuf::from("/");
+    let mut final_meta = None;
+    for seg in path.split('/').skip(1) {
+        cur.push(seg);
+        let meta = std::fs::symlink_metadata(&cur)?;
+        if meta.file_type().is_symlink() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "symlink component {} is forbidden",
+                    sanitize_field(&cur.to_string_lossy())
+                ),
+            ));
+        }
+        final_meta = Some(meta);
+    }
+
     #[cfg(unix)]
     {
         use std::os::unix::fs::FileTypeExt;
-        let pre_meta = std::fs::symlink_metadata(&canonical)?;
+        let pre_meta = final_meta
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid device path"))?;
         if !pre_meta.file_type().is_char_device() {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                format!("{} is not a character device", canonical.display()),
+                format!("{safe_display} is not a character device"),
             ));
         }
     }
@@ -1132,7 +1324,7 @@ pub fn open_char_device_with_prefixes(
         let flags = O_NOFOLLOW | if no_ctty { O_NOCTTY } else { 0 };
         opts.custom_flags(flags);
     }
-    let file = opts.open(&canonical)?;
+    let file = opts.open(path)?;
 
     // Post-open `fstat` check closes any TOCTOU window after `symlink_metadata`.
     #[cfg(unix)]
@@ -1142,11 +1334,26 @@ pub fn open_char_device_with_prefixes(
         if !meta.file_type().is_char_device() {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                format!("{} is not a character device", canonical.display()),
+                format!("{safe_display} is not a character device"),
             ));
         }
     }
     Ok(file)
+}
+
+/// Sanitize a single backend stderr log message so untrusted strings cannot
+/// inject CR/LF or other control characters to forge `ERROR:`/`INFO:`/`STATE:` lines.
+#[must_use]
+pub fn sanitize_log_line(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\r' | '\n' | '\t' => out.push(' '),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 fn emit_line(out: &mut impl Write, prefix: &str, msg: &str) {
@@ -1154,24 +1361,33 @@ fn emit_line(out: &mut impl Write, prefix: &str, msg: &str) {
     let _ = writeln!(out, "{prefix}: {clean}");
 }
 
+fn emit_log_line(out: &mut impl Write, prefix: &str, args: std::fmt::Arguments<'_>) {
+    let clean = sanitize_log_line(&format!("{args}"));
+    let _ = writeln!(out, "{prefix}: {clean}");
+}
+
 /// `DEBUG:` line on stderr (consumed by the scheduler's filter log).
 pub fn debug(args: std::fmt::Arguments<'_>) {
-    eprintln!("DEBUG: {args}");
+    let mut err = io::stderr().lock();
+    emit_log_line(&mut err, "DEBUG", args);
 }
 
 /// `INFO:` line on stderr → `error_log`.
 pub fn info(args: std::fmt::Arguments<'_>) {
-    eprintln!("INFO: {args}");
+    let mut err = io::stderr().lock();
+    emit_log_line(&mut err, "INFO", args);
 }
 
 /// `WARNING:` line on stderr → `error_log`.
 pub fn warn(args: std::fmt::Arguments<'_>) {
-    eprintln!("WARNING: {args}");
+    let mut err = io::stderr().lock();
+    emit_log_line(&mut err, "WARNING", args);
 }
 
 /// `ERROR:` line on stderr → `error_log`.
 pub fn error(args: std::fmt::Arguments<'_>) {
-    eprintln!("ERROR: {args}");
+    let mut err = io::stderr().lock();
+    emit_log_line(&mut err, "ERROR", args);
 }
 
 /// `STATE:` printer state-reason update on stderr (sanitized).
@@ -1435,6 +1651,34 @@ mod tests {
             ("ipp://alice:s3cr3t@printer.local/foo@[", "ipp://***@printer.local/foo@["),
             ("ipp://alice:s3cr3t", "ipp://<redacted>"),
             ("alice:s3cr3t@host/p", "***@host/p"),
+            // CS-03: schemeless authority `//...` URIs routed through authority redaction.
+            ("//alice:s3cr3t@print/ipp/print", "//***@print/ipp/print"),
+            ("//alice@print/ipp/print", "//***@print/ipp/print"),
+            ("//alice:pa/ss@print:631/ipp/print", "//***@print:631/ipp/print"),
+            ("//print.local:631/ipp/print", "//print.local:631/ipp/print"),
+            ("//print.local/ipp/print?password=secret", "//print.local/ipp/print?password=***"),
+            ("//alice:s3cr3t@:631/p", "//<redacted>"),
+            ("///user:pass@goodhost/p", "//***@goodhost/p"),
+            ("//?password=s3cr3t", "//?password=***"),
+            ("//", "//"),
+            // LEG-02 / PO-05: non-alphanumeric query keys, aliases, and percent-encoded separators.
+            ("ipp://h/p?password[]=s3cr3t&password.=s2&auth[password]=s3&password[0]=s4", "ipp://h/p?password[]=***&password.=***&auth[password]=***&password[0]=***"),
+            ("ipp://h/p?password%5B%5D=s3cr3t&waitjob=false+password[]=s2", "ipp://h/p?password%5B%5D=***&waitjob=false+password[]=***"),
+            ("ipp://h/p?pw=a&key=b&sig=c&signature=d&login=e&userinfo=f&hmac=g&oauth=h&creds=i", "ipp://h/p?pw=***&key=***&sig=***&signature=***&login=***&userinfo=***&hmac=***&oauth=***&creds=***"),
+            ("ipp://h/p?user_pw=a&signing.key=b&x-amz-signature=c&waitjob=false", "ipp://h/p?user_pw=***&signing.key=***&x-amz-signature=***&waitjob=false"),
+            ("ipp://h/p?password%3Ds3cr3t", "ipp://h/p?password%3D***"),
+            ("ipp://h/p?foo=bar%26password%3Ds3cr3t", "ipp://h/p?foo=bar%26password%3D***"),
+            ("ipp://h/p?password%3Ds3cr3t%26waitjob%3Dfalse", "ipp://h/p?password%3D***%26waitjob%3Dfalse"),
+            ("ipp://h/p?password=abc%26def", "ipp://h/p?password=***"),
+            ("ipp://h/p?password=abc%3D%3D", "ipp://h/p?password=***"),
+            ("ipp://h/p?%70assword%3Ds3cr3t%26key%3D12345", "ipp://h/p?%70assword%3D***%26key%3D***"),
+            ("ipp://h/p?waitjob=false%3Bsecret%3Ds1", "ipp://h/p?waitjob=false%3Bsecret%3D***"),
+            ("ipp://h/p?redirect=https://h/p%3Ftoken%3Dsecret", "ipp://h/p?redirect=https://h/p%3Ftoken%3D***"),
+            ("ipp://h/p?flag%2Bpassword%3Ds3cr3t", "ipp://h/p?flag%2Bpassword%3D***"),
+            ("ipp://h/p#token%3Ds3cr3t", "ipp://h/p#token%3D***"),
+            ("?password%3Ds3cr3t", "?password%3D***"),
+            ("password%3Ds3cr3t", "password%3D***"),
+            ("ipp://h/p?foo=bar%26baz", "ipp://h/p?foo=bar%26baz"),
         ];
         for (input, expected) in cases {
             let got = redact_uri(input);
@@ -1539,6 +1783,41 @@ mod tests {
             );
         }
         assert!(NetworkUri::parse("ipp://host/p", 0).is_none());
+
+        // CS-07: Debug on Invocation and NetworkUri must redact credentials/secrets.
+        let dbg_uri = format!("{u:?}");
+        assert!(dbg_uri.contains("NetworkUri"));
+        assert!(!dbg_uri.contains("alice"));
+        assert!(!dbg_uri.contains("p@ss"));
+        assert!(dbg_uri.contains("***"));
+        assert!(dbg_uri.contains("waitjob=false"));
+
+        let secret_q = NetworkUri::parse(
+            "ipps://bob:MySecP@ss@printer.local/ipp?token=Tok99&waitjob=false",
+            631,
+        )
+        .unwrap();
+        let dbg_sq = format!("{secret_q:?}");
+        assert!(!dbg_sq.contains("bob"));
+        assert!(!dbg_sq.contains("MySecP@ss"));
+        assert!(!dbg_sq.contains("Tok99"));
+        assert!(dbg_sq.contains("token=***"));
+        assert!(dbg_sq.contains("waitjob=false"));
+
+        let inv_secret = Invocation {
+            job_id: 7,
+            user: "alice".into(),
+            title: "t".into(),
+            copies: 1,
+            options: String::new(),
+            file: None,
+            device_uri: "ipps://alice:TopSecret99@printer.local/ipp/print?key=Key88".into(),
+        };
+        let dbg_inv = format!("{inv_secret:?}");
+        assert!(dbg_inv.contains("Invocation"));
+        assert!(!dbg_inv.contains("TopSecret99"));
+        assert!(!dbg_inv.contains("Key88"));
+        assert!(dbg_inv.contains("ipps://***@printer.local/ipp/print?key=***"));
     }
 
     #[test]
@@ -1562,6 +1841,8 @@ mod tests {
             "169.254.170.2",
             "100.100.100.200",
             "0.0.0.0",
+            "0.0.0.1",
+            "0.255.255.255",
             "255.255.255.255",
             "224.0.0.251",
             "::",
@@ -1571,6 +1852,25 @@ mod tests {
             "ff02::fb",
             "::ffff:169.254.169.254",
             "::ffff:0.0.0.0",
+            "::ffff:0.0.0.1",
+            // LEG-01 / DN-01: IPv6-embedded IPv4 transition/legacy forms.
+            "::0.0.0.2",
+            "::127.0.0.1",
+            "::10.0.0.1",
+            "::169.254.169.254",
+            "::ffff:0:7f00:1",
+            "::ffff:0:a9fe:a9fe",
+            "::ffff:0:c0a8:0101",
+            "::ffff:0:0:1",
+            "64:ff9b::127.0.0.1",
+            "64:ff9b::10.0.0.1",
+            "64:ff9b::169.254.169.254",
+            "64:ff9b::100.64.0.1",
+            "64:ff9b::0.0.0.1",
+            "2002:7f00:0001::",
+            "2002:a9fe:a9fe::",
+            "2002:0a00:0001::",
+            "2002:0000:0001::",
         ] {
             let ip: IpAddr = ip_str.parse().unwrap();
             assert!(strict.check_ip(ip).is_err(), "strict must block {ip_str}");
@@ -1587,13 +1887,15 @@ mod tests {
             assert!(allow_lo.check_ip(ip).is_ok(), "allow_lo must allow {lo}");
         }
 
-        // Legitimate LAN and global printer IPs allowed by both.
+        // Legitimate LAN, global, and public NAT64/6to4 printer IPs allowed by both.
         for ok in [
             "192.168.1.50",
             "10.20.30.40",
             "172.16.0.5",
             "fd12:3456::10",
             "2001:db8::5",
+            "64:ff9b::198.51.100.1",
+            "2002:c633:6401::1",
         ] {
             let ip: IpAddr = ok.parse().unwrap();
             assert!(strict.check_ip(ip).is_ok(), "strict must allow {ok}");
@@ -1650,8 +1952,11 @@ mod tests {
         let f = open_char_device("/dev/null", true, true, true).unwrap();
         drop(f);
 
-        // Traversal and relative paths rejected.
+        // Traversal, control chars, non-canonical, and relative paths rejected.
         assert!(open_char_device("/dev/../etc/passwd", true, false, false).is_err());
+        assert!(open_char_device("/dev/./null", true, false, false).is_err());
+        assert!(open_char_device("/dev//null", true, false, false).is_err());
+        assert!(open_char_device("/dev/null\nERROR: forged", true, false, false).is_err());
         assert!(open_char_device("dev/null", true, false, false).is_err());
         assert!(open_char_device("", true, false, false).is_err());
         assert!(open_char_device("/dev/null\0x", true, false, false).is_err());
@@ -1663,20 +1968,25 @@ mod tests {
         std::fs::write(&regular, b"x").unwrap();
         assert!(open_char_device(&regular.to_string_lossy(), true, true, false).is_err());
 
-        // Symlink outside /dev pointing to regular file rejected.
+        // Symlink outside /dev pointing to regular file or /dev/null rejected (no canonicalize!).
         #[cfg(unix)]
         {
             let link = dir.join("link");
             let _ = std::fs::remove_file(&link);
             std::os::unix::fs::symlink(&regular, &link).unwrap();
             assert!(open_char_device(&link.to_string_lossy(), true, true, false).is_err());
+
+            let link_null = dir.join("link-null");
+            let _ = std::fs::remove_file(&link_null);
+            std::os::unix::fs::symlink("/dev/null", &link_null).unwrap();
+            assert!(open_char_device(&link_null.to_string_lossy(), true, true, false).is_err());
         }
 
         // Prefix without trailing slash also works for custom prefixes.
         let ok = open_char_device_with_prefixes("/dev/null", &["/dev/null"], true, true, false);
         assert!(ok.is_ok());
 
-        // /dev/shm regular file AND FIFO must be rejected before open (no FIFO hang).
+        // /dev/shm regular file, symlink to /dev/null, AND FIFO must all be rejected before open.
         if Path::new("/dev/shm").is_dir() {
             let shm_file =
                 Path::new("/dev/shm").join(format!("pw-bc-nonchr-{}", std::process::id()));
@@ -1685,6 +1995,18 @@ mod tests {
                     open_char_device(&shm_file.to_string_lossy(), true, true, false).unwrap_err();
                 assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
                 let _ = std::fs::remove_file(&shm_file);
+            }
+            #[cfg(unix)]
+            {
+                let shm_sym =
+                    Path::new("/dev/shm").join(format!("pw-bc-sym-{}", std::process::id()));
+                let _ = std::fs::remove_file(&shm_sym);
+                if std::os::unix::fs::symlink("/dev/null", &shm_sym).is_ok() {
+                    let err = open_char_device(&shm_sym.to_string_lossy(), true, true, false)
+                        .unwrap_err();
+                    assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+                    let _ = std::fs::remove_file(&shm_sym);
+                }
             }
             let shm_fifo = Path::new("/dev/shm").join(format!("pw-bc-fifo-{}", std::process::id()));
             let _ = std::fs::remove_file(&shm_fifo);
@@ -1708,6 +2030,14 @@ mod tests {
         emit_line(&mut buf, "STATE", "+connecting\r\nfake");
         let emitted = String::from_utf8(buf).unwrap();
         assert_eq!(emitted, "STATE: +connecting  fake\n");
+        let mut log_buf = Vec::new();
+        emit_log_line(
+            &mut log_buf,
+            "ERROR",
+            format_args!("bad \"path\"\r\nINFO: forged\x07"),
+        );
+        let log_emitted = String::from_utf8(log_buf).unwrap();
+        assert_eq!(log_emitted, "ERROR: bad \"path\"  INFO: forged\n");
         debug(format_args!("d"));
         info(format_args!("i"));
         warn(format_args!("w"));

@@ -95,6 +95,21 @@ impl Default for AdvertiserConfig {
     }
 }
 
+/// Explicit per-protocol listening ports for DNS-SD advertisement (`DN-03`).
+///
+/// Separates plaintext HTTP/IPP (`http_port`) from TLS HTTPS/IPPS (`tls_port`)
+/// so `_ipps._tcp` is never advertised on a plaintext-only listener port and
+/// `_ipp._tcp` is never advertised on a direct-TLS-only port.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AdvertiserPorts {
+    /// Listening port for plaintext `_ipp._tcp`, `_fax-ipp._tcp`, and `_http._tcp`
+    /// (`None` if no plaintext TCP listener is active).
+    pub http_port: Option<u16>,
+    /// Listening port for TLS `_ipps._tcp` (and `_https._tcp` web UI fallback)
+    /// (`None` if no TLS-capable listener is active).
+    pub tls_port: Option<u16>,
+}
+
 /// A discovered remote IPP printer (for the `dnssd` backend).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RemotePrinter {
@@ -104,6 +119,9 @@ pub struct RemotePrinter {
     pub name: String,
     /// `ty=` make/model for the device `info` field.
     pub make_model: String,
+    /// Optional normalized printer UUID from TXT `UUID`/`uuid` (`DN-02`),
+    /// with any leading `"urn:uuid:"` prefix stripped.
+    pub uuid: Option<String>,
 }
 
 /// Parsed components of a `dnssd://` device URI.
@@ -128,9 +146,10 @@ pub struct Advertiser {
     host: String,
     /// `DNSSDComputerName` — the `@ <name>` instance suffix.
     computer: String,
-    port: u16,
-    /// Register `_ipps._tcp` + emit `TLS=` TXT when true.
-    tls: bool,
+    /// Plaintext IPP/HTTP port (if a plaintext TCP listener is active).
+    http_port: Option<u16>,
+    /// TLS IPPS/HTTPS port (if a TLS-capable TCP listener is active).
+    tls_port: Option<u16>,
     /// `BrowseWebIF` setting.
     browse_web_if: bool,
     /// `BrowseIPPSOnly` setting.
@@ -139,7 +158,7 @@ pub struct Advertiser {
     subtypes: Vec<String>,
     /// printer name -> its registered service full-names (for unregister).
     registered: HashMap<String, Vec<String>>,
-    /// The `_http._tcp` web interface service full-name.
+    /// The `_http._tcp` or `_https._tcp` web interface service full-name.
     webif: Option<String>,
 }
 
@@ -161,14 +180,33 @@ impl Advertiser {
     /// Start the mDNS daemon honoring full [`AdvertiserConfig`] filtering
     /// (`BrowseWebIF`, `BrowseIPPSOnly`, `BrowseDNSSDSubTypes`).
     pub fn start_with_config(config: AdvertiserConfig) -> std::io::Result<Self> {
+        let ports = AdvertiserPorts {
+            http_port: (!config.browse_ipps_only).then_some(config.port),
+            tls_port: config.tls.then_some(config.port),
+        };
+        Self::start_with_ports(config, ports)
+    }
+
+    /// Start the mDNS daemon honoring [`AdvertiserConfig`] with separate
+    /// plaintext HTTP/IPP and TLS HTTPS/IPPS listening ports (`DN-03`).
+    pub fn start_with_ports(
+        config: AdvertiserConfig,
+        ports: AdvertiserPorts,
+    ) -> std::io::Result<Self> {
         let daemon =
             ServiceDaemon::new().map_err(|e| std::io::Error::other(format!("mdns-sd: {e}")))?;
+        let http_port = if config.browse_ipps_only {
+            None
+        } else {
+            ports.http_port.filter(|&p| p > 0)
+        };
+        let tls_port = ports.tls_port.filter(|&p| p > 0);
         let mut adv = Self {
             daemon,
             host: normalize_local(&config.host),
             computer: config.computer,
-            port: config.port,
-            tls: config.tls,
+            http_port,
+            tls_port,
             browse_web_if: config.browse_web_if,
             browse_ipps_only: config.browse_ipps_only,
             subtypes: config.subtypes,
@@ -176,9 +214,24 @@ impl Advertiser {
             webif: None,
         };
         if adv.browse_web_if {
-            adv.publish_webif()?;
+            if let Err(e) = adv.publish_webif() {
+                let _ = adv.daemon.shutdown();
+                return Err(e);
+            }
         }
         Ok(adv)
+    }
+
+    /// Configured plaintext HTTP/IPP advertisement port, if any.
+    #[must_use]
+    pub const fn http_port(&self) -> Option<u16> {
+        self.http_port
+    }
+
+    /// Configured TLS HTTPS/IPPS advertisement port, if any.
+    #[must_use]
+    pub const fn tls_port(&self) -> Option<u16> {
+        self.tls_port
     }
 
     /// Build the DNS-SD TXT record for `p` (`dnssdBuildTxtRecord`).
@@ -193,16 +246,19 @@ impl Advertiser {
             .subtypes
             .iter()
             .any(|s| s.eq_ignore_ascii_case("_universal"));
-        build_txt_record_for(p, &self.adminurl(p), secure, urf, has_universal)
+        build_txt_record_for(p, &self.adminurl(p, secure), secure, urf, has_universal)
     }
 
     /// `adminurl` — `http{s}://<host>:<port>/<printers|classes>/<name>`.
-    fn adminurl(&self, p: &SharedPrinter) -> String {
+    fn adminurl(&self, p: &SharedPrinter, secure: bool) -> String {
+        let (scheme, port) = if secure {
+            ("https", self.tls_port.or(self.http_port).unwrap_or(631))
+        } else {
+            ("http", self.http_port.or(self.tls_port).unwrap_or(631))
+        };
         format!(
             "{scheme}://{host}:{port}/{sub}/{name}",
-            scheme = if self.tls { "https" } else { "http" },
             host = self.host,
-            port = self.port,
             sub = if p.is_class { "classes" } else { "printers" },
             name = p.name,
         )
@@ -224,52 +280,81 @@ impl Advertiser {
         self.publish_with_urf(p, None)
     }
 
+    /// Build the list of `(instance, regtype, port, txt)` service registrations
+    /// for `p` honoring `http_port`, `tls_port`, `browse_ipps_only`, and `is_fax`.
+    fn build_printer_service_specs(
+        &self,
+        p: &SharedPrinter,
+        urf: Option<&str>,
+    ) -> Vec<(String, String, u16, HashMap<String, String>)> {
+        let instance = self.instance(p);
+        let is_fax = p.is_fax || (p.printer_type & ptype_bit(ptype::FAX) != 0);
+        let mut specs = Vec::new();
+
+        if !self.browse_ipps_only {
+            if let Some(http_port) = self.http_port {
+                // 1. `_printer._tcp` reservation (empty TXT, port 0).
+                specs.push((
+                    instance.clone(),
+                    "_printer._tcp.local.".to_string(),
+                    0,
+                    HashMap::new(),
+                ));
+
+                // 2. `_fax-ipp._tcp` for fax queues.
+                if is_fax {
+                    specs.push((
+                        instance.clone(),
+                        "_fax-ipp._tcp.local.".to_string(),
+                        http_port,
+                        self.build_txt_record(p, false, urf),
+                    ));
+                }
+
+                // 3. `_ipp._tcp` (with `_universal` / configured subtype) + full TXT record.
+                let ipp_reg = service_regtype("_ipp._tcp.local.", &self.subtypes);
+                specs.push((
+                    instance.clone(),
+                    ipp_reg,
+                    http_port,
+                    self.build_txt_record(p, false, urf),
+                ));
+            }
+        }
+
+        // 4. `_ipps._tcp` only when a TLS port is configured (`DN-03`).
+        if let Some(tls_port) = self.tls_port {
+            let ipps_reg = service_regtype("_ipps._tcp.local.", &self.subtypes);
+            specs.push((
+                instance,
+                ipps_reg,
+                tls_port,
+                self.build_txt_record(p, true, urf),
+            ));
+        }
+
+        specs
+    }
+
     /// Register a shared printer with an optional explicit `AirPrint` `URF=` value.
+    ///
+    /// Transactional (`DN-06`): if any service registration fails, all services
+    /// already registered for `p` during this call are immediately unregistered
+    /// before returning the error.
     pub fn publish_with_urf(
         &mut self,
         p: &SharedPrinter,
         urf: Option<&str>,
     ) -> std::io::Result<()> {
         self.unpublish(&p.name);
-        let instance = self.instance(p);
-        let mut names = Vec::new();
-        let is_fax = p.is_fax || (p.printer_type & ptype_bit(ptype::FAX) != 0);
-
-        if !self.browse_ipps_only {
-            // 1. `_printer._tcp` reservation (empty TXT, port 0).
-            names.push(self.register(&instance, "_printer._tcp.local.", 0, HashMap::new())?);
-
-            // 2. `_fax-ipp._tcp` for fax queues.
-            if is_fax {
-                names.push(self.register(
-                    &instance,
-                    "_fax-ipp._tcp.local.",
-                    self.port,
-                    self.build_txt_record(p, false, urf),
-                )?);
-            }
-
-            // 3. `_ipp._tcp` (with `_universal` / configured subtype) + full TXT record.
-            let ipp_reg = service_regtype("_ipp._tcp.local.", &self.subtypes);
-            names.push(self.register(
-                &instance,
-                &ipp_reg,
-                self.port,
-                self.build_txt_record(p, false, urf),
-            )?);
-        }
-
-        // 4. `_ipps._tcp` when TLS is enabled (`TLS=` in TXT).
-        if self.tls {
-            let ipps_reg = service_regtype("_ipps._tcp.local.", &self.subtypes);
-            names.push(self.register(
-                &instance,
-                &ipps_reg,
-                self.port,
-                self.build_txt_record(p, true, urf),
-            )?);
-        }
-
+        let specs = self.build_printer_service_specs(p, urf);
+        let names = register_all_or_rollback(
+            specs,
+            |inst, reg, port, txt| self.register(inst, reg, port, txt),
+            |full| {
+                let _ = self.daemon.unregister(full);
+            },
+        )?;
         self.registered.insert(p.name.clone(), names);
         Ok(())
     }
@@ -283,14 +368,22 @@ impl Advertiser {
         }
     }
 
-    /// `cupsdUpdateDNSSDName` — register the `_http._tcp` web UI.
+    /// `cupsdUpdateDNSSDName` — register the `_http._tcp` (or `_https._tcp` when
+    /// TLS-only) web UI service.
     pub fn publish_webif(&mut self) -> std::io::Result<()> {
+        let Some((regtype, port)) = self
+            .http_port
+            .map(|p| ("_http._tcp.local.", p))
+            .or_else(|| self.tls_port.map(|p| ("_https._tcp.local.", p)))
+        else {
+            return Ok(());
+        };
         let name = if self.computer.is_empty() {
             "CUPS".to_string()
         } else {
             format!("CUPS @ {}", self.computer)
         };
-        let full = self.register(&name, "_http._tcp.local.", self.port, HashMap::new())?;
+        let full = self.register(&name, regtype, port, HashMap::new())?;
         self.webif = Some(full);
         Ok(())
     }
@@ -307,10 +400,29 @@ impl Advertiser {
         self.registered.get(printer_name).map_or(&[], Vec::as_slice)
     }
 
-    /// Whether the `_http._tcp` web interface service is currently published.
+    /// Whether the web interface service is currently published.
     #[must_use]
     pub fn has_webif(&self) -> bool {
         self.webif.is_some()
+    }
+
+    /// Build a `ServiceInfo` with `.enable_addr_auto()` (`DN-04`) so `mdns-sd`
+    /// populates host interface addresses when announcing records on the wire.
+    fn build_service_info(
+        &self,
+        instance: &str,
+        regtype: &str,
+        port: u16,
+        txt: HashMap<String, String>,
+    ) -> std::io::Result<ServiceInfo> {
+        let info = ServiceInfo::new(
+            regtype, instance, &self.host,
+            "", // empty static ip — enable_addr_auto() populates host interface addrs
+            port, txt,
+        )
+        .map_err(|e| std::io::Error::other(format!("service info: {e}")))?
+        .enable_addr_auto();
+        Ok(info)
     }
 
     /// Register one service; returns its full-name for unregister.
@@ -321,12 +433,7 @@ impl Advertiser {
         port: u16,
         txt: HashMap<String, String>,
     ) -> std::io::Result<String> {
-        let info = ServiceInfo::new(
-            regtype, instance, &self.host,
-            "", // no static ip — let mdns-sd pick the host addrs
-            port, txt,
-        )
-        .map_err(|e| std::io::Error::other(format!("service info: {e}")))?;
+        let info = self.build_service_info(instance, regtype, port, txt)?;
         let full = info.get_fullname().to_string();
         self.daemon
             .register(info)
@@ -338,6 +445,32 @@ impl Advertiser {
     pub fn shutdown(self) {
         let _ = self.daemon.shutdown();
     }
+}
+
+/// Register a batch of services transactionally; on any failure, unregister
+/// every earlier service from the batch in reverse order (`DN-06`).
+fn register_all_or_rollback<R, U>(
+    specs: Vec<(String, String, u16, HashMap<String, String>)>,
+    mut register_one: R,
+    mut unregister_one: U,
+) -> std::io::Result<Vec<String>>
+where
+    R: FnMut(&str, &str, u16, HashMap<String, String>) -> std::io::Result<String>,
+    U: FnMut(&str),
+{
+    let mut registered = Vec::with_capacity(specs.len());
+    for (instance, regtype, port, txt) in specs {
+        match register_one(&instance, &regtype, port, txt) {
+            Ok(full) => registered.push(full),
+            Err(e) => {
+                for full in registered.into_iter().rev() {
+                    unregister_one(&full);
+                }
+                return Err(e);
+            }
+        }
+    }
+    Ok(registered)
 }
 
 const fn ptype_bit(bit: i32) -> u32 {
@@ -540,6 +673,7 @@ pub fn percent_decode(input: &str) -> String {
 #[must_use]
 pub fn parse_dnssd_uri(device_uri: &str) -> Option<ParsedDnssdUri> {
     let rest = strip_prefix_ignore_ascii_case(device_uri, "dnssd://")?;
+    let rest = rest.split('#').next().unwrap_or(rest);
     let (without_query, query) = match rest.split_once('?') {
         Some((a, q)) => (a, Some(q)),
         None => (rest, None),
@@ -575,11 +709,9 @@ pub fn parse_dnssd_uri(device_uri: &str) -> Option<ParsedDnssdUri> {
             let (k, v) = pair.split_once('=')?;
             if k.eq_ignore_ascii_case("uuid") && !v.is_empty() {
                 let decoded = percent_decode(v);
-                Some(
-                    strip_prefix_ignore_ascii_case(&decoded, "urn:uuid:")
-                        .unwrap_or(&decoded)
-                        .to_string(),
-                )
+                let trimmed = decoded.trim();
+                let clean = strip_prefix_ignore_ascii_case(trimmed, "urn:uuid:").unwrap_or(trimmed);
+                (!clean.is_empty()).then(|| clean.to_string())
             } else {
                 None
             }
@@ -634,7 +766,9 @@ pub fn service_matches(parsed: &ParsedDnssdUri, fullname: &str, txt_uuid: Option
         let Some(actual) = txt_uuid else {
             return false;
         };
-        let actual = strip_prefix_ignore_ascii_case(actual, "urn:uuid:").unwrap_or(actual);
+        let actual_trimmed = actual.trim();
+        let actual =
+            strip_prefix_ignore_ascii_case(actual_trimmed, "urn:uuid:").unwrap_or(actual_trimmed);
         if !actual.eq_ignore_ascii_case(expected_uuid) {
             return false;
         }
@@ -672,6 +806,17 @@ where
                 Ok(ServiceEvent::ServiceResolved(info)) => {
                     if let Some(rp) = info.get_property_val_str("rp") {
                         let uri = format_ipp_uri(*secure, info.get_hostname(), info.get_port(), rp);
+                        let uuid = info
+                            .get_property_val_str("UUID")
+                            .or_else(|| info.get_property_val_str("uuid"))
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(|raw| {
+                                strip_prefix_ignore_ascii_case(raw, "urn:uuid:")
+                                    .unwrap_or(raw)
+                                    .to_string()
+                            })
+                            .filter(|s| !s.is_empty());
                         if seen_uris.insert(uri.clone()) {
                             out.push(RemotePrinter {
                                 uri,
@@ -680,6 +825,7 @@ where
                                     .get_property_val_str("ty")
                                     .unwrap_or_default()
                                     .to_string(),
+                                uuid,
                             });
                         }
                     }
@@ -1110,6 +1256,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn browse_and_resolve_event_loops_with_synthetic_services() {
         type Poller = Box<dyn FnMut(Duration) -> Result<ServiceEvent, RecvTimeoutError>>;
 
@@ -1176,16 +1323,48 @@ mod tests {
         assert_eq!(found.len(), 2);
         assert_eq!(found[0].uri, "ipps://canon.local:443/ipp/print");
         assert_eq!(found[0].make_model, "Canon IPPS");
+        assert_eq!(found[0].uuid, None);
         assert_eq!(found[1].uri, "ipp://srv.local:631/printers/office");
         assert_eq!(found[1].make_model, "HP LaserJet");
+        assert_eq!(found[1].uuid.as_deref(), Some("aaa-111"));
 
-        // Resolve via percent-encoded instance + UUID + fallback to TXT `rp`.
+        // DN-02: rogue responders with same instance name but missing or wrong UUID
+        // are rejected; only the genuine responder with matching UUID resolves.
+        let mut rogue_no_uuid_txt = HashMap::new();
+        rogue_no_uuid_txt.insert("rp".into(), "printers/evil".into());
+        let rogue_no_uuid = ServiceInfo::new(
+            "_ipp._tcp.local.",
+            "Office HP @ srv",
+            "attacker1.local.",
+            "127.0.0.1",
+            631,
+            rogue_no_uuid_txt,
+        )
+        .unwrap()
+        .as_resolved_service();
+
+        let mut rogue_wrong_uuid_txt = HashMap::new();
+        rogue_wrong_uuid_txt.insert("rp".into(), "printers/evil2".into());
+        rogue_wrong_uuid_txt.insert("UUID".into(), "evil-999".into());
+        let rogue_wrong_uuid = ServiceInfo::new(
+            "_ipp._tcp.local.",
+            "Office HP @ srv",
+            "attacker2.local.",
+            "127.0.0.1",
+            631,
+            rogue_wrong_uuid_txt,
+        )
+        .unwrap()
+        .as_resolved_service();
+
         let parsed =
-            parse_dnssd_uri("dnssd://Office%20HP%20%40%20srv._ipp._tcp.local./?uuid=aaa-111")
+            parse_dnssd_uri("dnssd://Office%20HP%20%40%20srv._ipp._tcp.local./?uuid=aaa-111#frag")
                 .unwrap();
         let mut rq = std::collections::VecDeque::from([
             Err(RecvTimeoutError::Timeout),
             Ok(ServiceEvent::SearchStarted("_ipp._tcp.local.".into())),
+            Ok(ServiceEvent::ServiceResolved(Box::new(rogue_no_uuid))),
+            Ok(ServiceEvent::ServiceResolved(Box::new(rogue_wrong_uuid))),
             Ok(ServiceEvent::ServiceResolved(Box::new(info1))),
         ]);
         let resolved =
@@ -1203,5 +1382,164 @@ mod tests {
             Err(RecvTimeoutError::Disconnected)
         });
         assert_eq!(none, None);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn dn03_dn04_dn05_dn06_split_ports_addr_auto_txt_and_rollback() {
+        let p = SharedPrinter {
+            name: "splitq".into(),
+            info: "Split Port Queue".into(),
+            make_model: "PWG Printer".into(),
+            location: "Lab 2".into(),
+            pdl: "application/pdf,image/urf".into(),
+            printer_type: ptype_bit(ptype::COLOR),
+            printer_state: 3,
+            uuid: "urn:uuid:11112222-3333-4444-5555-666677778888".into(),
+            is_class: false,
+            is_fax: true,
+        };
+
+        // DN-03: separate HTTP (10631) and TLS (10643) ports keep `_ipp._tcp` and `_ipps._tcp` distinct.
+        let cfg = AdvertiserConfig {
+            host: "splithost".into(),
+            computer: "PrintSrv".into(),
+            port: 10631,
+            tls: true,
+            browse_web_if: true,
+            browse_ipps_only: false,
+            ..Default::default()
+        };
+        let mut adv = Advertiser::start_with_ports(
+            cfg.clone(),
+            AdvertiserPorts {
+                http_port: Some(10631),
+                tls_port: Some(10643),
+            },
+        )
+        .unwrap();
+        assert_eq!(adv.http_port(), Some(10631));
+        assert_eq!(adv.tls_port(), Some(10643));
+        assert!(adv.has_webif());
+        assert!(adv.webif.as_deref().unwrap().contains("_http._tcp.local."));
+
+        let specs = adv.build_printer_service_specs(&p, None);
+        assert_eq!(specs.len(), 4);
+        assert_eq!(specs[0].1, "_printer._tcp.local.");
+        assert_eq!(specs[0].2, 0);
+        assert_eq!(specs[1].1, "_fax-ipp._tcp.local.");
+        assert_eq!(specs[1].2, 10631);
+        assert_eq!(
+            specs[1].3["adminurl"],
+            "http://splithost.local.:10631/printers/splitq"
+        );
+        assert!(!specs[1].3.contains_key("TLS"));
+        assert!(specs[2].1.ends_with("_ipp._tcp.local."));
+        assert_eq!(specs[2].2, 10631);
+        assert_eq!(
+            specs[2].3["adminurl"],
+            "http://splithost.local.:10631/printers/splitq"
+        );
+        assert!(specs[3].1.ends_with("_ipps._tcp.local."));
+        assert_eq!(specs[3].2, 10643);
+        assert_eq!(
+            specs[3].3["adminurl"],
+            "https://splithost.local.:10643/printers/splitq"
+        );
+        assert_eq!(specs[3].3["TLS"], "1.3");
+
+        // DN-04: ServiceInfo created by Advertiser enables addr_auto so records are announced.
+        let svc_info = adv
+            .build_service_info(
+                "Split Port Queue",
+                "_ipps._tcp.local.",
+                10643,
+                specs[3].3.clone(),
+            )
+            .unwrap();
+        assert!(svc_info.is_addr_auto());
+        assert_eq!(svc_info.get_port(), 10643);
+
+        // DN-05: TXT record contains internal metadata only — no secrets/device-uri/userinfo.
+        for forbidden_key in [
+            "device-uri",
+            "password",
+            "passwd",
+            "secret",
+            "token",
+            "auth",
+            "userinfo",
+            "credentials",
+        ] {
+            assert!(!specs[3].3.contains_key(forbidden_key));
+        }
+        assert!(!specs[3].3["adminurl"].contains('@'));
+
+        adv.publish(&p).unwrap();
+        assert_eq!(adv.count(), 1);
+        adv.shutdown();
+
+        // DN-03: TLS-only listener (`http_port: None, tls_port: Some(10644)`) advertises only
+        // `_ipps._tcp` and `_https._tcp` web UI (never plaintext `_ipp._tcp` or `_http._tcp`).
+        let adv_tls_only = Advertiser::start_with_ports(
+            cfg.clone(),
+            AdvertiserPorts {
+                http_port: None,
+                tls_port: Some(10644),
+            },
+        )
+        .unwrap();
+        assert_eq!(adv_tls_only.http_port(), None);
+        assert_eq!(adv_tls_only.tls_port(), Some(10644));
+        assert!(adv_tls_only
+            .webif
+            .as_deref()
+            .unwrap()
+            .contains("_https._tcp.local."));
+        let tls_specs = adv_tls_only.build_printer_service_specs(&p, None);
+        assert_eq!(tls_specs.len(), 1);
+        assert!(tls_specs[0].1.ends_with("_ipps._tcp.local."));
+        assert_eq!(tls_specs[0].2, 10644);
+        adv_tls_only.shutdown();
+
+        // DN-03: No TCP ports (e.g. Unix-socket-only daemon) registers no services or webif.
+        let adv_none = Advertiser::start_with_ports(
+            cfg,
+            AdvertiserPorts {
+                http_port: None,
+                tls_port: None,
+            },
+        )
+        .unwrap();
+        assert!(!adv_none.has_webif());
+        assert_eq!(adv_none.build_printer_service_specs(&p, None).len(), 0);
+        adv_none.shutdown();
+
+        // DN-06: Partial registration failure rolls back earlier services in reverse order.
+        let mut unregistered = Vec::new();
+        let batch = vec![
+            ("i".into(), "_printer._tcp.local.".into(), 0, HashMap::new()),
+            ("i".into(), "_ipp._tcp.local.".into(), 631, HashMap::new()),
+            ("i".into(), "_ipps._tcp.local.".into(), 1631, HashMap::new()),
+        ];
+        let mut step = 0usize;
+        let err = register_all_or_rollback(
+            batch,
+            |inst, reg, _port, _txt| {
+                step += 1;
+                if step == 3 {
+                    Err(std::io::Error::other("simulated ipps register failure"))
+                } else {
+                    Ok(format!("{inst}.{reg}"))
+                }
+            },
+            |full| unregistered.push(full.to_string()),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("simulated ipps register failure"));
+        assert_eq!(
+            unregistered,
+            vec!["i._ipp._tcp.local.", "i._printer._tcp.local."]
+        );
     }
 }

@@ -29,6 +29,13 @@ allow = [
 ]
 private = { ignore = true }
 
+[[licenses.exceptions]]
+# Fuzzing-only harness (`fuzz/Cargo.toml`): libfuzzer-sys is `(MIT OR Apache-2.0) AND NCSA`
+# (LLVM/libFuzzer runtime). Scoped strictly to `libfuzzer-sys` so production crates remain
+# restricted to the primary allowlist above.
+allow = ["NCSA"]
+crate = "libfuzzer-sys"
+
 [bans]
 # Warn on duplicate major versions so bloat/drift stays visible.
 multiple-versions = "warn"

@@ -9,6 +9,10 @@ use backend_common as bc;
 use std::io::{self, Read, Write};
 use std::path::Path;
 
+/// Strict `/dev` parallel device allowlist (LEG-05): refuses dangerous char
+/// devices such as `/dev/mem`, `/dev/kmsg`, `/dev/port`, `/dev/full`, `/dev/null`.
+const ALLOWED_PARALLEL_PREFIXES: &[&str] = &["/dev/lp", "/dev/parport"];
+
 /// Extract parallel port number safely from a `/dev/lpN` or `/dev/parport/N`
 /// filename without unchecked indexing.
 fn port_number(name: &str, is_parport_dir: bool) -> Option<&str> {
@@ -61,7 +65,11 @@ fn parse_parallel_uri(uri: &str) -> Option<String> {
     if !path.starts_with('/') {
         return None;
     }
-    Some(bc::percent_decode(path))
+    let decoded = bc::percent_decode(path);
+    if decoded.chars().any(char::is_control) {
+        return None;
+    }
+    Some(decoded)
 }
 
 fn discover_to(out: &mut impl Write, dev_dir: &Path, parport_dir: &Path, sysfs_dir: &Path) -> i32 {
@@ -99,6 +107,10 @@ fn stream_to_writer(doc: &mut impl Read, dev: &mut impl Write) -> i32 {
 }
 
 fn print_job(inv: &bc::Invocation) -> i32 {
+    print_job_with_prefixes(inv, ALLOWED_PARALLEL_PREFIXES)
+}
+
+fn print_job_with_prefixes(inv: &bc::Invocation, allowed_prefixes: &[&str]) -> i32 {
     let Some(path) = parse_parallel_uri(&inv.device_uri) else {
         bc::error(format_args!(
             "parallel: bad device-uri {}",
@@ -106,13 +118,15 @@ fn print_job(inv: &bc::Invocation) -> i32 {
         ));
         return bc::code::FAILED;
     };
-    let mut dev = match bc::open_char_device(&path, false, true, true) {
-        Ok(f) => f,
-        Err(e) => {
-            bc::error(format_args!("parallel: cannot open {path}: {e}"));
-            return bc::code::FAILED;
-        }
-    };
+    let safe_path = bc::sanitize_field(&path);
+    let mut dev =
+        match bc::open_char_device_with_prefixes(&path, allowed_prefixes, false, true, true) {
+            Ok(f) => f,
+            Err(e) => {
+                bc::error(format_args!("parallel: cannot open {safe_path}: {e}"));
+                return bc::code::FAILED;
+            }
+        };
     let mut doc = match bc::document(inv) {
         Ok(d) => d,
         Err(e) => {
@@ -222,7 +236,7 @@ mod tests {
         let doc = base.join("doc.raw");
         std::fs::write(&doc, b"hello parallel").unwrap();
 
-        // /dev/null is a real char device under /dev/.
+        // LEG-05: production allowlist rejects non-parallel `/dev` char devices.
         let inv_ok = bc::Invocation {
             job_id: 1,
             user: "u".into(),
@@ -232,7 +246,28 @@ mod tests {
             file: Some(doc.to_string_lossy().into_owned()),
             device_uri: "parallel:///dev/null".into(),
         };
-        assert_eq!(print_job(&inv_ok), bc::code::OK);
+        for disallowed in [
+            "parallel:///dev/null",
+            "parallel:///dev/kmsg",
+            "parallel:///dev/mem",
+            "parallel:///dev/port",
+            "parallel:///dev/full",
+        ] {
+            let inv_dis = bc::Invocation {
+                device_uri: disallowed.into(),
+                ..inv_ok.clone()
+            };
+            assert_eq!(
+                print_job(&inv_dis),
+                bc::code::FAILED,
+                "must reject {disallowed}"
+            );
+        }
+        // Explicitly permitting `/dev/null` exercises the full open + stream path.
+        assert_eq!(
+            print_job_with_prefixes(&inv_ok, &["/dev/null"]),
+            bc::code::OK
+        );
 
         // Regular file outside /dev rejected!
         let target = base.join("notadev");
@@ -260,12 +295,18 @@ mod tests {
         );
         assert!(parse_parallel_uri("parallel://").is_none());
         assert!(parse_parallel_uri("parallel:relative").is_none());
+        // LEG-03: control chars in percent-decoded path rejected.
+        assert!(parse_parallel_uri("parallel:///dev/lp0%0aERROR:%20forged").is_none());
+        assert!(parse_parallel_uri("parallel:///dev/lp0%0d%0a").is_none());
 
         let inv_nf = bc::Invocation {
             file: Some(base.join("missing").to_string_lossy().into_owned()),
             ..inv_ok
         };
-        assert_eq!(print_job(&inv_nf), bc::code::FAILED);
+        assert_eq!(
+            print_job_with_prefixes(&inv_nf, &["/dev/null"]),
+            bc::code::FAILED
+        );
 
         // Stream helper write error -> RETRY, read error -> FAILED.
         let mut src = Cursor::new(b"abc".to_vec());
