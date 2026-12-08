@@ -136,6 +136,15 @@ pub(crate) fn open_config_file(
     diags: &mut Diagnostics,
 ) -> Result<Option<OpenedConfigFile>, ()> {
     let path_str = path.to_string_lossy().to_string();
+    let push_err = |diags: &mut Diagnostics, message: String| {
+        diags.entries.push(Diagnostic {
+            severity: Severity::Error,
+            file: path_str.clone(),
+            line: 0,
+            message,
+        });
+    };
+
     let meta = match std::fs::symlink_metadata(path) {
         Ok(m) => m,
         Err(e) if optional && e.kind() == std::io::ErrorKind::NotFound => {
@@ -148,38 +157,23 @@ pub(crate) fn open_config_file(
             return Ok(None);
         }
         Err(e) => {
-            diags.entries.push(Diagnostic {
-                severity: Severity::Error,
-                file: path_str,
-                line: 0,
-                message: format!("Unable to open \"{}\" - {e}", path.display()),
-            });
+            push_err(diags, format!("Unable to open \"{path_str}\" - {e}"));
             return Err(());
         }
     };
 
     if meta.file_type().is_symlink() {
-        diags.entries.push(Diagnostic {
-            severity: Severity::Error,
-            file: path_str,
-            line: 0,
-            message: format!(
-                "Configuration file \"{}\" must not be a symbolic link.",
-                path.display()
-            ),
-        });
+        push_err(
+            diags,
+            format!("Configuration file \"{path_str}\" must not be a symbolic link."),
+        );
         return Err(());
     }
     if !meta.file_type().is_file() {
-        diags.entries.push(Diagnostic {
-            severity: Severity::Error,
-            file: path_str,
-            line: 0,
-            message: format!(
-                "Configuration file \"{}\" is not a regular file.",
-                path.display()
-            ),
-        });
+        push_err(
+            diags,
+            format!("Configuration file \"{path_str}\" is not a regular file."),
+        );
         return Err(());
     }
 
@@ -191,12 +185,7 @@ pub(crate) fn open_config_file(
     let file = match open_res {
         Ok(f) => f,
         Err(e) => {
-            diags.entries.push(Diagnostic {
-                severity: Severity::Error,
-                file: path_str,
-                line: 0,
-                message: format!("Unable to read \"{}\" - {e}", path.display()),
-            });
+            push_err(diags, format!("Unable to read \"{path_str}\" - {e}"));
             return Err(());
         }
     };
@@ -206,6 +195,13 @@ pub(crate) fn open_config_file(
         use std::os::unix::fs::MetadataExt;
         match file.metadata() {
             Ok(fd_meta) => {
+                if !fd_meta.file_type().is_file() {
+                    push_err(
+                        diags,
+                        format!("Configuration file \"{path_str}\" is not a regular file."),
+                    );
+                    return Err(());
+                }
                 let uid = fd_meta.uid();
                 let mode = fd_meta.mode() & 0o7777;
                 if !check_config_file_permissions(
@@ -221,12 +217,10 @@ pub(crate) fn open_config_file(
                 Some((uid, mode))
             }
             Err(e) => {
-                diags.entries.push(Diagnostic {
-                    severity: Severity::Error,
-                    file: path_str,
-                    line: 0,
-                    message: format!("Unable to stat \"{}\" - {e}", path.display()),
-                });
+                push_err(
+                    diags,
+                    format!("Unable to stat \"{}\" - {e}", path.display()),
+                );
                 return Err(());
             }
         }

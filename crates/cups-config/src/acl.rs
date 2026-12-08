@@ -454,7 +454,7 @@ impl HostMask {
             Self::Name(s) if s.starts_with('@') => Err(format!(
                 "Unknown host ACL token \"{s}\" (expected @LOCAL or @IF(name))"
             )),
-            Self::Name(s) if s.starts_with('.') => Err(format!(
+            Self::Name(s) if s.starts_with('.') || tok.starts_with('*') => Err(format!(
                 "Wildcard domain ACL \"{tok}\" is not supported (reverse-DNS peer lookups are disabled); use IP/CIDR, @LOCAL, or @IF(name)"
             )),
             Self::Name(host) => {
@@ -1309,9 +1309,11 @@ mod tests {
 
         // Empty resolution result fails cleanly.
         assert!(HostMask::parse_and_resolve_with("empty.example", |_| Ok(vec![])).is_err());
-        // Wildcard domain patterns and unknown @-tokens are rejected.
+        // Wildcard domain patterns (including bare `*` and `*localhost`) and unknown @-tokens are rejected.
         assert!(HostMask::parse_and_resolve("*.example.com").is_err());
         assert!(HostMask::parse_and_resolve(".example.com").is_err());
+        assert!(HostMask::parse_and_resolve("*localhost").is_err());
+        assert!(HostMask::parse_and_resolve("*").is_err());
         assert!(HostMask::parse_and_resolve("@UNKNOWN").is_err());
         assert!(HostMask::parse_and_resolve("@IF()").is_err());
         // Valid special tokens, literals, and `localhost` resolve cleanly.
@@ -1362,6 +1364,19 @@ mod tests {
                 &mut d,
                 "f"
             ),
+            AaaResult::Error
+        ));
+        assert!(matches!(
+            parse_aaa(
+                &mut loc,
+                &line("Allow", Some("from *localhost")),
+                &mut d,
+                "f"
+            ),
+            AaaResult::Error
+        ));
+        assert!(matches!(
+            parse_aaa(&mut loc, &line("Deny", Some("from *")), &mut d, "f"),
             AaaResult::Error
         ));
         assert!(matches!(
