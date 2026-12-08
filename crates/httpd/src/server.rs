@@ -4,10 +4,11 @@
 //! smuggling, Slowloris header/body `DoS`, DNS rebinding, response splitting,
 //! and large-body OOM via streaming disk spooling.
 
-use std::io;
+use std::fmt::Write as _;
+use std::future::Future;
+use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -17,7 +18,7 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf as TokioReadBuf};
 use tokio::time::Instant;
 
-use crate::headers::{is_valid_header_name, is_valid_header_value};
+use crate::headers::{is_valid_header_name, is_valid_header_value, zeroize_bytes, zeroize_vec};
 use crate::request::{Body, HttpVersion, Method, Request, SpooledBody};
 use crate::response::{Response, StatusCode};
 use crate::{
@@ -29,6 +30,11 @@ use crate::{
 pub const DEFAULT_HEADER_TIMEOUT: Duration = Duration::from_secs(30);
 /// Default total deadline to receive a request body (300s).
 pub const DEFAULT_BODY_TIMEOUT: Duration = Duration::from_secs(300);
+/// Default per-read inactivity deadline while receiving a request body (30s).
+///
+/// Prevents zero-byte stalled bodies from pinning client slots for the full
+/// connection or total body timeout (HTTP-02).
+pub const DEFAULT_BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Default deadline to write a response to the peer (30s).
 pub const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Default keep-alive idle timeout between pipelined/persistent requests (30s).
@@ -404,8 +410,88 @@ impl From<&ServerOptions> for ServerConfig {
     }
 }
 
-/// Cursor-backed read buffer eliminating O(N²) `Vec::remove(0)` front-shifts
-/// and keeping async future frames small (reusable heap scratch buffer).
+/// Per-request body limits returned by a headers-first precheck hook
+/// ([`serve_connection_with_precheck`]).
+///
+/// Any `Some(..)` `max_body` or `body_timeout` can only tighten (never exceed)
+/// the connection's [`ServerConfig`] limits. `body_idle_timeout` overrides
+/// [`DEFAULT_BODY_IDLE_TIMEOUT`] (clamped to the effective `body_timeout`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BodyPolicy {
+    /// Optional tighter per-request body byte cap (e.g. smaller unauthenticated cap).
+    pub max_body: Option<usize>,
+    /// Optional tighter total deadline to finish receiving the request body.
+    pub body_timeout: Option<Duration>,
+    /// Optional per-read inactivity timeout while receiving the request body
+    /// (`None` uses [`DEFAULT_BODY_IDLE_TIMEOUT`]).
+    pub body_idle_timeout: Option<Duration>,
+}
+
+impl BodyPolicy {
+    /// Inherit [`ServerConfig`] body limits and [`DEFAULT_BODY_IDLE_TIMEOUT`].
+    #[must_use]
+    pub const fn inherit() -> Self {
+        Self {
+            max_body: None,
+            body_timeout: None,
+            body_idle_timeout: None,
+        }
+    }
+}
+
+/// Decision returned by a headers-first pre-body authorization hook
+/// ([`serve_connection_with_precheck`]).
+#[derive(Debug)]
+pub enum PrecheckDecision<T = ()> {
+    /// Proceed to read/spool the request body using `policy` and pass `(req, state)`
+    /// to the main request handler.
+    Continue {
+        /// Parsed request (headers only; `body` is still [`Body::Empty`]).
+        req: Request,
+        /// Caller-defined state forwarded to the post-body handler (e.g. auth identity).
+        state: T,
+        /// Per-request body size and timeout policy.
+        policy: BodyPolicy,
+    },
+    /// Reject or answer the request immediately without reading or spooling the body
+    /// (e.g. `401`, `403`, `426`, `429`, or `101 Switching Protocols`).
+    ///
+    /// If the request declared a pending body (`Content-Length > 0`,
+    /// `Transfer-Encoding: chunked`, or HTTP/1.0 close-delimited), `httpd`
+    /// forces `Connection: close` and closes the connection cleanly so unread
+    /// body bytes cannot desynchronize a persistent connection.
+    Respond(Response),
+}
+
+impl PrecheckDecision<()> {
+    /// Continue reading the body with default [`ServerConfig`] limits and `()` state.
+    #[must_use]
+    pub const fn continue_default(req: Request) -> Self {
+        Self::Continue {
+            req,
+            state: (),
+            policy: BodyPolicy::inherit(),
+        }
+    }
+}
+
+impl<T> PrecheckDecision<T> {
+    /// Continue reading the body with caller state `state` and `policy`.
+    #[must_use]
+    pub const fn allow(req: Request, state: T, policy: BodyPolicy) -> Self {
+        Self::Continue { req, state, policy }
+    }
+
+    /// Answer immediately without reading or spooling the request body.
+    #[must_use]
+    pub const fn respond(resp: Response) -> Self {
+        Self::Respond(resp)
+    }
+}
+
+/// Cursor-backed read buffer eliminating O(N²) `Vec::remove(0)` front-shifts,
+/// keeping async future frames small, and zeroizing consumed/dropped request
+/// bytes so HTTP `Authorization` credentials do not linger in heap memory.
 struct ReadBuf {
     data: Vec<u8>,
     pos: usize,
@@ -443,32 +529,63 @@ impl ReadBuf {
 
     fn extend_from_scratch(&mut self, n: usize) {
         self.compact_if_needed();
+        if self.data.len().saturating_add(n) > self.data.capacity() {
+            // Reallocate explicitly and zeroize the old allocation before freeing.
+            let unread = self.data.len() - self.pos;
+            let new_cap = unread
+                .saturating_add(n)
+                .next_power_of_two()
+                .max(STREAM_CHUNK_SIZE);
+            let mut next = Vec::with_capacity(new_cap);
+            next.extend_from_slice(&self.data[self.pos..]);
+            zeroize_vec(&mut self.data);
+            self.data = next;
+            self.pos = 0;
+        }
         self.data.extend_from_slice(&self.scratch[..n]);
+        zeroize_bytes(&mut self.scratch[..n]);
     }
 
     fn consume(&mut self, n: usize) {
-        self.pos = (self.pos + n).min(self.data.len());
+        let new_pos = (self.pos + n).min(self.data.len());
+        zeroize_bytes(&mut self.data[self.pos..new_pos]);
+        self.pos = new_pos;
         if self.pos == self.data.len() {
             self.data.clear();
             self.pos = 0;
         } else if self.pos >= 4096 {
-            self.data.drain(..self.pos);
-            self.pos = 0;
+            self.compact();
         }
+    }
+
+    fn compact(&mut self) {
+        if self.pos == 0 {
+            return;
+        }
+        let old_len = self.data.len();
+        let rem = old_len - self.pos;
+        self.data.copy_within(self.pos..old_len, 0);
+        zeroize_bytes(&mut self.data[rem..old_len]);
+        self.data.truncate(rem);
+        self.pos = 0;
     }
 
     fn compact_if_needed(&mut self) {
         if self.pos > 0 && self.pos >= self.data.len() / 2 {
-            self.data.drain(..self.pos);
-            self.pos = 0;
+            self.compact();
         }
     }
 
     fn into_remaining(mut self) -> Vec<u8> {
-        if self.pos > 0 {
-            self.data.drain(..self.pos);
-        }
-        self.data
+        self.compact();
+        std::mem::take(&mut self.data)
+    }
+}
+
+impl Drop for ReadBuf {
+    fn drop(&mut self) {
+        zeroize_vec(&mut self.data);
+        zeroize_vec(&mut self.scratch);
     }
 }
 
@@ -476,8 +593,9 @@ impl ReadBuf {
 ///
 /// Backward-compatible wrapper around [`serve_connection_with_config`]: on RFC 2817
 /// `101 Switching Protocols`, returns `Err(ServeError::Disconnect)`. New callers
-/// needing read-ahead buffer handoff or disk spooling should call
-/// [`serve_connection_with_config`].
+/// needing read-ahead buffer handoff, disk spooling, or headers-first pre-body
+/// authorization should call [`serve_connection_with_config`] or
+/// [`serve_connection_with_precheck`].
 pub async fn serve_connection<S>(
     stream: &mut S,
     opts: &ServerOptions,
@@ -504,6 +622,45 @@ pub async fn serve_connection_with_config<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    serve_connection_with_precheck(
+        stream,
+        cfg,
+        |req| std::future::ready(PrecheckDecision::continue_default(req)),
+        |req, ()| std::future::ready(handler(req)),
+    )
+    .await
+}
+
+/// Serve one connection with a headers-first pre-body authorization hook (HTTP-01).
+///
+/// For each request on the connection:
+/// 1. Reads and parses the request line and headers (zeroizing header bytes in
+///    the connection read buffer immediately after parsing).
+/// 2. Enforces HTTP version (`505`), `Host` validation (`400`), and anti-smuggling
+///    body framing rules (`400`).
+/// 3. Invokes `precheck(req).await` **before** emitting `100 Continue`, reading,
+///    or spooling any body bytes.
+///    - On [`PrecheckDecision::Respond`], writes the response directly; if the
+///      request declared a pending body, forces `Connection: close` and closes
+///      the connection cleanly.
+///    - On [`PrecheckDecision::Continue`], reads/spools the body enforcing
+///      `policy` (clamped to `cfg` limits) and [`DEFAULT_BODY_IDLE_TIMEOUT`],
+///      then invokes `handler(req, state).await`.
+/// 4. Triggers [`ConnectionOutcome::UpgradeTls`] on `101 Switching Protocols`
+///    **only** when `req.wants_tls_upgrade` is `true` and no unread body is pending.
+pub async fn serve_connection_with_precheck<S, T, P, PFut, H, HFut>(
+    stream: &mut S,
+    cfg: &ServerConfig,
+    mut precheck: P,
+    mut handler: H,
+) -> Result<ConnectionOutcome, ServeError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    P: FnMut(Request) -> PFut,
+    PFut: Future<Output = PrecheckDecision<T>>,
+    H: FnMut(Request, T) -> HFut,
+    HFut: Future<Output = Response>,
+{
     let mut buf = ReadBuf::with_capacity(16 * 1024);
     let mut req_count = 0u64;
 
@@ -513,25 +670,10 @@ where
         } else {
             cfg.keep_alive_timeout
         };
-        let mut req = match read_request(stream, &mut buf, wait_timeout, cfg.header_timeout).await {
+        let req = match read_request(stream, &mut buf, wait_timeout, cfg.header_timeout).await {
             Ok(Some(req)) => req,
             Ok(None) => return Ok(ConnectionOutcome::Closed),
-            Err(e @ (ServeError::Disconnect | ServeError::Io(_))) => return Err(e),
-            Err(e @ ServeError::HeaderTooLarge) => {
-                let resp = Response::status(StatusCode::HEADER_FIELDS_TOO_LARGE);
-                let _ = write_response(stream, &resp, false, false, cfg.write_timeout).await;
-                return Err(e);
-            }
-            Err(e @ ServeError::Timeout(_)) => {
-                let resp = Response::status(StatusCode::REQUEST_TIMEOUT);
-                let _ = write_response(stream, &resp, false, false, cfg.write_timeout).await;
-                return Err(e);
-            }
-            Err(e) => {
-                let resp = Response::status(StatusCode::BAD_REQUEST);
-                let _ = write_response(stream, &resp, false, false, cfg.write_timeout).await;
-                return Err(e);
-            }
+            Err(e) => return write_read_error(stream, cfg.write_timeout, e).await,
         };
         req_count += 1;
 
@@ -548,44 +690,132 @@ where
             return Err(e);
         }
 
-        // Strict framing validation + body read/spool (closes on any framing/size/timeout error).
-        if let Err(e) = read_body_with_config(stream, &mut buf, &mut req, cfg).await {
-            let status = match e {
-                ServeError::PayloadTooLarge => StatusCode::TOO_LARGE,
-                ServeError::Timeout(_) => StatusCode::REQUEST_TIMEOUT,
-                ServeError::Disconnect | ServeError::Io(_) => return Err(e),
-                _ => StatusCode::BAD_REQUEST,
-            };
-            let resp = Response::status(status);
-            let _ = write_response(stream, &resp, false, false, cfg.write_timeout).await;
-            return Err(e);
-        }
+        // Strict anti-smuggling framing check BEFORE precheck or body read.
+        let framing = match validate_body_framing(&req) {
+            Ok(f) => f,
+            Err(e) => {
+                let resp = Response::status(StatusCode::BAD_REQUEST);
+                let _ = write_response(stream, &resp, false, false, cfg.write_timeout).await;
+                return Err(e);
+            }
+        };
 
         let head_only = req.method == Method::Head;
         let client_keep = req.keep_alive && cfg.keep_alive;
-        let mut resp = handler(req);
-        resp.headers.set("Server", cfg.server_tokens.clone());
+        let wants_tls_upgrade = req.wants_tls_upgrade;
+        let has_pending_body =
+            !matches!(framing, BodyFraming::None | BodyFraming::ContentLength(0));
 
-        if resp.status == StatusCode::SWITCHING_PROTOCOLS {
-            // RFC 2817: ensure Upgrade headers are emitted and hand back leftover bytes.
-            if !resp.headers.connection_has("upgrade") {
-                resp.headers.set("Connection", "Upgrade");
+        // Headers-first pre-body check (HTTP-01): may reject 401/403/426/429 or
+        // answer 101 BEFORE emitting `100 Continue` or reading/spooling the body.
+        let (mut req, state, policy) = match precheck(req).await {
+            PrecheckDecision::Continue { req, state, policy } => (req, state, policy),
+            PrecheckDecision::Respond(resp) => {
+                let flags = ResponseFlags {
+                    head_only,
+                    keep_alive: client_keep && !has_pending_body,
+                    allow_tls_upgrade: wants_tls_upgrade && !has_pending_body,
+                };
+                if let Some(outcome) = finish_response(stream, &mut buf, cfg, resp, flags).await? {
+                    return Ok(outcome);
+                }
+                continue;
             }
-            if !resp.headers.contains("upgrade") {
-                resp.headers.set("Upgrade", "TLS/1.2");
-            }
-            write_response(stream, &resp, false, true, cfg.write_timeout).await?;
-            return Ok(ConnectionOutcome::UpgradeTls {
-                leftover: buf.into_remaining(),
-            });
+        };
+
+        // Read/spool the request body under `policy` + inactivity timeout (closes on error).
+        if let Err(e) =
+            read_body_with_framing(stream, &mut buf, &mut req, cfg, framing, &policy).await
+        {
+            return write_body_error(stream, cfg.write_timeout, e).await;
         }
 
-        let keep = client_keep && !resp.headers.connection_has("close");
-        write_response(stream, &resp, head_only, keep, cfg.write_timeout).await?;
-        if !keep {
-            return Ok(ConnectionOutcome::Closed);
+        let resp = handler(req, state).await;
+        let flags = ResponseFlags {
+            head_only,
+            keep_alive: client_keep,
+            allow_tls_upgrade: wants_tls_upgrade,
+        };
+        if let Some(outcome) = finish_response(stream, &mut buf, cfg, resp, flags).await? {
+            return Ok(outcome);
         }
     }
+}
+
+async fn write_read_error<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    write_timeout: Duration,
+    err: ServeError,
+) -> Result<ConnectionOutcome, ServeError> {
+    let status = match err {
+        ServeError::Disconnect | ServeError::Io(_) => return Err(err),
+        ServeError::HeaderTooLarge => StatusCode::HEADER_FIELDS_TOO_LARGE,
+        ServeError::Timeout(_) => StatusCode::REQUEST_TIMEOUT,
+        _ => StatusCode::BAD_REQUEST,
+    };
+    let resp = Response::status(status);
+    let _ = write_response(stream, &resp, false, false, write_timeout).await;
+    Err(err)
+}
+
+async fn write_body_error<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    write_timeout: Duration,
+    err: ServeError,
+) -> Result<ConnectionOutcome, ServeError> {
+    let status = match err {
+        ServeError::Disconnect | ServeError::Io(_) => return Err(err),
+        ServeError::PayloadTooLarge => StatusCode::TOO_LARGE,
+        ServeError::Timeout(_) => StatusCode::REQUEST_TIMEOUT,
+        _ => StatusCode::BAD_REQUEST,
+    };
+    let resp = Response::status(status);
+    let _ = write_response(stream, &resp, false, false, write_timeout).await;
+    Err(err)
+}
+
+#[derive(Clone, Copy)]
+struct ResponseFlags {
+    head_only: bool,
+    keep_alive: bool,
+    allow_tls_upgrade: bool,
+}
+
+async fn finish_response<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    buf: &mut ReadBuf,
+    cfg: &ServerConfig,
+    mut resp: Response,
+    flags: ResponseFlags,
+) -> Result<Option<ConnectionOutcome>, ServeError> {
+    resp.headers.set("Server", cfg.server_tokens.clone());
+
+    // HTTP-07: Only trigger RFC 2817 TLS upgrade handoff when the request
+    // genuinely requested `OPTIONS *` + `Connection: Upgrade` + `Upgrade: TLS/...`.
+    if resp.status == StatusCode::SWITCHING_PROTOCOLS && flags.allow_tls_upgrade {
+        if !resp.headers.connection_has("upgrade") {
+            resp.headers.set("Connection", "Upgrade");
+        }
+        if !resp.headers.contains("upgrade") {
+            resp.headers.set("Upgrade", "TLS/1.2");
+        }
+        write_response(stream, &resp, false, true, cfg.write_timeout).await?;
+        let leftover = std::mem::replace(buf, ReadBuf::with_capacity(0)).into_remaining();
+        return Ok(Some(ConnectionOutcome::UpgradeTls { leftover }));
+    }
+
+    let keep = flags.keep_alive
+        && !resp.headers.connection_has("close")
+        && resp.status != StatusCode::SWITCHING_PROTOCOLS;
+    if !keep && resp.headers.contains("connection") && !resp.headers.connection_has("close") {
+        let existing = resp.headers.get("connection").unwrap_or("").to_string();
+        resp.headers.set("Connection", format!("{existing}, close"));
+    }
+    write_response(stream, &resp, flags.head_only, keep, cfg.write_timeout).await?;
+    if !keep {
+        return Ok(Some(ConnectionOutcome::Closed));
+    }
+    Ok(None)
 }
 
 fn validate_request_host(
@@ -656,12 +886,15 @@ async fn read_request<R: AsyncRead + Unpin>(
         }
     };
 
-    let head = std::str::from_utf8(&buf.as_slice()[..header_end])
-        .map_err(|_| ServeError::BadRequest("non-UTF-8 header block"))?
-        .to_string();
-    buf.consume(header_end + 4); // strict \r\n\r\n
+    // Parse directly from the read buffer without allocating an extra `head: String`,
+    // then immediately zeroize the header bytes in `ReadBuf` via `consume` (AUTH-03/CS-04).
+    let parsed = match std::str::from_utf8(&buf.as_slice()[..header_end]) {
+        Ok(head) => parse_request_head(head),
+        Err(_) => Err(ServeError::BadRequest("non-UTF-8 header block")),
+    };
+    buf.consume(header_end + 4); // strict \r\n\r\n (zeroizes consumed header bytes)
 
-    parse_request_head(&head).map(Some)
+    parsed.map(Some)
 }
 
 fn parse_request_head(head: &str) -> Result<Request, ServeError> {
@@ -803,9 +1036,12 @@ fn validate_body_framing(req: &Request) -> Result<BodyFraming, ServeError> {
         for raw in req.headers.get_all("transfer-encoding") {
             for part in raw.split(',') {
                 let t = part.trim();
-                if !t.is_empty() {
-                    codings.push(t);
+                // HTTP-05: reject empty Transfer-Encoding elements (e.g. `,chunked`)
+                // to eliminate front-end/backend framing differentials.
+                if t.is_empty() {
+                    return Err(ServeError::BadRequest("empty element in Transfer-Encoding"));
                 }
+                codings.push(t);
             }
         }
         // Only accept a single clean `chunked` transfer coding.
@@ -829,8 +1065,11 @@ fn validate_body_framing(req: &Request) -> Result<BodyFraming, ServeError> {
         return Ok(BodyFraming::ContentLength(len));
     }
 
-    // Legacy close-delimited body only when Content-Type is present on POST/PUT with Connection: close.
-    if matches!(req.method, Method::Post | Method::Put)
+    // HTTP-03: RFC 9112 §6.3 gives an HTTP/1.1 request with neither Content-Length
+    // nor Transfer-Encoding a zero-length body. Close-delimited bodies are gated
+    // strictly to legacy HTTP/1.0 requests.
+    if req.version == HttpVersion::V10
+        && matches!(req.method, Method::Post | Method::Put)
         && req.headers.get("content-type").is_some()
         && !req.keep_alive
     {
@@ -844,7 +1083,7 @@ fn validate_body_framing(req: &Request) -> Result<BodyFraming, ServeError> {
 ///
 /// Enforces anti-smuggling rules, strict `413` (`ServeError::PayloadTooLarge`)
 /// when `max_body` is exceeded (`0` defaults to [`DEFAULT_MAX_BODY`]), and
-/// [`DEFAULT_BODY_TIMEOUT`].
+/// [`DEFAULT_BODY_TIMEOUT`] / [`DEFAULT_BODY_IDLE_TIMEOUT`].
 pub async fn read_body<S: AsyncRead + AsyncWrite + Unpin>(
     s: &mut S,
     buf: &mut Vec<u8>,
@@ -861,23 +1100,30 @@ pub async fn read_body<S: AsyncRead + AsyncWrite + Unpin>(
         spool_threshold: None,
         ..ServerConfig::default()
     };
-    let body_res = read_body_with_config(s, &mut rbuf, req, &cfg).await;
+    let framing = validate_body_framing(req)?;
+    let body_res =
+        read_body_with_framing(s, &mut rbuf, req, &cfg, framing, &BodyPolicy::inherit()).await;
     *buf = rbuf.into_remaining();
     body_res
 }
 
-async fn read_body_with_config<S: AsyncRead + AsyncWrite + Unpin>(
+async fn read_body_with_framing<S: AsyncRead + AsyncWrite + Unpin>(
     s: &mut S,
     buf: &mut ReadBuf,
     req: &mut Request,
     cfg: &ServerConfig,
+    framing: BodyFraming,
+    policy: &BodyPolicy,
 ) -> Result<(), ServeError> {
-    let framing = validate_body_framing(req)?;
     if framing == BodyFraming::None {
         return Ok(());
     }
 
-    let limit = cfg.max_body.unwrap_or(usize::MAX);
+    let limit = match (cfg.max_body, policy.max_body) {
+        (Some(a), Some(b)) => a.min(b),
+        (Some(a), None) | (None, Some(a)) => a,
+        (None, None) => usize::MAX,
+    };
 
     // Reject oversized Content-Length BEFORE emitting `100 Continue` (RFC 9110 §10.1.1).
     if let BodyFraming::ContentLength(len) = framing {
@@ -894,16 +1140,27 @@ async fn read_body_with_config<S: AsyncRead + AsyncWrite + Unpin>(
         write_all_timeout(s, b"HTTP/1.1 100 Continue\r\n\r\n", cfg.write_timeout).await?;
     }
 
-    let deadline = Instant::now() + cfg.body_timeout;
+    let total_timeout = policy
+        .body_timeout
+        .map_or(cfg.body_timeout, |t| t.min(cfg.body_timeout));
+    let idle_timeout = policy
+        .body_idle_timeout
+        .unwrap_or(DEFAULT_BODY_IDLE_TIMEOUT)
+        .min(total_timeout);
+    let deadline = Instant::now() + total_timeout;
     let mut sink = BodySink::new(cfg.spool_threshold, cfg.spool_dir.clone());
 
     let sink_res = match framing {
         BodyFraming::None => unreachable!(),
         BodyFraming::ContentLength(len) => {
-            read_exact_to_sink(s, buf, len, deadline, &mut sink).await
+            read_exact_to_sink(s, buf, len, deadline, idle_timeout, &mut sink).await
         }
-        BodyFraming::Chunked => read_chunked_to_sink(s, buf, limit, deadline, &mut sink).await,
-        BodyFraming::UntilEof => read_to_eof_to_sink(s, buf, limit, deadline, &mut sink).await,
+        BodyFraming::Chunked => {
+            read_chunked_to_sink(s, buf, limit, deadline, idle_timeout, &mut sink).await
+        }
+        BodyFraming::UntilEof => {
+            read_to_eof_to_sink(s, buf, limit, deadline, idle_timeout, &mut sink).await
+        }
     };
 
     if let Err(err) = sink_res {
@@ -998,12 +1255,25 @@ impl Drop for BodySink {
     }
 }
 
+/// Generate 128 bits of CSPRNG randomness encoded as 32 lowercase hex chars.
+///
+/// Fails closed if `/dev/urandom` cannot be read (HTTP-04).
+fn random_u128_hex() -> io::Result<String> {
+    let mut raw = [0u8; 16];
+    let mut f = std::fs::File::open("/dev/urandom")?;
+    f.read_exact(&mut raw)?;
+    let mut hex = String::with_capacity(32);
+    for b in raw {
+        let _ = write!(hex, "{b:02x}");
+    }
+    Ok(hex)
+}
+
 fn create_spool_file(dir: Option<&Path>) -> io::Result<(PathBuf, tokio::fs::File)> {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
     let base = dir.map_or_else(std::env::temp_dir, Path::to_path_buf);
     for _ in 0..16 {
-        let seq = NEXT.fetch_add(1, Ordering::Relaxed);
-        let path = base.join(format!("yindle-http-body-{}-{seq}.tmp", std::process::id()));
+        let suffix = random_u128_hex()?;
+        let path = base.join(format!("yindle-http-body-{suffix}.tmp"));
         let mut opts = std::fs::OpenOptions::new();
         opts.create_new(true).write(true);
         #[cfg(unix)]
@@ -1029,9 +1299,11 @@ fn create_spool_file(dir: Option<&Path>) -> io::Result<(PathBuf, tokio::fs::File
 async fn read_more<R: AsyncRead + Unpin>(
     r: &mut R,
     buf: &mut ReadBuf,
-    deadline: Instant,
+    total_deadline: Instant,
+    idle_timeout: Duration,
 ) -> Result<usize, ServeError> {
-    match tokio::time::timeout_at(deadline, r.read(&mut buf.scratch)).await {
+    let step_deadline = total_deadline.min(Instant::now() + idle_timeout);
+    match tokio::time::timeout_at(step_deadline, r.read(&mut buf.scratch)).await {
         Ok(Ok(0)) => Ok(0),
         Ok(Ok(n)) => {
             buf.extend_from_scratch(n);
@@ -1048,10 +1320,11 @@ async fn read_exact_to_sink<R: AsyncRead + Unpin>(
     buf: &mut ReadBuf,
     mut remaining: usize,
     deadline: Instant,
+    idle_timeout: Duration,
     sink: &mut BodySink,
 ) -> Result<(), ServeError> {
     while remaining > 0 {
-        if buf.is_empty() && read_more(r, buf, deadline).await? == 0 {
+        if buf.is_empty() && read_more(r, buf, deadline, idle_timeout).await? == 0 {
             return Err(ServeError::Disconnect);
         }
         let take = remaining.min(buf.len());
@@ -1067,6 +1340,7 @@ async fn read_to_eof_to_sink<R: AsyncRead + Unpin>(
     buf: &mut ReadBuf,
     limit: usize,
     deadline: Instant,
+    idle_timeout: Duration,
     sink: &mut BodySink,
 ) -> Result<(), ServeError> {
     let mut total = 0usize;
@@ -1081,7 +1355,7 @@ async fn read_to_eof_to_sink<R: AsyncRead + Unpin>(
             buf.consume(n);
             total = next;
         }
-        if read_more(r, buf, deadline).await? == 0 {
+        if read_more(r, buf, deadline, idle_timeout).await? == 0 {
             break;
         }
     }
@@ -1094,6 +1368,7 @@ async fn read_crlf_line<R: AsyncRead + Unpin>(
     buf: &mut ReadBuf,
     max_len: usize,
     deadline: Instant,
+    idle_timeout: Duration,
 ) -> Result<String, ServeError> {
     loop {
         let slice = buf.as_slice();
@@ -1113,7 +1388,7 @@ async fn read_crlf_line<R: AsyncRead + Unpin>(
         if slice.len() > max_len + 2 {
             return Err(ServeError::BadRequest("chunk line too long"));
         }
-        if read_more(r, buf, deadline).await? == 0 {
+        if read_more(r, buf, deadline, idle_timeout).await? == 0 {
             return Err(ServeError::Disconnect);
         }
     }
@@ -1124,11 +1399,12 @@ async fn read_chunked_to_sink<R: AsyncRead + Unpin>(
     buf: &mut ReadBuf,
     limit: usize,
     deadline: Instant,
+    idle_timeout: Duration,
     sink: &mut BodySink,
 ) -> Result<(), ServeError> {
     let mut total = 0usize;
     loop {
-        let line = read_crlf_line(r, buf, MAX_CHUNK_LINE_LEN, deadline).await?;
+        let line = read_crlf_line(r, buf, MAX_CHUNK_LINE_LEN, deadline, idle_timeout).await?;
         let size_str = line.split(';').next().unwrap_or("");
         if size_str.is_empty() || !size_str.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(ServeError::BadRequest("bad chunk size"));
@@ -1141,7 +1417,7 @@ async fn read_chunked_to_sink<R: AsyncRead + Unpin>(
             let mut trailer_lines = 0usize;
             let mut trailer_bytes = 0usize;
             loop {
-                let tl = read_crlf_line(r, buf, MAX_TRAILER_BYTES, deadline).await?;
+                let tl = read_crlf_line(r, buf, MAX_TRAILER_BYTES, deadline, idle_timeout).await?;
                 if tl.is_empty() {
                     break;
                 }
@@ -1164,11 +1440,11 @@ async fn read_chunked_to_sink<R: AsyncRead + Unpin>(
             .ok_or(ServeError::PayloadTooLarge)?;
 
         // Stream chunk bytes into sink in bounded increments.
-        read_exact_to_sink(r, buf, size, deadline, sink).await?;
+        read_exact_to_sink(r, buf, size, deadline, idle_timeout, sink).await?;
 
         // Strictly require `\r\n` immediately following chunk data.
         while buf.len() < 2 {
-            if read_more(r, buf, deadline).await? == 0 {
+            if read_more(r, buf, deadline, idle_timeout).await? == 0 {
                 return Err(ServeError::Disconnect);
             }
         }
@@ -1774,12 +2050,12 @@ mod tests {
             h.try_push("X-Ok", "bad\nval"),
             Err(HeaderError::InvalidValue)
         );
-        // Response with explicit Content-Length preserves caller header.
+        // HTTP-06: Response always computes Content-Length from body.len(), ignoring caller CL.
         let mut explicit_cl = Response::status(StatusCode::OK);
-        explicit_cl.headers.set("Content-Length", "0");
-        assert!(String::from_utf8(explicit_cl.encode(false, true))
-            .unwrap()
-            .contains("Content-Length: 0\r\n"));
+        explicit_cl.headers.set("Content-Length", "999");
+        let encoded_cl = String::from_utf8(explicit_cl.encode(false, true)).unwrap();
+        assert!(encoded_cl.contains("Content-Length: 0\r\n"));
+        assert!(!encoded_cl.contains("Content-Length: 999"));
 
         // Body & Request helper edge cases.
         assert_eq!(Body::Empty.read_all().unwrap(), Vec::<u8>::new());
@@ -1889,7 +2165,7 @@ mod tests {
             .await;
             assert!(matches!(out_idle, Err(ServeError::Disconnect)));
 
-            // 6. Legacy serve_connection returns Err(Disconnect) on RFC 2817 upgrade.
+            // 6. Legacy serve_connection returns Err(Disconnect) on valid RFC 2817 upgrade.
             let (mut cli_u, mut srv_u) = duplex(4096);
             let h_u = tokio::spawn(async move {
                 serve_connection(&mut srv_u, &ServerOptions::default(), |_| {
@@ -1898,7 +2174,9 @@ mod tests {
                 .await
             });
             cli_u
-                .write_all(b"OPTIONS * HTTP/1.1\r\nHost: localhost\r\nUpgrade: TLS/1.2\r\n\r\n")
+                .write_all(
+                    b"OPTIONS * HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: TLS/1.2\r\n\r\n",
+                )
                 .await
                 .unwrap();
             assert!(matches!(h_u.await.unwrap(), Err(ServeError::Disconnect)));
@@ -2020,5 +2298,478 @@ mod tests {
             assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
             let _ = std::fs::remove_dir_all(&dir);
         });
+    }
+
+    #[test]
+    fn http01_precheck_rejects_before_body_spool_and_supports_tighter_body_cap() {
+        block_on(async {
+            let dir =
+                std::env::temp_dir().join(format!("yindle-httpd-http01-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+
+            let cfg = ServerConfig {
+                max_body: Some(64 * 1024),
+                spool_threshold: Some(16),
+                spool_dir: Some(dir.clone()),
+                ..ServerConfig::default()
+            };
+
+            // 1. Precheck rejects POST with pending 64 KiB body + Expect: 100-continue ->
+            //    returns 401 + Connection: close WITHOUT emitting 100 Continue, WITHOUT
+            //    spooling any file, and WITHOUT invoking the handler.
+            let (mut cli, mut srv) = duplex(64 * 1024);
+            let cfg1 = cfg.clone();
+            let h = tokio::spawn(async move {
+                serve_connection_with_precheck(
+                    &mut srv,
+                    &cfg1,
+                    |_req| async move {
+                        let mut r = Response::status(StatusCode::UNAUTHORIZED);
+                        r.headers.set("WWW-Authenticate", "Basic realm=\"CUPS\"");
+                        PrecheckDecision::<String>::respond(r)
+                    },
+                    |_req, _state| async move {
+                        panic!("handler must not run when precheck rejects");
+                    },
+                )
+                .await
+            });
+            cli.write_all(
+                b"POST /admin HTTP/1.1\r\nHost: localhost\r\nExpect: 100-continue\r\nContent-Length: 32768\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            let mut raw = Vec::new();
+            cli.read_to_end(&mut raw).await.unwrap();
+            let out = h.await.unwrap();
+            assert_eq!(out.unwrap(), ConnectionOutcome::Closed);
+            let text = String::from_utf8_lossy(&raw);
+            assert!(!text.contains("100 Continue"));
+            assert!(text.starts_with("HTTP/1.1 401 Unauthorized\r\n"));
+            assert!(text.contains("Connection: close\r\n"));
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+
+            // 2. Precheck returning 426 with `Connection: Upgrade` on a pending-body POST
+            //    appends `close` to `Connection` and closes the connection cleanly.
+            let (mut cli426, mut srv426) = duplex(4096);
+            let cfg426 = cfg.clone();
+            let h426 = tokio::spawn(async move {
+                serve_connection_with_precheck(
+                    &mut srv426,
+                    &cfg426,
+                    |_req| async move {
+                        let mut r = Response::status(StatusCode::UPGRADE_REQUIRED);
+                        r.headers.set("Connection", "Upgrade");
+                        r.headers.set("Upgrade", "TLS/1.2");
+                        PrecheckDecision::<()>::respond(r)
+                    },
+                    |_req, ()| async move { Response::status(StatusCode::OK) },
+                )
+                .await
+            });
+            cli426
+                .write_all(
+                    b"POST /admin HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            let mut raw426 = Vec::new();
+            cli426.read_to_end(&mut raw426).await.unwrap();
+            assert_eq!(h426.await.unwrap().unwrap(), ConnectionOutcome::Closed);
+            let text426 = String::from_utf8_lossy(&raw426);
+            assert!(text426.starts_with("HTTP/1.1 426 Upgrade Required\r\n"));
+            assert!(text426.contains("Connection: Upgrade, close\r\n"));
+
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    #[test]
+    fn http01_precheck_keepalive_state_policy_cap_and_upgrade() {
+        block_on(async {
+            let cfg = ServerConfig {
+                max_body: Some(64 * 1024),
+                spool_threshold: None,
+                ..ServerConfig::default()
+            };
+
+            // 3. Precheck rejecting GET (no pending body) preserves keep-alive for next request,
+            //    and passes authenticated state + tighter BodyPolicy::max_body to handler.
+            let (mut cli_ka, mut srv_ka) = duplex(4096);
+            let cfg_ka = cfg.clone();
+            let h_ka = tokio::spawn(async move {
+                serve_connection_with_precheck(
+                    &mut srv_ka,
+                    &cfg_ka,
+                    |req| async move {
+                        if req.uri == "/secret" {
+                            return PrecheckDecision::respond(Response::status(
+                                StatusCode::FORBIDDEN,
+                            ));
+                        }
+                        PrecheckDecision::allow(
+                            req,
+                            "alice".to_string(),
+                            BodyPolicy {
+                                max_body: Some(8),
+                                ..BodyPolicy::inherit()
+                            },
+                        )
+                    },
+                    |req, user| async move {
+                        let mut r = Response::with_body(
+                            StatusCode::OK,
+                            "text/plain",
+                            req.body.read_all().unwrap_or_default(),
+                        );
+                        r.headers.set("X-User", user);
+                        r
+                    },
+                )
+                .await
+            });
+            cli_ka
+                .write_all(
+                    b"GET /secret HTTP/1.1\r\nHost: localhost\r\n\r\n\
+                      POST /ok HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r\nping\
+                      POST /too-big HTTP/1.1\r\nHost: localhost\r\nContent-Length: 12\r\n\r\n0123456789ab",
+                )
+                .await
+                .unwrap();
+            cli_ka.shutdown().await.unwrap();
+            let mut raw_ka = Vec::new();
+            cli_ka.read_to_end(&mut raw_ka).await.unwrap();
+            assert!(matches!(
+                h_ka.await.unwrap(),
+                Err(ServeError::PayloadTooLarge)
+            ));
+            let text_ka = String::from_utf8_lossy(&raw_ka);
+            assert!(text_ka.contains("HTTP/1.1 403 Forbidden\r\n"));
+            assert!(text_ka.contains("HTTP/1.1 200 OK\r\n"));
+            assert!(text_ka.contains("X-User: alice\r\n"));
+            assert!(text_ka.contains("ping"));
+            assert!(text_ka.contains("HTTP/1.1 413 "));
+        });
+    }
+
+    #[test]
+    fn http01_precheck_upgrade_and_unlimited_cfg_policy_cap() {
+        block_on(async {
+            let cfg = ServerConfig::default();
+
+            // 4. Precheck answering 101 on RFC 2817 OPTIONS * triggers UpgradeTls cleanly.
+            let (mut cli_up, mut srv_up) = duplex(4096);
+            let cfg_up = cfg.clone();
+            let h_up = tokio::spawn(async move {
+                serve_connection_with_precheck(
+                    &mut srv_up,
+                    &cfg_up,
+                    |req| async move {
+                        if req.wants_tls_upgrade {
+                            PrecheckDecision::<()>::respond(Response::status(
+                                StatusCode::SWITCHING_PROTOCOLS,
+                            ))
+                        } else {
+                            PrecheckDecision::continue_default(req)
+                        }
+                    },
+                    |_req, ()| async move { Response::status(StatusCode::OK) },
+                )
+                .await
+            });
+            cli_up
+                .write_all(
+                    b"OPTIONS * HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: TLS/1.2\r\n\r\nHELLO",
+                )
+                .await
+                .unwrap();
+            let out_up = h_up.await.unwrap().unwrap();
+            assert_eq!(
+                out_up,
+                ConnectionOutcome::UpgradeTls {
+                    leftover: b"HELLO".to_vec()
+                }
+            );
+
+            // 5. None cfg.max_body still honors policy.max_body.
+            let (mut cli_unlim, mut srv_unlim) = duplex(4096);
+            let unlim_cfg = ServerConfig {
+                max_body: None,
+                spool_threshold: None,
+                ..ServerConfig::default()
+            };
+            let h_unlim = tokio::spawn(async move {
+                serve_connection_with_precheck(
+                    &mut srv_unlim,
+                    &unlim_cfg,
+                    |req| async move {
+                        PrecheckDecision::allow(
+                            req,
+                            (),
+                            BodyPolicy {
+                                max_body: Some(4),
+                                ..BodyPolicy::inherit()
+                            },
+                        )
+                    },
+                    |_req, ()| async move { Response::status(StatusCode::OK) },
+                )
+                .await
+            });
+            cli_unlim
+                .write_all(b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 10\r\n\r\n")
+                .await
+                .unwrap();
+            let mut raw_u = Vec::new();
+            cli_unlim.read_to_end(&mut raw_u).await.unwrap();
+            assert!(matches!(
+                h_unlim.await.unwrap(),
+                Err(ServeError::PayloadTooLarge)
+            ));
+        });
+    }
+
+    #[test]
+    fn http02_body_inactivity_timeout_and_active_streaming() {
+        assert_eq!(DEFAULT_BODY_IDLE_TIMEOUT, Duration::from_secs(30));
+
+        block_on(async {
+            // Long total body_timeout (5s), short per-read inactivity timeout (60ms):
+            // 1. Stalled zero-byte body must time out in ~60ms, NOT 5s.
+            let cfg = ServerConfig {
+                body_timeout: Duration::from_secs(5),
+                ..ServerConfig::default()
+            };
+            let (mut cli, mut srv) = duplex(4096);
+            let cfg1 = cfg.clone();
+            let started = Instant::now();
+            let h = tokio::spawn(async move {
+                serve_connection_with_precheck(
+                    &mut srv,
+                    &cfg1,
+                    |req| async move {
+                        PrecheckDecision::allow(
+                            req,
+                            (),
+                            BodyPolicy {
+                                body_idle_timeout: Some(Duration::from_millis(60)),
+                                ..BodyPolicy::inherit()
+                            },
+                        )
+                    },
+                    |_req, ()| async move { Response::status(StatusCode::OK) },
+                )
+                .await
+            });
+            cli.write_all(b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1024\r\n\r\n")
+                .await
+                .unwrap();
+            let mut resp = Vec::new();
+            cli.read_to_end(&mut resp).await.unwrap();
+            let out = h.await.unwrap();
+            assert!(started.elapsed() < Duration::from_secs(2));
+            assert!(String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 408 "));
+            assert!(matches!(out, Err(ServeError::Timeout(_))));
+
+            // 2. Actively streaming body sending bytes every 25ms (total > 80ms) succeeds
+            //    under an 80ms inactivity timeout because each read resets the idle window.
+            let (mut cli2, mut srv2) = duplex(4096);
+            let cfg2 = cfg.clone();
+            let h2 = tokio::spawn(async move {
+                serve_connection_with_precheck(
+                    &mut srv2,
+                    &cfg2,
+                    |req| async move {
+                        PrecheckDecision::allow(
+                            req,
+                            (),
+                            BodyPolicy {
+                                body_timeout: Some(Duration::from_secs(2)),
+                                body_idle_timeout: Some(Duration::from_millis(80)),
+                                ..BodyPolicy::inherit()
+                            },
+                        )
+                    },
+                    |req, ()| async move {
+                        Response::with_body(
+                            StatusCode::OK,
+                            "text/plain",
+                            req.body.read_all().unwrap_or_default(),
+                        )
+                    },
+                )
+                .await
+            });
+            cli2.write_all(
+                b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            for b in b"hello" {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                cli2.write_all(&[*b]).await.unwrap();
+            }
+            let mut resp2 = Vec::new();
+            cli2.read_to_end(&mut resp2).await.unwrap();
+            assert_eq!(h2.await.unwrap().unwrap(), ConnectionOutcome::Closed);
+            let text2 = String::from_utf8_lossy(&resp2);
+            assert!(text2.starts_with("HTTP/1.1 200 OK\r\n"));
+            assert!(text2.ends_with("hello"));
+        });
+    }
+
+    #[test]
+    fn http03_http04_http05_http06_http07_regressions() {
+        block_on(async {
+            let cfg = ServerConfig::default();
+
+            // HTTP-03: HTTP/1.1 POST with Content-Type and Connection: close (no CL/TE)
+            // MUST have a zero-length body immediately without waiting for EOF.
+            let (mut cli11, mut srv11) = duplex(4096);
+            let cfg11 = cfg.clone();
+            let h11 = tokio::spawn(async move {
+                serve_connection_with_config(&mut srv11, &cfg11, |req| {
+                    assert!(req.body.is_empty());
+                    Response::with_body(StatusCode::OK, "text/plain", b"empty".to_vec())
+                })
+                .await
+            });
+            cli11
+                .write_all(
+                    b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            // Do NOT shutdown cli11 — server must reply immediately instead of hanging for EOF!
+            let mut resp11 = Vec::new();
+            tokio::time::timeout(Duration::from_secs(1), cli11.read_to_end(&mut resp11))
+                .await
+                .expect("HTTP/1.1 without CL/TE must not block waiting for EOF")
+                .unwrap();
+            assert_eq!(h11.await.unwrap().unwrap(), ConnectionOutcome::Closed);
+            assert!(String::from_utf8_lossy(&resp11).ends_with("empty"));
+
+            // HTTP-04: Spool filenames use 128-bit CSPRNG random 32-hex-char suffix.
+            let dir =
+                std::env::temp_dir().join(format!("yindle-httpd-http04-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let (p1, f1) = create_spool_file(Some(&dir)).unwrap();
+            let (p2, f2) = create_spool_file(Some(&dir)).unwrap();
+            drop((f1, f2));
+            assert_ne!(p1, p2);
+            for p in [&p1, &p2] {
+                let name = p.file_name().unwrap().to_str().unwrap();
+                let hex = name
+                    .strip_prefix("yindle-http-body-")
+                    .and_then(|s| s.strip_suffix(".tmp"))
+                    .expect("expected yindle-http-body-<hex>.tmp");
+                assert_eq!(hex.len(), 32);
+                assert!(hex.bytes().all(|b| b.is_ascii_hexdigit()));
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+
+            // HTTP-05: Empty elements in Transfer-Encoding lists rejected with 400.
+            for raw in [
+                &b"POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: ,chunked\r\n\r\n0\r\n\r\n"[..],
+                &b"POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked,\r\n\r\n0\r\n\r\n"[..],
+                &b"POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: \r\n\r\n"[..],
+                &b"POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: ,\r\n\r\n"[..],
+            ] {
+                let (resp, out) = exchange(raw, &cfg).await;
+                assert!(resp.starts_with("HTTP/1.1 400 Bad Request\r\n"), "got {resp:?}");
+                assert!(matches!(out, Err(ServeError::BadRequest(_))));
+            }
+
+            // HTTP-06: Response::encode strips Content-Length and hop-by-hop headers,
+            // computes Content-Length strictly from body.len(), and omits on 1xx/204.
+            let mut r = Response::with_body(StatusCode::OK, "text/plain", b"hello".to_vec());
+            r.headers.set("Content-Length", "9999");
+            r.headers.set("Transfer-Encoding", "chunked");
+            r.headers.set("Keep-Alive", "timeout=5");
+            r.headers.set("TE", "trailers");
+            r.headers.set("Trailer", "X-Sig");
+            r.headers.set("Proxy-Connection", "keep-alive");
+            let wire = String::from_utf8(r.encode(false, true)).unwrap();
+            assert_eq!(wire.matches("Content-Length:").count(), 1);
+            assert!(wire.contains("Content-Length: 5\r\n"));
+            assert!(!wire.contains("Transfer-Encoding"));
+            assert!(!wire.contains("Keep-Alive"));
+            assert!(!wire.contains("TE:"));
+            assert!(!wire.contains("Trailer:"));
+            assert!(!wire.contains("Proxy-Connection"));
+            assert!(wire.ends_with("\r\n\r\nhello"));
+
+            let mut r204 =
+                Response::with_body(StatusCode::NO_CONTENT, "text/plain", b"nope".to_vec());
+            r204.headers.set("Content-Length", "4");
+            let wire204 = String::from_utf8(r204.encode(false, true)).unwrap();
+            assert!(!wire204.contains("Content-Length:"));
+            assert!(wire204.ends_with("\r\n\r\n"));
+
+            // HTTP-07: Returning 101 when `req.wants_tls_upgrade` is false MUST NOT trigger
+            // RFC 2817 UpgradeTls handoff or inject `Upgrade: TLS/1.2`.
+            let (mut cli_upg, mut srv_upg) = duplex(4096);
+            let cfg_upg = cfg.clone();
+            let h_upg = tokio::spawn(async move {
+                serve_connection_with_config(&mut srv_upg, &cfg_upg, |req| {
+                    assert!(!req.wants_tls_upgrade);
+                    Response::status(StatusCode::SWITCHING_PROTOCOLS)
+                })
+                .await
+            });
+            cli_upg
+                .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .await
+                .unwrap();
+            cli_upg.shutdown().await.unwrap();
+            let mut raw_upg = Vec::new();
+            cli_upg.read_to_end(&mut raw_upg).await.unwrap();
+            assert_eq!(h_upg.await.unwrap().unwrap(), ConnectionOutcome::Closed);
+            let text_upg = String::from_utf8_lossy(&raw_upg);
+            assert!(!text_upg.contains("Upgrade: TLS/1.2"));
+            assert!(text_upg.contains("Connection: close\r\n"));
+        });
+    }
+
+    #[test]
+    fn auth03_cs04_credential_zeroization_in_headers_and_readbuf() {
+        // 1. Headers::Debug redacts Authorization / Proxy-Authorization, keeps other headers.
+        let mut h = Headers::new();
+        h.set("Host", "localhost");
+        h.set("Authorization", "Basic dXNlcjpzM2NyM3Q=");
+        h.set("Proxy-Authorization", "Basic cHJveHk6cGFzcw==");
+        let dbg = format!("{h:?}");
+        assert!(dbg.contains("localhost"));
+        assert!(!dbg.contains("dXNlcjpzM2NyM3Q="));
+        assert!(!dbg.contains("cHJveHk6cGFzcw=="));
+        assert!(dbg.contains("<redacted>"));
+
+        // 2. Overwrite, zeroize_sensitive, remove, and drop paths all work cleanly.
+        h.set("Authorization", "Basic bmV3OnBhc3M=");
+        assert_eq!(h.get("authorization"), Some("Basic bmV3OnBhc3M="));
+        h.zeroize_sensitive();
+        assert_eq!(h.get("authorization"), Some(""));
+        assert_eq!(h.get("proxy-authorization"), Some(""));
+        h.set("Authorization", "Basic dG9yZW1vdmU=");
+        h.remove("authorization");
+        assert!(!h.contains("authorization"));
+
+        // 3. ReadBuf zeroizes scratch on extend, old buffer on realloc, consumed bytes on
+        //    consume, and vacated tail on compact.
+        let mut rb = ReadBuf::with_capacity(8);
+        rb.scratch[..12].copy_from_slice(b"Basic secret");
+        rb.extend_from_scratch(12);
+        assert!(rb.scratch[..12].iter().all(|&b| b == 0));
+        assert_eq!(rb.as_slice(), b"Basic secret");
+        rb.consume(6);
+        assert!(rb.data[..6].iter().all(|&b| b == 0));
+        assert_eq!(rb.as_slice(), b"secret");
+        rb.compact();
+        assert_eq!(rb.as_slice(), b"secret");
+        rb.consume(6);
+        assert!(rb.is_empty());
+        drop(rb);
     }
 }

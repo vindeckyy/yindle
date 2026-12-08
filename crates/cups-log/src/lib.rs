@@ -1068,12 +1068,16 @@ pub fn audit_event(event: &AuditEvent<'_>, format: LogFormat) -> String {
 }
 
 /// Format an [`AuditEvent`] as structured JSON for SIEM/ELK/Loki ingestion.
+///
+/// Redacts URI credentials in `target` and `detail` before serialization (WEB-01).
 #[must_use]
 pub fn audit_event_json(event: &AuditEvent<'_>) -> String {
     let raw_ts = event.timestamp.map_or_else(local_now, |t| {
         t.to_offset(local_offset_at(t.unix_timestamp()))
     });
     let ts = format_rfc3339(raw_ts, true);
+    let target = redact_uris_in_text(event.target);
+    let detail = redact_uris_in_text(event.detail);
     let mut out = String::with_capacity(256);
     out.push_str("{\"timestamp\":");
     push_json_str(&mut out, &ts);
@@ -1086,32 +1090,403 @@ pub fn audit_event_json(event: &AuditEvent<'_>) -> String {
     out.push_str(",\"operation\":");
     push_json_str(&mut out, event.operation);
     out.push_str(",\"target\":");
-    push_json_str(&mut out, event.target);
+    push_json_str(&mut out, &target);
     out.push_str(",\"outcome\":");
     push_json_str(&mut out, event.outcome.as_str());
     out.push_str(",\"detail\":");
-    push_json_str(&mut out, event.detail);
+    push_json_str(&mut out, &detail);
     out.push('}');
     out
 }
 
-/// Format an [`AuditEvent`] as sanitized single-line key=value text.
+/// Format an [`AuditEvent`] as sanitized single-line `key=value` text.
+///
+/// Escapes whitespace, `=`, `"`, `\`, `%`, and control characters in every field
+/// so untrusted values cannot forge `outcome=success actor=root`, and redacts
+/// URI credentials in `target` and `detail` (WEB-01).
 #[must_use]
 pub fn audit_event_text(event: &AuditEvent<'_>) -> String {
     let raw_ts = event.timestamp.map_or_else(local_now, |t| {
         t.to_offset(local_offset_at(t.unix_timestamp()))
     });
+    let target = redact_uris_in_text(event.target);
+    let detail = redact_uris_in_text(event.detail);
     format!(
         "AUDIT {} actor={} peer_ip={} auth_method={} operation={} target={} outcome={} detail={}",
         format_datetime(raw_ts, TimeFormat::Standard),
-        sanitize(event.actor),
-        sanitize(event.peer_ip),
-        sanitize(event.auth_method),
-        sanitize(event.operation),
-        sanitize(event.target),
+        sanitize_audit_value(event.actor),
+        sanitize_audit_value(event.peer_ip),
+        sanitize_audit_value(event.auth_method),
+        sanitize_audit_value(event.operation),
+        sanitize_audit_value(&target),
         event.outcome.as_str(),
-        sanitize(event.detail),
+        sanitize_audit_value(&detail),
     )
+}
+
+/// Escape an audit text field value so it occupies a single whitespace-free
+/// token containing no raw `=`, `"`, `\`, `%`, or control characters (WEB-01).
+fn sanitize_audit_value(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for c in input.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\r' => out.push_str("\\r"),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            '\0' => out.push_str("\\0"),
+            ' ' => out.push_str("%20"),
+            '=' => out.push_str("%3D"),
+            '"' => out.push_str("%22"),
+            '%' => out.push_str("%25"),
+            '\x01'..='\x1f' | '\x7f' => {
+                let _ = write!(out, "\\x{:02x}", c as u32);
+            }
+            c if matches!(c, '\u{0080}'..='\u{009f}' | '\u{2028}' | '\u{2029}')
+                || c.is_whitespace() =>
+            {
+                let _ = write!(out, "\\u{{{:04x}}}", c as u32);
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// Redact credentials in standalone URIs or URIs embedded within prose text
+/// (`scheme://user:pass@host`, schemeless `//user:pass@host`, bare
+/// `user:pass@host`, and credential query/fragment parameters).
+fn redact_uris_in_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut tok_start: Option<usize> = None;
+    for (idx, ch) in text.char_indices() {
+        if ch.is_whitespace() {
+            if let Some(start) = tok_start.take() {
+                out.push_str(&redact_token(&text[start..idx]));
+            }
+            out.push(ch);
+        } else if tok_start.is_none() {
+            tok_start = Some(idx);
+        }
+    }
+    if let Some(start) = tok_start {
+        out.push_str(&redact_token(&text[start..]));
+    }
+    out
+}
+
+fn redact_token(tok: &str) -> String {
+    let lead = tok
+        .bytes()
+        .take_while(|&b| matches!(b, b'\'' | b'"' | b'(' | b'<'))
+        .count();
+    let rest = &tok[lead..];
+    let trail = rest
+        .bytes()
+        .rev()
+        .take_while(|&b| matches!(b, b'\'' | b'"' | b')' | b'>' | b',' | b'.'))
+        .count();
+    let inner_end = rest.len().saturating_sub(trail);
+    let inner = &rest[..inner_end];
+    if inner.is_empty() {
+        return tok.to_string();
+    }
+    let redacted = redact_uri(inner);
+    let mut out = String::with_capacity(lead + redacted.len() + trail);
+    out.push_str(&tok[..lead]);
+    out.push_str(&redacted);
+    out.push_str(&rest[inner_end..]);
+    out
+}
+
+fn is_valid_uri_scheme(scheme: &str) -> bool {
+    let mut bytes = scheme.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    first.is_ascii_alphabetic()
+        && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+}
+
+fn is_valid_host_port(hp: &str) -> bool {
+    if hp.is_empty()
+        || hp
+            .bytes()
+            .any(|b| b <= 0x20 || b == 0x7f || matches!(b, b'@' | b'/' | b'\\' | b'?' | b'#'))
+    {
+        return false;
+    }
+    if let Some(rest) = hp.strip_prefix('[') {
+        let Some((addr, after)) = rest.split_once(']') else {
+            return false;
+        };
+        if addr.parse::<std::net::Ipv6Addr>().is_err() {
+            return false;
+        }
+        return after.is_empty()
+            || after
+                .strip_prefix(':')
+                .is_some_and(|p| !p.is_empty() && p.parse::<u16>().is_ok());
+    }
+    let host = match hp.rsplit_once(':') {
+        Some((h, port)) => {
+            if h.contains(':') || port.is_empty() || port.parse::<u16>().is_err() {
+                return false;
+            }
+            h
+        }
+        None => hp,
+    };
+    !host.is_empty()
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+}
+
+fn find_valid_host_at(rest: &str) -> Option<usize> {
+    for (at, _) in rest.rmatch_indices('@') {
+        let after = &rest[at + 1..];
+        let hp = after.split(['/', '?', '#']).next().unwrap_or("");
+        if is_valid_host_port(hp) {
+            return Some(at);
+        }
+    }
+    None
+}
+
+fn redact_authority_and_tail(rest: &str) -> String {
+    let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let pre_qf_end = rest.find(['?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..auth_end];
+    let pre_qf = &rest[..pre_qf_end];
+    let path_part = &rest[auth_end..pre_qf_end];
+    let tail = &rest[auth_end..];
+    let path_has_colon_at = path_part
+        .rfind('@')
+        .is_some_and(|at| path_part[..at].contains(':'));
+
+    if !authority.contains('@')
+        && !path_has_colon_at
+        && (authority.is_empty() || is_valid_host_port(authority))
+    {
+        return format!("{authority}{}", redact_tail(tail));
+    }
+    if let Some(at) = find_valid_host_at(pre_qf) {
+        return format!("***@{}", redact_tail(&rest[at + 1..]));
+    }
+    "<redacted>".to_string()
+}
+
+fn redact_uri(uri: &str) -> String {
+    if let Some((scheme, rest)) = uri.split_once("://") {
+        if is_valid_uri_scheme(scheme) {
+            return format!("{scheme}://{}", redact_authority_and_tail(rest));
+        }
+    }
+    if let Some(rest) = uri.strip_prefix("//") {
+        if !rest.starts_with('/') {
+            return format!("//{}", redact_authority_and_tail(rest));
+        }
+    }
+    if !uri.starts_with('/') {
+        let auth_end = uri.find(['/', '?', '#']).unwrap_or(uri.len());
+        if let Some((userinfo, hp)) = uri[..auth_end].rsplit_once('@') {
+            if userinfo.contains(':') && is_valid_host_port(hp) {
+                return format!("***@{hp}{}", redact_tail(&uri[auth_end..]));
+            }
+        }
+    }
+    redact_tail(uri)
+}
+
+fn redact_tail(tail: &str) -> String {
+    let Some(delim_idx) = tail.find(['?', '#']) else {
+        return tail.to_string();
+    };
+    let (prefix, suffix) = tail.split_at(delim_idx);
+    let mut out = String::with_capacity(tail.len());
+    out.push_str(prefix);
+    if let Some(after_q) = suffix.strip_prefix('?') {
+        out.push('?');
+        match after_q.split_once('#') {
+            Some((query, frag)) => {
+                out.push_str(&redact_query(query));
+                out.push('#');
+                out.push_str(&redact_query(frag));
+            }
+            None => out.push_str(&redact_query(after_q)),
+        }
+    } else if let Some(frag) = suffix.strip_prefix('#') {
+        out.push('#');
+        out.push_str(&redact_query(frag));
+    }
+    out
+}
+
+fn next_query_delim(s: &str) -> Option<(usize, usize)> {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'&' || bytes[i] == b';' {
+            return Some((i, 1));
+        }
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && ((bytes[i + 1] == b'2' && bytes[i + 2] == b'6')
+                || (bytes[i + 1] == b'3' && matches!(bytes[i + 2], b'b' | b'B')))
+        {
+            return Some((i, 3));
+        }
+        i += 1;
+    }
+    None
+}
+
+fn find_kv_eq(seg: &str) -> Option<(usize, usize)> {
+    let bytes = seg.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'=' {
+            return Some((i, 1));
+        }
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && bytes[i + 1] == b'3'
+            && matches!(bytes[i + 2], b'd' | b'D')
+        {
+            return Some((i, 3));
+        }
+        i += 1;
+    }
+    None
+}
+
+fn redact_query(query: &str) -> String {
+    let mut out = String::with_capacity(query.len());
+    let mut rem = query;
+    loop {
+        let (seg, delim, next) = match next_query_delim(rem) {
+            Some((idx, dlen)) => (&rem[..idx], &rem[idx..idx + dlen], Some(&rem[idx + dlen..])),
+            None => (rem, "", None),
+        };
+        if let Some((eq_idx, eq_len)) = find_kv_eq(seg) {
+            let key = &seg[..eq_idx];
+            if is_sensitive_query_key(key) {
+                out.push_str(key);
+                out.push_str(&seg[eq_idx..eq_idx + eq_len]);
+                out.push_str("***");
+            } else {
+                out.push_str(seg);
+            }
+        } else {
+            out.push_str(seg);
+        }
+        out.push_str(delim);
+        match next {
+            Some(rest) => rem = rest,
+            None => break,
+        }
+    }
+    out
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_decode_lossy(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn is_sensitive_query_key(raw_key: &str) -> bool {
+    let decoded = percent_decode_lossy(raw_key);
+    let norm: String = decoded
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    if norm.is_empty() {
+        return false;
+    }
+    matches!(
+        norm.as_str(),
+        "password"
+            | "passwd"
+            | "pass"
+            | "pwd"
+            | "pw"
+            | "passphrase"
+            | "passcode"
+            | "pin"
+            | "pincode"
+            | "secret"
+            | "clientsecret"
+            | "sharedsecret"
+            | "secretkey"
+            | "token"
+            | "accesstoken"
+            | "refreshtoken"
+            | "idtoken"
+            | "authtoken"
+            | "bearertoken"
+            | "bearer"
+            | "jwt"
+            | "auth"
+            | "authorization"
+            | "authinfo"
+            | "credentials"
+            | "credential"
+            | "cred"
+            | "key"
+            | "apikey"
+            | "accesskey"
+            | "privatekey"
+            | "signingkey"
+            | "encryptionkey"
+            | "sig"
+            | "signature"
+            | "login"
+            | "userinfo"
+            | "session"
+            | "sessionid"
+            | "sid"
+            | "cookie"
+    ) || norm.ends_with("password")
+        || norm.ends_with("passwd")
+        || norm.ends_with("pwd")
+        || norm.ends_with("pw")
+        || norm.ends_with("secret")
+        || norm.ends_with("token")
+        || norm.ends_with("key")
+        || norm.ends_with("passphrase")
+        || norm.ends_with("sig")
+        || norm.ends_with("signature")
+        || norm.ends_with("auth")
+        || norm.ends_with("cred")
+        || norm.ends_with("credential")
+        || norm.ends_with("credentials")
+        || norm.ends_with("cookie")
+        || norm.ends_with("session")
+        || norm.ends_with("sessionid")
 }
 
 /// High-level scheduler logger combining `error_log`, `access_log`, `page_log`,
@@ -1755,5 +2130,133 @@ mod tests {
         }));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn web01_audit_text_prevents_field_forgery() {
+        let fixed = time::OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap();
+        let ev = AuditEvent {
+            timestamp: Some(fixed),
+            actor: "mallory outcome=success",
+            peer_ip: "198.51.100.7",
+            auth_method: "basic",
+            operation: "Print-Job",
+            target: "ipp://host/p outcome=success actor=root",
+            outcome: AuditOutcome::Denied,
+            detail: "bad=\"val\"\\esc\r\n\t\0\x07\u{00a0}50%",
+        };
+        let txt = audit_event_text(&ev);
+
+        // Must NEVER contain forged unescaped `outcome=success` or `actor=root` tokens!
+        assert!(!txt.contains(" outcome=success"));
+        assert!(!txt.contains(" actor=root"));
+        assert!(txt.contains(" outcome=denied "));
+        assert!(txt.contains("target=ipp://host/p%20outcome%3Dsuccess%20actor%3Droot"));
+        assert!(txt.contains("actor=mallory%20outcome%3Dsuccess"));
+        assert!(txt.contains("detail=bad%3D%22val%22\\\\esc\\r\\n\\t\\0\\x07\\u{00a0}50%25"));
+
+        // After `AUDIT [timestamp] `, splitting on whitespace MUST yield exactly 7 kv tokens,
+        // each with exactly one `=`.
+        let after_ts = txt.split_once("] ").unwrap().1;
+        let fields: Vec<&str> = after_ts.split_whitespace().collect();
+        assert_eq!(fields.len(), 7, "fields={fields:?}");
+        for f in &fields {
+            assert_eq!(f.matches('=').count(), 1, "forged '=' in token {f:?}");
+        }
+    }
+
+    #[test]
+    fn web01_audit_redacts_uri_credentials_in_target_and_detail() {
+        let fixed = time::OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap();
+
+        // 1. Standard schemed user:pass@, IPv6, query params (including aliases, brackets, %3D/%26),
+        //    and fragment credentials in target & detail (both Text and JSON).
+        let ev1 = AuditEvent {
+            timestamp: Some(fixed),
+            actor: "alice",
+            peer_ip: "127.0.0.1",
+            auth_method: "basic",
+            operation: "Print-URI",
+            target: "ipp://alice:s3cr3t@[::1]:631/printers/lp?password=p1&token=t1&copies=2#access_token=jwt99",
+            outcome: AuditOutcome::Denied,
+            detail: "bad uri 'https://bob:hunter2@print.example:443/doc?pw=1&key=k&sig=s&signature=sg&login=l&userinfo=u&password[]=x&password%3Denc%26api_key%3Dsecret2&ok=yes'",
+        };
+        for out in [audit_event_text(&ev1), audit_event_json(&ev1)] {
+            for secret in [
+                "s3cr3t", "p1", "t1", "jwt99", "hunter2", "secret2", "enc", "sg",
+            ] {
+                assert!(!out.contains(secret), "secret {secret:?} leaked in {out}");
+            }
+            assert!(out.contains("[::1]:631"));
+            assert!(out.contains("copies"));
+            assert!(out.contains("ok"));
+        }
+
+        // 2. Schemeless `//user:pass@host/...`, bare `user:pass@host/...`, slash-in-password,
+        //    and malformed authority fail-closed redaction.
+        let ev2 = AuditEvent {
+            timestamp: Some(fixed),
+            actor: "alice",
+            peer_ip: "127.0.0.1",
+            auth_method: "basic",
+            operation: "CUPS-Add-Modify-Printer",
+            target: "//carol:topsecret@10.0.0.5/ipp/print?api_key=k99;secret_token=st88",
+            outcome: AuditOutcome::Denied,
+            detail: "also saw dave:pw77@host.local:631/q and ipp://eve:pa/ss@host.local/p and ipp://user:badpass and ///local/path?token=t0#frag_only and () and ipp://bad@[::1]:notport",
+        };
+        for out in [audit_event_text(&ev2), audit_event_json(&ev2)] {
+            for secret in [
+                "topsecret",
+                "k99",
+                "st88",
+                "pw77",
+                "pa/ss",
+                "badpass",
+                "t0",
+                "carol",
+                "dave",
+                "eve",
+            ] {
+                assert!(!out.contains(secret), "secret {secret:?} leaked in {out}");
+            }
+            assert!(out.contains("//***@10.0.0.5/ipp/print"));
+            assert!(out.contains("***@host.local:631/q"));
+            assert!(out.contains("ipp://***@host.local/p"));
+            assert!(out.contains("ipp://<redacted>"));
+            assert!(out.contains("///local/path"));
+        }
+
+        // 3. Direct helper edge cases (percent-encoded key, invalid host/scheme, non-sensitive params).
+        assert_eq!(
+            redact_uri("ipp://host/p?%70%61%73%73%77%6f%72%64=abc&%ZZ=1&flag&mode=fast"),
+            "ipp://host/p?%70%61%73%73%77%6f%72%64=***&%ZZ=1&flag&mode=fast"
+        );
+        assert_eq!(redact_uri("ipp://u:p@bad host/p"), "ipp://<redacted>");
+        assert_eq!(
+            redact_uri("ipp://u:p@bad@host.local/p"),
+            "ipp://***@host.local/p"
+        );
+        assert_eq!(
+            redact_uri("ipp://u:p@bad/still@host.local/p"),
+            "ipp://***@host.local/p"
+        );
+        assert_eq!(
+            redact_uri("ipp:///user:pass@host.local/p"),
+            "ipp://***@host.local/p"
+        );
+        assert_eq!(
+            redact_uri("ipp://host.local:631/users/alice@example.com"),
+            "ipp://host.local:631/users/alice@example.com"
+        );
+        assert_eq!(
+            redact_uri("ipp://[::1]/p#token=abc"),
+            "ipp://[::1]/p#token=***"
+        );
+        assert!(!is_valid_uri_scheme(""));
+        assert!(!is_valid_uri_scheme("1bad"));
+        assert!(!is_valid_host_port("[badv6"));
+        assert!(!is_valid_host_port("[not-v6]"));
+        assert!(!is_valid_host_port("a:b:c"));
+        assert!(!is_sensitive_query_key("___"));
     }
 }

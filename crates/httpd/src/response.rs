@@ -98,7 +98,9 @@ pub fn reason_phrase(code: u16) -> String {
 pub struct Response {
     /// Status code.
     pub status: StatusCode,
-    /// Response headers (`Content-Length` computed at emission if not set).
+    /// Response headers (`Content-Length` is always computed from `body.len()`
+    /// at emission; handler-supplied `Content-Length` and hop-by-hop framing
+    /// headers such as `Transfer-Encoding` are stripped).
     pub headers: Headers,
     /// Body bytes (empty for HEAD/304/1xx).
     pub body: Vec<u8>,
@@ -147,6 +149,12 @@ impl Response {
     /// emission (upstream only sends `Connection: close` when closing
     /// — HTTP/1.1 clients assume persistence).
     ///
+    /// Always computes `Content-Length` strictly from `self.body.len()` (omitted
+    /// on 1xx informational and 204 No Content responses per RFC 9112 §6.3) and
+    /// strips handler-supplied `Content-Length` and hop-by-hop framing headers
+    /// (`Transfer-Encoding`, `Keep-Alive`, `TE`, `Trailer`, `Proxy-Connection`)
+    /// to prevent HTTP response smuggling/splitting.
+    ///
     /// Defense-in-depth: skips any header whose name or value contains CR/LF/NUL.
     #[must_use]
     pub fn encode(&self, head_only: bool, keep_alive: bool) -> Vec<u8> {
@@ -159,14 +167,13 @@ impl Response {
             )
             .as_bytes(),
         );
-        let mut saw_len = false;
         let mut saw_conn = false;
         for (n, v) in self.headers.iter() {
             if !is_valid_header_name(n) || !is_valid_header_value(v) {
                 continue;
             }
-            if n.eq_ignore_ascii_case("content-length") {
-                saw_len = true;
+            if is_stripped_response_header(n) {
+                continue;
             }
             if n.eq_ignore_ascii_case("connection") {
                 saw_conn = true;
@@ -176,18 +183,34 @@ impl Response {
             out.extend_from_slice(v.as_bytes());
             out.extend_from_slice(b"\r\n");
         }
-        // RFC 9112 §6.3: omit Content-Length on 1xx informational responses.
-        let is_informational = (100..200).contains(&self.status.0);
-        if !saw_len && !is_informational {
+        // RFC 9112 §6.3: omit Content-Length and body on 1xx informational
+        // and 204 No Content responses; otherwise always compute from body.len().
+        let no_body_status =
+            (100..200).contains(&self.status.0) || self.status == StatusCode::NO_CONTENT;
+        if !no_body_status {
             out.extend_from_slice(format!("Content-Length: {}\r\n", self.body.len()).as_bytes());
         }
         if !saw_conn && !keep_alive {
             out.extend_from_slice(b"Connection: close\r\n");
         }
         out.extend_from_slice(b"\r\n");
-        if !head_only && !is_informational {
+        if !head_only && !no_body_status {
             out.extend_from_slice(&self.body);
         }
         out
     }
+}
+
+/// Hop-by-hop / framing headers stripped from handler-supplied response headers
+/// so `Response::encode` is the sole authority over wire framing (HTTP-06).
+///
+/// Preserves `Connection` and `Upgrade` because handlers legitimately emit
+/// `Connection: close` and RFC 2817 `Connection: Upgrade` / `Upgrade: TLS/1.2`.
+fn is_stripped_response_header(name: &str) -> bool {
+    name.eq_ignore_ascii_case("content-length")
+        || name.eq_ignore_ascii_case("transfer-encoding")
+        || name.eq_ignore_ascii_case("keep-alive")
+        || name.eq_ignore_ascii_case("te")
+        || name.eq_ignore_ascii_case("trailer")
+        || name.eq_ignore_ascii_case("proxy-connection")
 }

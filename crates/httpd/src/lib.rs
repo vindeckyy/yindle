@@ -23,8 +23,10 @@ pub use headers::{is_valid_header_name, is_valid_header_value, HeaderError, Head
 pub use request::{Body, HttpVersion, Method, Request, SpooledBody};
 pub use response::{reason_phrase, Response, StatusCode};
 pub use server::{
-    read_body, serve_connection, serve_connection_with_config, validate_host, ConnectionOutcome,
-    HostValidator, PrefixedStream, ServeError, ServerConfig, ServerOptions,
+    read_body, serve_connection, serve_connection_with_config, serve_connection_with_precheck,
+    validate_host, BodyPolicy, ConnectionOutcome, HostValidator, PrecheckDecision, PrefixedStream,
+    ServeError, ServerConfig, ServerOptions, DEFAULT_BODY_IDLE_TIMEOUT, DEFAULT_BODY_TIMEOUT,
+    DEFAULT_HEADER_TIMEOUT, DEFAULT_KEEP_ALIVE_TIMEOUT, DEFAULT_WRITE_TIMEOUT,
 };
 
 /// Maximum request line + header block size (32 KiB).

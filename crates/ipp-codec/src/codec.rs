@@ -23,15 +23,17 @@ pub const MAX_VALUE_LEN: usize = 32767;
 /// Maximum collection nesting depth, matching `ipp_read_io`.
 pub const MAX_COLLECTION_DEPTH: usize = 10;
 /// Default hard cap on delimiter groups in a single decoded message.
-pub const MAX_GROUPS: usize = 4096;
+pub const MAX_GROUPS: usize = 256;
 /// Default hard cap on total attributes (including separators and collection members).
-pub const MAX_ATTRIBUTES: usize = 16_384;
+pub const MAX_ATTRIBUTES: usize = 4096;
 /// Default hard cap on total values across all attributes in a single message.
-pub const MAX_VALUES: usize = 65_536;
-/// Default hard cap on individual decoded string/octet-string lengths.
-pub const MAX_STRING_LEN: usize = MAX_VALUE_LEN;
-/// Default hard cap on cumulative decoded string/byte value payload (8 MiB).
-pub const MAX_TOTAL_VALUE_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_VALUES: usize = 8192;
+/// Default hard cap on values (`1setOf`) in any single attribute or collection member.
+pub const MAX_VALUES_PER_ATTRIBUTE: usize = 1024;
+/// Default hard cap on individual decoded string/octet-string lengths (4 KiB).
+pub const MAX_STRING_LEN: usize = 4096;
+/// Default hard cap on cumulative decoded string/byte value payload (1 MiB).
+pub const MAX_TOTAL_VALUE_BYTES: usize = 1024 * 1024;
 
 /// Safety limits applied while decoding an IPP message to bound CPU and memory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,6 +44,8 @@ pub struct DecodeLimits {
     pub max_attributes: usize,
     /// Maximum total values across all attributes.
     pub max_values: usize,
+    /// Maximum number of values in any single attribute or collection member.
+    pub max_values_per_attribute: usize,
     /// Maximum length of any single string/octet-string value (clamped to [`MAX_VALUE_LEN`]).
     pub max_string_len: usize,
     /// Maximum cumulative bytes across all decoded string/octet-string values.
@@ -56,6 +60,7 @@ impl Default for DecodeLimits {
             max_groups: MAX_GROUPS,
             max_attributes: MAX_ATTRIBUTES,
             max_values: MAX_VALUES,
+            max_values_per_attribute: MAX_VALUES_PER_ATTRIBUTE,
             max_string_len: MAX_STRING_LEN,
             max_total_value_bytes: MAX_TOTAL_VALUE_BYTES,
             max_collection_depth: MAX_COLLECTION_DEPTH,
@@ -69,10 +74,11 @@ impl DecodeLimits {
     pub const fn strict() -> Self {
         Self {
             max_groups: 64,
-            max_attributes: 4096,
-            max_values: 16_384,
-            max_string_len: 4096,
-            max_total_value_bytes: 2 * 1024 * 1024,
+            max_attributes: 1024,
+            max_values: 2048,
+            max_values_per_attribute: 256,
+            max_string_len: 1024,
+            max_total_value_bytes: 256 * 1024,
             max_collection_depth: MAX_COLLECTION_DEPTH,
         }
     }
@@ -136,19 +142,34 @@ pub fn encode(msg: &IppMessage) -> Result<Vec<u8>, CodecError> {
     out.push(msg.version.1);
     out.extend_from_slice(&msg.code.to_be_bytes());
     out.extend_from_slice(&msg.request_id.to_be_bytes());
+    let mut emitted_any_group = false;
     for group in &msg.groups {
-        encode_group(group, &mut out)?;
+        if !tags::is_group_tag(group.tag) {
+            return Err(CodecError::Encode(format!(
+                "invalid group tag 0x{:02x}",
+                group.tag
+            )));
+        }
+        if group.tag == tags::OPERATION && emitted_any_group {
+            return Err(CodecError::Encode(
+                "duplicate or misplaced operation-attributes group".into(),
+            ));
+        }
+        if encode_group(group, &mut out)? {
+            emitted_any_group = true;
+        }
     }
     out.push(tags::END);
     out.extend_from_slice(&msg.document);
     Ok(out)
 }
 
-fn encode_group(group: &Group, out: &mut Vec<u8>) -> Result<(), CodecError> {
+fn encode_group(group: &Group, out: &mut Vec<u8>) -> Result<bool, CodecError> {
     let mut started = false;
     for attr in &group.attributes {
         if attr.is_separator() {
             out.push(group.tag);
+            started = true;
             continue;
         }
         if !started {
@@ -156,6 +177,20 @@ fn encode_group(group: &Group, out: &mut Vec<u8>) -> Result<(), CodecError> {
             started = true;
         }
         encode_attribute(attr, out)?;
+    }
+    Ok(started)
+}
+
+fn validate_encodable_value_tag(tag: u8) -> Result<(), CodecError> {
+    if tag == tags::ZERO
+        || tag == tags::END
+        || tag == tags::MEMBERNAME
+        || tag == tags::END_COLLECTION
+        || tags::is_group_tag(tag)
+    {
+        return Err(CodecError::Encode(format!(
+            "framing tag 0x{tag:02x} cannot be encoded as a value tag"
+        )));
     }
     Ok(())
 }
@@ -165,6 +200,7 @@ fn encode_attribute(attr: &Attribute, out: &mut Vec<u8>) -> Result<(), CodecErro
         // First value carries the attribute name; the rest are appended
         // with a zero-length name (RFC 8010 §3.1.5).
         let wire_tag = if i == 0 { attr.tag } else { value.tag() };
+        validate_encodable_value_tag(wire_tag)?;
         out.push(wire_tag);
         if i == 0 {
             push_u16_name(&attr.name, out)?;
@@ -238,8 +274,14 @@ fn encode_value(value: &Value, out: &mut Vec<u8>) -> Result<(), CodecError> {
         | Value::UriScheme(t)
         | Value::Charset(t)
         | Value::NaturalLanguage(t)
-        | Value::MimeMediaType(t)
-        | Value::MemberName(t) => push_u16_data(&t.0, out)?,
+        | Value::MimeMediaType(t) => push_u16_data(&t.0, out)?,
+        // IPP-03: `Value::MemberName` is a decode-only framing token and must
+        // never be encoded directly outside `encode_members`.
+        Value::MemberName(_) => {
+            return Err(CodecError::Encode(
+                "memberAttrName cannot be encoded directly as a value".into(),
+            ));
+        }
         Value::UnknownValue { data, .. } => push_u16_data(data, out)?,
     }
     Ok(())
@@ -247,12 +289,19 @@ fn encode_value(value: &Value, out: &mut Vec<u8>) -> Result<(), CodecError> {
 
 fn encode_members(members: &[Attribute], out: &mut Vec<u8>) -> Result<(), CodecError> {
     for member in members {
+        // IPP-03: validate collection member names with the same RFC 8011 keyword
+        // check the decoder enforces.
+        if !is_valid_keyword(&member.name.0) {
+            return Err(CodecError::Encode("invalid collection member name".into()));
+        }
         // memberAttrName: tag, empty name, value = member name.
         out.push(tags::MEMBERNAME);
         out.extend_from_slice(&[0, 0]);
         push_u16_data(&member.name.0, out)?;
         for value in &member.values {
-            out.push(value.tag());
+            let vtag = value.tag();
+            validate_encodable_value_tag(vtag)?;
+            out.push(vtag);
             out.extend_from_slice(&[0, 0]);
             encode_value(value, out)?;
         }
@@ -263,14 +312,14 @@ fn encode_members(members: &[Attribute], out: &mut Vec<u8>) -> Result<(), CodecE
 }
 
 fn push_u16_name(name: &Text, out: &mut Vec<u8>) -> Result<(), CodecError> {
-    if name.0.len() > MAX_NAME_LEN {
+    // IPP-03: reject invalid attribute names on encode that the decoder rejects.
+    if !is_valid_keyword(&name.0) {
         return Err(CodecError::Encode(format!(
-            "attribute name too long: {}",
+            "invalid attribute name (len={})",
             name.0.len()
         )));
     }
-    let len =
-        u16::try_from(name.0.len()).map_err(|_| CodecError::Encode("name too long".into()))?;
+    let len = u16::from(u8::try_from(name.0.len()).expect("valid IPP keyword is <= 255 bytes"));
     out.extend_from_slice(&len.to_be_bytes());
     out.extend_from_slice(&name.0);
     Ok(())
@@ -461,6 +510,11 @@ impl<'a> Decoder<'a> {
             if tag == tags::MEMBERNAME || tag == tags::END_COLLECTION {
                 // Neither is legal at message level.
                 if tag == tags::END_COLLECTION {
+                    // IPP-01: reject non-zero name length on message-level endCollection
+                    // so unconsumed name bytes cannot leak into document data.
+                    if namelen != 0 {
+                        return Err(CodecError::InvalidName { at });
+                    }
                     // Mirrors ipp_read_io: an endCollection at top level
                     // must have a zero value and ends the message.
                     let vlen = usize::from(self.u16()?);
@@ -562,6 +616,14 @@ impl<'a> Decoder<'a> {
             attr.tag = tag;
         }
 
+        // IPP-02: bound per-attribute `1setOf` cardinality independently of message total.
+        if attr.values.len() >= self.limits.max_values_per_attribute {
+            return Err(CodecError::LimitExceeded {
+                kind: "values per attribute",
+                limit: self.limits.max_values_per_attribute,
+                at,
+            });
+        }
         self.count_value(at)?;
         let value = self.value(attr, tag, at, depth)?;
         attr.values.push(value);

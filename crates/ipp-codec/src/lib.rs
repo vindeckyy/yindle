@@ -36,7 +36,8 @@ pub mod tags;
 
 pub use codec::{
     decode, decode_with_limits, encode, DecodeLimits, MAX_ATTRIBUTES, MAX_COLLECTION_DEPTH,
-    MAX_GROUPS, MAX_NAME_LEN, MAX_STRING_LEN, MAX_TOTAL_VALUE_BYTES, MAX_VALUES, MAX_VALUE_LEN,
+    MAX_GROUPS, MAX_NAME_LEN, MAX_STRING_LEN, MAX_TOTAL_VALUE_BYTES, MAX_VALUES,
+    MAX_VALUES_PER_ATTRIBUTE, MAX_VALUE_LEN,
 };
 pub use error::CodecError;
 pub use model::{Attribute, Group, IppMessage, Text, Value};
@@ -824,13 +825,13 @@ mod tests {
         assert_eq!(Value::Keyword("k".into()).tag(), tags::KEYWORD);
         assert_eq!(Value::Uri("u".into()).tag(), tags::URI);
 
-        // Encode MemberName directly as an attribute value to verify encode arm.
+        // IPP-03: Encoding MemberName directly as a top-level attribute value is rejected.
         let mut m2 = IppMessage::new(ops::status::OK);
         m2.push(
             tags::JOB,
             op_attr("mn", tags::MEMBERNAME, vec![Value::MemberName("x".into())]),
         );
-        assert!(encode(&m2).is_ok());
+        assert!(encode(&m2).is_err());
     }
 
     #[test]
@@ -1617,6 +1618,260 @@ mod tests {
             .chain([0xffff])
         {
             assert_ne!(ops::status::name(code), "");
+        }
+    }
+
+    #[test]
+    fn ipp01_top_level_end_collection_nonzero_namelen_rejected() {
+        // Previously, a top-level END_COLLECTION with namelen != 0 read vlen from
+        // the first two name bytes (e.g. 0x00, 0x00) and left the remaining name
+        // bytes unconsumed as document data!
+        let smuggled = vec![
+            2,
+            0,
+            0,
+            0x02, // Print-Job
+            0,
+            0,
+            0,
+            1,
+            tags::OPERATION,
+            tags::END_COLLECTION,
+            0,
+            6, // non-zero namelen!
+            0,
+            0, // previously mistaken for vlen == 0!
+            b'%',
+            b'P',
+            b'D',
+            b'F',
+            0,
+            0,
+        ];
+        assert!(matches!(
+            decode(&smuggled),
+            Err(CodecError::InvalidName { .. })
+        ));
+    }
+
+    #[test]
+    fn ipp02_tightened_defaults_and_per_attribute_value_cap() {
+        let def = DecodeLimits::default();
+        let strict = DecodeLimits::strict();
+        assert_eq!(def.max_groups, 256);
+        assert_eq!(def.max_attributes, 4096);
+        assert_eq!(def.max_values, 8192);
+        assert_eq!(def.max_values_per_attribute, 1024);
+        assert_eq!(def.max_string_len, 4096);
+        assert_eq!(def.max_total_value_bytes, 1024 * 1024);
+        assert!(strict.max_groups < def.max_groups);
+        assert!(strict.max_attributes < def.max_attributes);
+        assert!(strict.max_values < def.max_values);
+        assert!(strict.max_values_per_attribute < def.max_values_per_attribute);
+        assert!(strict.max_string_len < def.max_string_len);
+        assert!(strict.max_total_value_bytes < def.max_total_value_bytes);
+
+        // Per-attribute value cap rejects 4 values on one attribute when cap is 3,
+        // while allowing 4 total values split across 2 attributes (2 each).
+        let mut one_attr = IppMessage::new(ops::op::GET_PRINTER_ATTRIBUTES);
+        one_attr.push(
+            tags::OPERATION,
+            op_attr(
+                "requested-attributes",
+                tags::KEYWORD,
+                (0..4)
+                    .map(|i| Value::Keyword(format!("k{i}").into()))
+                    .collect(),
+            ),
+        );
+        let one_bytes = encode(&one_attr).unwrap();
+        let per_attr_lim = DecodeLimits {
+            max_values_per_attribute: 3,
+            max_values: 100,
+            ..DecodeLimits::default()
+        };
+        assert!(matches!(
+            decode_with_limits(&one_bytes, &per_attr_lim),
+            Err(CodecError::LimitExceeded {
+                kind: "values per attribute",
+                limit: 3,
+                ..
+            })
+        ));
+
+        let mut two_attrs = IppMessage::new(ops::op::GET_PRINTER_ATTRIBUTES);
+        two_attrs.push(
+            tags::OPERATION,
+            op_attr(
+                "a",
+                tags::INTEGER,
+                vec![Value::Integer(1), Value::Integer(2)],
+            ),
+        );
+        two_attrs.push(
+            tags::OPERATION,
+            op_attr(
+                "b",
+                tags::INTEGER,
+                vec![Value::Integer(3), Value::Integer(4)],
+            ),
+        );
+        let two_bytes = encode(&two_attrs).unwrap();
+        assert!(decode_with_limits(&two_bytes, &per_attr_lim).is_ok());
+
+        // Collection member values also respect max_values_per_attribute.
+        let mut col_msg = IppMessage::new(ops::op::PRINT_JOB);
+        col_msg.push(
+            tags::JOB,
+            op_attr(
+                "col",
+                tags::BEGIN_COLLECTION,
+                vec![Value::Collection(vec![op_attr(
+                    "vals",
+                    tags::INTEGER,
+                    vec![
+                        Value::Integer(1),
+                        Value::Integer(2),
+                        Value::Integer(3),
+                        Value::Integer(4),
+                    ],
+                )])],
+            ),
+        );
+        let col_bytes = encode(&col_msg).unwrap();
+        assert!(matches!(
+            decode_with_limits(&col_bytes, &per_attr_lim),
+            Err(CodecError::LimitExceeded {
+                kind: "values per attribute",
+                limit: 3,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn ipp02_default_decode_rejects_oversized_setof_and_string() {
+        // Default decode rejects > MAX_VALUES_PER_ATTRIBUTE values on a single attribute
+        // and rejects strings > MAX_STRING_LEN (4096).
+        let mut huge_attr = IppMessage::new(ops::op::GET_PRINTER_ATTRIBUTES);
+        huge_attr.push(
+            tags::OPERATION,
+            op_attr(
+                "job-state-reasons",
+                tags::KEYWORD,
+                (0..=MAX_VALUES_PER_ATTRIBUTE)
+                    .map(|_| Value::Keyword("none".into()))
+                    .collect(),
+            ),
+        );
+        let huge_bytes = encode(&huge_attr).unwrap();
+        assert!(matches!(
+            decode(&huge_bytes),
+            Err(CodecError::LimitExceeded {
+                kind: "values per attribute",
+                ..
+            })
+        ));
+
+        let mut long_str = IppMessage::new(ops::op::GET_PRINTER_ATTRIBUTES);
+        long_str.push(
+            tags::OPERATION,
+            op_attr(
+                "job-name",
+                tags::TEXT,
+                vec![Value::Text(Text(vec![b'a'; MAX_STRING_LEN + 1]))],
+            ),
+        );
+        let long_str_bytes = encode(&long_str).unwrap();
+        assert!(matches!(
+            decode(&long_str_bytes),
+            Err(CodecError::LengthOverflow { field: "value", .. })
+        ));
+    }
+
+    #[test]
+    fn ipp03_encoder_rejects_invalid_names_membername_and_bad_tags() {
+        // 1. Invalid top-level attribute names (empty, space, >255 bytes).
+        for bad_name in [String::new(), "bad name".to_string(), "a".repeat(256)] {
+            let mut m = IppMessage::new(ops::status::OK);
+            m.push(
+                tags::JOB,
+                op_attr(&bad_name, tags::INTEGER, vec![Value::Integer(1)]),
+            );
+            assert!(
+                encode(&m).is_err(),
+                "expected encode error for name {bad_name:?}"
+            );
+        }
+
+        // 2. Invalid collection member name.
+        let mut bad_mem = IppMessage::new(ops::status::OK);
+        bad_mem.push(
+            tags::JOB,
+            op_attr(
+                "col",
+                tags::BEGIN_COLLECTION,
+                vec![Value::Collection(vec![op_attr(
+                    "bad member",
+                    tags::INTEGER,
+                    vec![Value::Integer(1)],
+                )])],
+            ),
+        );
+        assert!(encode(&bad_mem).is_err());
+
+        // 3. Value::MemberName rejected even when disguised under a valid attribute tag,
+        //    and also rejected inside a collection member's values.
+        let mut disguised = IppMessage::new(ops::status::OK);
+        disguised.push(
+            tags::JOB,
+            op_attr(
+                "ok-name",
+                tags::KEYWORD,
+                vec![Value::MemberName("x".into())],
+            ),
+        );
+        assert!(encode(&disguised).is_err());
+
+        let mut mem_in_col = IppMessage::new(ops::status::OK);
+        mem_in_col.push(
+            tags::JOB,
+            op_attr(
+                "col",
+                tags::BEGIN_COLLECTION,
+                vec![Value::Collection(vec![op_attr(
+                    "m",
+                    tags::KEYWORD,
+                    vec![Value::MemberName("x".into())],
+                )])],
+            ),
+        );
+        assert!(encode(&mem_in_col).is_err());
+
+        // 4. Invalid group tag and duplicate operation group rejected on encode.
+        let mut bad_grp = IppMessage::new(ops::status::OK);
+        bad_grp.groups.push(Group::new(tags::ZERO));
+        assert!(encode(&bad_grp).is_err());
+
+        let mut dup_op = IppMessage::new(ops::status::OK);
+        dup_op.push(
+            tags::OPERATION,
+            op_attr("a", tags::INTEGER, vec![Value::Integer(1)]),
+        );
+        dup_op
+            .new_group_mut(tags::OPERATION)
+            .attributes
+            .push(op_attr("b", tags::INTEGER, vec![Value::Integer(2)]));
+        assert!(encode(&dup_op).is_err());
+
+        // 5. Framing tags rejected as attribute value tags.
+        for bad_tag in [tags::ZERO, tags::END, tags::END_COLLECTION, tags::OPERATION] {
+            let mut m = IppMessage::new(ops::status::OK);
+            m.push(tags::JOB, op_attr("a", bad_tag, vec![Value::Integer(1)]));
+            assert!(
+                encode(&m).is_err(),
+                "expected error for tag 0x{bad_tag:02x}"
+            );
         }
     }
 }
