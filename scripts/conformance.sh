@@ -33,7 +33,14 @@ bootstrap() {
         cp "target/debug/$b" "$PWROOT/bin/backend/$b" 2>/dev/null || true
     done
     # File-level directives (paths/binaries/spool) live in cups-files.conf —
-    # they populate `cfg.files`, not `cfg`.
+    # they populate `cfg.files`, not `cfg`. Under LEG-04, `FileDevice Yes`
+    # restricts targets to `/dev/tty*`, so allowlist the scratch test prefix
+    # (`^/tmp/` covers both `$PWROOT/out/print.out` and upstream `4.2`'s
+    # `file:/tmp/Test{1,2}`).
+    local file_device_rule="^$PWROOT/out/"
+    case "$PWROOT" in
+        /tmp/*) file_device_rule="^/tmp/" ;;
+    esac
     cat > "$PWROOT/etc/cups-files.conf" <<EOF
 ServerRoot $PWROOT/etc
 StateDir $PWROOT/etc
@@ -46,7 +53,7 @@ TempDir $PWROOT/tmp
 ErrorLog $PWROOT/logs/error_log
 AccessLog $PWROOT/logs/access_log
 PageLog $PWROOT/logs/page_log
-FileDevice Yes
+FileDevice $file_device_rule
 SystemGroup lpadmin
 EOF
     cat > "$PWROOT/etc/cupsd.conf" <<EOF
@@ -93,25 +100,32 @@ EOF
         || printf 'text/plain\tapplication/vnd.cups-raw\t50\t-\napplication/pdf\tapplication/vnd.cups-raw\t50\t-\n' > "$PWROOT/mime/mime.convs"
     # .drv driver database (copied from the upstream test corpus if present).
     cp "$IPPTESTS"/*.drv "$PWROOT/drv/" 2>/dev/null || true
-    ( cd "$PWROOT" && ./cupsd -c etc/cupsd.conf -f > logs/stdout.log 2>&1 & echo $! > "$PIDFILE" )
+    ( cd "$PWROOT" && exec ./cupsd -c "$PWROOT/etc/cupsd.conf" -f > logs/stdout.log 2>&1 </dev/null ) &
+    echo $! > "$PIDFILE"
     sleep 2
     echo "daemon pid $(cat "$PIDFILE") on :$PWPORT"
 }
 
 stop() {
-    [ -f "$PIDFILE" ] && kill "$(cat "$PIDFILE")" 2>/dev/null || true
+    local saved_pid=""
+    if [ -f "$PIDFILE" ]; then
+        saved_pid="$(cat "$PIDFILE" 2>/dev/null || true)"
+        [ -n "$saved_pid" ] && kill "$saved_pid" 2>/dev/null || true
+    fi
     # Kill whatever actually holds the port (stale/orphaned daemons), so a
     # fresh start never loses the bind.
     for pid in $(ss -tlnpH "sport = :$PWPORT" 2>/dev/null | grep -oE 'pid=[0-9]+' | cut -d= -f2 | sort -u); do
         kill "$pid" 2>/dev/null || true
     done
-    # Kill every cupsd running from this root — daemons launched with cwd
-    # PWROOT are identified by /proc/<pid>/cwd (still resolvable, marked
-    # "deleted", after rm -rf). Orphans otherwise keep holding the unix
-    # socket and shadow fresh daemons on the same path.
-    for pid in /proc/[0-9]*/cwd; do
-        pid="${pid%/cwd}"
+    # Kill every cupsd running for this PWROOT — match /proc/<pid>/cmdline
+    # (readable even under PR_SET_DUMPABLE=0) as well as /proc/<pid>/cwd.
+    for pid in /proc/[0-9]*/cmdline; do
+        pid="${pid%/cmdline}"
         pid="${pid#/proc/}"
+        if { tr '\0' ' ' < "/proc/$pid/cmdline"; } 2>/dev/null | grep -Fq "$PWROOT/etc/cupsd.conf"; then
+            kill "$pid" 2>/dev/null || true
+            continue
+        fi
         [ "$(readlink "/proc/$pid/cwd" 2>/dev/null)" = "$PWROOT" ] || \
         [ "$(readlink "/proc/$pid/cwd" 2>/dev/null)" = "$PWROOT (deleted)" ] || continue
         case "$(readlink "/proc/$pid/exe" 2>/dev/null)" in
@@ -121,20 +135,21 @@ stop() {
     rm -f "$PWROOT/run/cups.sock"
     sleep 1
     # Wait for the old daemon to finish its graceful shutdown: on SIGTERM
-    # it flushes printers/subscriptions state to disk, so purging files
-    # (or recreating the root) before it exits lets the dying daemon
-    # resurrect them — notably subscriptions.conf, which a plain restart
-    # would otherwise reload and trip 4.4's MaxSubscriptions check.
+    # it flushes printers/subscriptions state to disk and releases cupsd.lock,
+    # so purging files (or restarting) before it exits lets the dying daemon
+    # resurrect them or collide on the exclusive daemon lock.
     for _ in $(seq 1 20); do
         alive=0
-        for pid in /proc/[0-9]*/cwd; do
-            pid="${pid%/cwd}"
+        if [ -n "$saved_pid" ] && kill -0 "$saved_pid" 2>/dev/null; then
+            alive=1
+        fi
+        for pid in /proc/[0-9]*/cmdline; do
+            pid="${pid%/cmdline}"
             pid="${pid#/proc/}"
-            case "$(readlink "/proc/$pid/exe" 2>/dev/null)" in
-                *cupsd*)
-                    [ "$(readlink "/proc/$pid/cwd" 2>/dev/null)" = "$PWROOT" ] && alive=1
-                    ;;
-            esac
+            if { tr '\0' ' ' < "/proc/$pid/cmdline"; } 2>/dev/null | grep -Fq "$PWROOT/etc/cupsd.conf"; then
+                alive=1
+                break
+            fi
         done
         [ "$alive" -eq 0 ] && break
         sleep 0.5
@@ -155,7 +170,8 @@ restart() {
     rm -f "$PWROOT/etc/subscriptions.conf"
     cargo build --bin cupsd
     cp target/debug/cupsd "$PWROOT/cupsd"
-    ( cd "$PWROOT" && setsid ./cupsd -c etc/cupsd.conf -f > logs/stdout.log 2>&1 </dev/null & )
+    ( cd "$PWROOT" && exec ./cupsd -c "$PWROOT/etc/cupsd.conf" -f > logs/stdout.log 2>&1 </dev/null ) &
+    echo $! > "$PIDFILE"
     sleep 2
     echo "daemon restarted on :$PWPORT"
 }

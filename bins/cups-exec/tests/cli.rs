@@ -108,12 +108,15 @@ umask
         "expected RLIMIT_NPROC <= 64, got {nproc_val}"
     );
 
-    // 1b. Direct ELF binary execution via `execveat(AT_EMPTY_PATH)` under `strict` (SBX-04).
-    // Resolve symlinks (e.g. Ubuntu rust-coreutils `/usr/bin/id -> ../lib/cargo/...`) so we
-    // test a real regular ELF binary directly.
-    let elf_bin = fs::canonicalize("/usr/bin/id")
-        .or_else(|_| fs::canonicalize("/bin/true"))
-        .expect("canonical ELF binary");
+    // 1b. Direct native ELF binary execution via `execveat(AT_EMPTY_PATH)` under `strict` (SBX-04).
+    // Verify the resolved binary actually begins with the ELF magic header (`\x7fELF`) so
+    // distributions where `/usr/bin/id` is a multicall/shebang wrapper (e.g. Ubuntu 25.10+
+    // uutils-coreutils) still exercise the direct ELF `execveat` path cleanly.
+    let elf_bin = ["/bin/sh", "/usr/bin/dash", "/usr/bin/bash"]
+        .into_iter()
+        .filter_map(|p| fs::canonicalize(p).ok())
+        .find(|p| fs::read(p).is_ok_and(|b| b.starts_with(b"\x7fELF")))
+        .expect("canonical native ELF shell binary");
     let elf_out = Command::new(bin)
         .args([
             "strict",
@@ -121,8 +124,9 @@ umask
             "-",
             "0",
             elf_bin.to_str().expect("elf str"),
-            "id",
-            "-u",
+            "sh",
+            "-c",
+            "printf elf-ok",
         ])
         .env("TMPDIR", &dir)
         .output()
@@ -132,6 +136,7 @@ umask
         "cups-exec ELF execveat failed: {}",
         String::from_utf8_lossy(&elf_out.stderr)
     );
+    assert_eq!(elf_out.stdout, b"elf-ok");
 
     // 2. When the kernel supports Landlock, verify reading a file outside allowed
     //    Landlock paths is actually blocked (`EACCES`).

@@ -710,7 +710,9 @@ pub fn parse_dnssd_uri(device_uri: &str) -> Option<ParsedDnssdUri> {
             if k.eq_ignore_ascii_case("uuid") && !v.is_empty() {
                 let decoded = percent_decode(v);
                 let trimmed = decoded.trim();
-                let clean = strip_prefix_ignore_ascii_case(trimmed, "urn:uuid:").unwrap_or(trimmed);
+                let clean = strip_prefix_ignore_ascii_case(trimmed, "urn:uuid:")
+                    .unwrap_or(trimmed)
+                    .trim();
                 (!clean.is_empty()).then(|| clean.to_string())
             } else {
                 None
@@ -767,8 +769,9 @@ pub fn service_matches(parsed: &ParsedDnssdUri, fullname: &str, txt_uuid: Option
             return false;
         };
         let actual_trimmed = actual.trim();
-        let actual =
-            strip_prefix_ignore_ascii_case(actual_trimmed, "urn:uuid:").unwrap_or(actual_trimmed);
+        let actual = strip_prefix_ignore_ascii_case(actual_trimmed, "urn:uuid:")
+            .unwrap_or(actual_trimmed)
+            .trim();
         if !actual.eq_ignore_ascii_case(expected_uuid) {
             return false;
         }
@@ -1110,6 +1113,24 @@ mod tests {
         let simple = parse_dnssd_uri("DNSSD://Printer%201._ipp._tcp.local/?uuid=abcd").unwrap();
         assert_eq!(simple.instance, "Printer 1");
         assert!(!simple.secure);
+
+        // Regression (fuzz crash-89b6124b): whitespace after `urn:uuid:` must be trimmed
+        // identically in both `parse_dnssd_uri` and `service_matches` (and whitespace-only -> None).
+        let spaced =
+            parse_dnssd_uri("dnssd://HP._ipps._tcp/?uuid=urn:uuid:%201111-2222%20").unwrap();
+        assert_eq!(spaced.uuid.as_deref(), Some("1111-2222"));
+        assert!(service_matches(
+            &spaced,
+            "HP._ipps._tcp.local.",
+            Some("1111-2222")
+        ));
+        assert!(service_matches(
+            &spaced,
+            "HP._ipps._tcp.local.",
+            Some("urn:uuid: 1111-2222 ")
+        ));
+        let empty_urn = parse_dnssd_uri("dnssd://HP._ipps._tcp/?uuid=urn:uuid:%20%20").unwrap();
+        assert_eq!(empty_urn.uuid, None);
         assert_eq!(simple.resource_path, None);
         assert_eq!(simple.uuid.as_deref(), Some("abcd"));
 
