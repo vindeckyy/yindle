@@ -18,10 +18,11 @@ use crate::common::send_status;
 use crate::ctx::{Ctx, DispatchOutcome};
 use crate::dispatch::{attr_int, attr_text, dest_name, int_attr};
 use crate::ppd::{
-    atomic_write_ppd, patch_ppd_cups_attrs, read_file_nofollow_bounded, resolve_safe_file_ppd,
-    validate_driverd_ppd_name, validate_ppd_bytes, PpdLookupError, MAX_PPD_BYTES,
+    atomic_write_ppd, file_ppd_queue_candidate, patch_ppd_cups_attrs, read_file_nofollow_bounded,
+    resolve_safe_file_ppd, validate_driverd_ppd_name, validate_ppd_bytes, PpdLookupError,
+    MAX_PPD_BYTES,
 };
-use crate::security::{authorize_op, validate_device_uri_for_ctx};
+use crate::security::{authorize_op, enforce_printer_user_allowed, validate_device_uri_for_ctx};
 
 /// Maximum stdout accepted from `cups-deviced` / `cups-driverd` (16 MiB).
 const MAX_HELPER_STDOUT: usize = 16 * 1024 * 1024;
@@ -404,7 +405,7 @@ pub fn add_modify_printer(
     };
 
     if let Some(uri) = explicit_device_uri {
-        p.device_uri = uri;
+        p.set_device_uri(uri);
     }
     if let Err((code, msg)) = apply_common_dest_attrs(&mut p, req) {
         send_status(&mut outcome.response, code, msg);
@@ -1095,7 +1096,7 @@ pub fn set_printer_attributes(
     }
 
     let mut registry = ctx.reg_write();
-    let Some(p) = registry.printers.get_mut(&name) else {
+    let Some(existing) = registry.printers.get(&name) else {
         send_status(
             &mut outcome.response,
             status::ERROR_NOT_FOUND,
@@ -1103,16 +1104,20 @@ pub fn set_printer_attributes(
         );
         return;
     };
+    // Mutate and validate a clone first so a later validation error never
+    // leaves partial mutations (`device-uri`, metadata) in the live registry (`PO-06`).
+    let mut candidate = existing.clone();
     if let Some(uri) = explicit_device_uri {
-        p.device_uri = uri;
+        candidate.set_device_uri(uri);
     }
-    if let Err((code, msg)) = apply_common_dest_attrs(p, req) {
+    if let Err((code, msg)) = apply_common_dest_attrs(&mut candidate, req) {
         send_status(&mut outcome.response, code, msg);
         return;
     }
-    let is_class = p.is_class();
-    let shared = p.shared;
-    let saved_p = p.clone();
+    let is_class = candidate.is_class();
+    let shared = candidate.shared;
+    let saved_p = candidate.clone();
+    registry.printers.insert(name.clone(), candidate);
     drop(registry);
 
     if is_class {
@@ -1226,7 +1231,7 @@ fn emit_devices_output(outcome: &mut DispatchOutcome, out: Option<HelperOutput>)
         g.attributes.push(Attribute::new(
             "device-uri",
             tags::URI,
-            vec![Value::Uri(uri.into())],
+            vec![Value::Uri(printer::redact_device_uri(uri).into())],
         ));
         g.attributes.push(Attribute::new(
             "device-make-and-model",
@@ -1386,17 +1391,20 @@ fn resolve_get_ppd(
     outcome: &mut DispatchOutcome,
     ctx: &Ctx<'_>,
 ) -> Option<PpdResolution> {
-    let mut target_printer: Option<String> = None;
-    let name = req
-        .find(tags::OPERATION, "ppd-name")
-        .and_then(attr_text)
-        .or_else(|| {
+    let mut target_printer: Option<Printer> = None;
+    let name =
+        if let Some(explicit_name) = req.find(tags::OPERATION, "ppd-name").and_then(attr_text) {
+            if let Some(qname) = file_ppd_queue_candidate(&explicit_name, &ctx.server_root) {
+                target_printer = ctx.reg().find(&qname).cloned();
+            }
+            Some(explicit_name)
+        } else {
             req.find(tags::OPERATION, "printer-uri")
                 .and_then(attr_text)
                 .and_then(|u| {
                     let registry = ctx.reg();
                     registry.validate_dest(&u).map(|(p, _)| {
-                        target_printer = Some(p.name.clone());
+                        target_printer = Some(p.clone());
                         if ctx
                             .server_root
                             .join("ppd")
@@ -1411,18 +1419,25 @@ fn resolve_get_ppd(
                             .map_or_else(|| "everywhere".to_string(), |(_, v)| v.clone())
                     })
                 })
-        });
+        };
 
-    let policy = ctx.effective_policy_for_dest(target_printer.as_deref());
+    let policy = ctx
+        .effective_policy_name(target_printer.as_ref())
+        .to_string();
     if !authorize_op(
         ctx,
         outcome,
         &policy,
         op::CUPS_GET_PPD,
         None,
-        target_printer.as_deref(),
+        target_printer.as_ref().map(|p| p.name.as_str()),
     ) {
         return None;
+    }
+    if let Some(ref p) = target_printer {
+        if !enforce_printer_user_allowed(ctx, outcome, p, op::CUPS_GET_PPD) {
+            return None;
+        }
     }
 
     let Some(name) = name else {

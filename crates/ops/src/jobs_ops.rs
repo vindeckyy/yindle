@@ -26,7 +26,7 @@ use crate::dispatch::{attr_int, attr_text, is_all_printers_uri};
 use crate::gzip::decompress_gzip;
 use crate::ppd::read_file_nofollow_bounded;
 use crate::security::{
-    authorize_op, check_document_k_quota, check_job_limits_and_quotas,
+    authorize_op, check_document_k_quota, check_job_limits_and_quotas, check_printer_user_allowed,
     enforce_printer_user_allowed, evaluate_op_decision, originating_user, should_redact_job_attr,
 };
 use crate::sub_ops::maybe_add_job_subscription;
@@ -747,7 +747,7 @@ pub fn get_jobs(
     let all_printers = !is_job_uri && is_all_printers_uri(&uri);
     let only_job_dest = only_job.and_then(|id| ctx.jobs_read().get(id).map(|j| j.dest.clone()));
 
-    let p_name = if all_printers {
+    let target_printer = if all_printers {
         let policy = ctx.effective_policy_for_dest(None);
         if !authorize_op(ctx, outcome, &policy, op::GET_JOBS, None, None) {
             return;
@@ -773,13 +773,23 @@ pub fn get_jobs(
             );
             return;
         };
-        let pname = p.name.clone();
-        let policy = ctx.effective_policy_name(Some(p)).to_string();
+        let printer = p.clone();
+        let policy = ctx.effective_policy_name(Some(&printer)).to_string();
         drop(registry);
-        if !authorize_op(ctx, outcome, &policy, op::GET_JOBS, None, Some(&pname)) {
+        if !authorize_op(
+            ctx,
+            outcome,
+            &policy,
+            op::GET_JOBS,
+            None,
+            Some(&printer.name),
+        ) {
             return;
         }
-        Some(pname)
+        if !enforce_printer_user_allowed(ctx, outcome, &printer, op::GET_JOBS) {
+            return;
+        }
+        Some(printer)
     };
 
     let which = req
@@ -832,25 +842,19 @@ pub fn get_jobs(
 
     let ra = requested_attrs(req).or_else(|| Some(vec!["job-id".into(), "job-uri".into()]));
 
-    // Resolve class members BEFORE locking `jobs` to prevent nested locks.
-    let class_members: Vec<String> = if all_printers {
-        Vec::new()
-    } else {
-        let target = p_name.as_deref().unwrap_or("");
-        let registry = ctx.reg();
-        registry
-            .find(target)
-            .filter(|p| p.is_class())
-            .map(|p| p.members.clone())
-            .unwrap_or_default()
-    };
+    let is_class = target_printer.as_ref().is_some_and(Printer::is_class);
+    let class_members: Vec<String> = target_printer
+        .as_ref()
+        .filter(|p| p.is_class())
+        .map(|p| p.members.clone())
+        .unwrap_or_default();
 
     let candidates: Vec<Job> = {
         let jobs = ctx.jobs_read();
         let iter: Vec<&Job> = if all_printers {
             jobs.by_id.values().collect()
         } else {
-            let target = p_name.as_deref().unwrap_or("");
+            let target = target_printer.as_ref().map_or("", |p| p.name.as_str());
             jobs.by_id
                 .values()
                 .filter(|j| j.dest == target || class_members.iter().any(|m| m == &j.dest))
@@ -872,16 +876,24 @@ pub fn get_jobs(
             .collect()
     };
 
-    // In `all_printers` mode, enforce each job's destination `op_policy` so
-    // per-printer policies (e.g. TLS-only / restricted queues) cannot be
-    // bypassed via `Get-Jobs /`.
-    let matched: Vec<Job> = if all_printers {
+    // In `all_printers` mode and class mode, enforce each job's destination
+    // `op_policy` and `AllowUser`/`DenyUser` ACL (`PO-02`, `PO-04`) so
+    // per-printer policies and user ACLs cannot be bypassed via `Get-Jobs /`
+    // or `Get-Jobs /classes/<name>`.
+    let matched: Vec<Job> = if all_printers || is_class {
         candidates
             .into_iter()
             .filter(|j| {
-                let policy = ctx.effective_policy_for_dest(Some(&j.dest));
-                evaluate_op_decision(ctx, &policy, op::GET_JOBS, Some(&j.username))
-                    == authz::AccessDecision::Allowed
+                let dest_printer = ctx.reg().find(&j.dest).cloned();
+                let policy = ctx.effective_policy_name(dest_printer.as_ref()).to_string();
+                if evaluate_op_decision(ctx, &policy, op::GET_JOBS, Some(&j.username))
+                    != authz::AccessDecision::Allowed
+                {
+                    return false;
+                }
+                dest_printer
+                    .as_ref()
+                    .is_none_or(|dp| check_printer_user_allowed(ctx, dp))
             })
             .take(limit)
             .collect()
@@ -1779,20 +1791,83 @@ pub fn cancel_current_job(
     );
 }
 
-/// `Cancel-My-Jobs` (0x0039) — cancels all non-final jobs owned by the target user.
+/// Verify caller identity for `Cancel-My-Jobs` (`PO-01`):
+/// - Rejects anonymous callers (fail-closed) even when a custom `<Policy>`
+///   omits `@OWNER` and falls through to `<Limit All>`.
+/// - Rejects any `requesting-user-name` attribute that differs from verified
+///   `ctx.username`.
+fn verify_cancel_my_jobs_identity<'a>(
+    ctx: &'a Ctx<'_>,
+    outcome: &mut DispatchOutcome,
+    req_user: Option<&str>,
+    target: Option<&str>,
+) -> Option<&'a str> {
+    let Some(user) = ctx.username.as_deref().filter(|s| !s.is_empty()) else {
+        let effective_default =
+            authz::resolve_auth_type(cups_config::AuthType::Default, ctx.default_auth_type);
+        if matches!(
+            effective_default,
+            cups_config::AuthType::Negotiate | cups_config::AuthType::None
+        ) {
+            send_status(
+                &mut outcome.response,
+                status::ERROR_FORBIDDEN,
+                "Authentication required for Cancel-My-Jobs.",
+            );
+            ctx.audit(
+                "Cancel-My-Jobs",
+                target,
+                "denied",
+                "anonymous Cancel-My-Jobs rejected (auth disabled/unsupported)",
+            );
+        } else {
+            outcome.need_auth = true;
+            outcome.auth_type = Some(cups_config::AuthType::Default);
+            send_status(
+                &mut outcome.response,
+                status::ERROR_NOT_AUTHENTICATED,
+                "Authentication required for Cancel-My-Jobs.",
+            );
+            ctx.audit(
+                "Cancel-My-Jobs",
+                target,
+                "auth-required",
+                "anonymous Cancel-My-Jobs requires authentication",
+            );
+        }
+        return None;
+    };
+    if let Some(ru) = req_user {
+        if !ru.eq_ignore_ascii_case(user) {
+            send_status(
+                &mut outcome.response,
+                status::ERROR_FORBIDDEN,
+                "Cannot cancel another user's jobs via Cancel-My-Jobs.",
+            );
+            ctx.audit(
+                "Cancel-My-Jobs",
+                target,
+                "denied",
+                format!("requesting-user-name mismatch for authenticated user {user}"),
+            );
+            return None;
+        }
+    }
+    Some(user)
+}
+
+/// `Cancel-My-Jobs` (0x0039) — cancels all non-final jobs owned by the
+/// authenticated caller (`ctx.username`).
 pub fn cancel_my_jobs(
     req: &IppMessage,
     outcome: &mut DispatchOutcome,
     ctx: &Ctx<'_>,
     uri_attr: Option<&Attribute>,
 ) {
-    // Determine whose jobs are being targeted: if a non-admin supplies a
-    // different `requesting-user-name`, `@OWNER` fails closed!
-    let target_user = req
+    let auth_user = ctx.username.as_deref().filter(|s| !s.is_empty());
+    let req_user = req
         .find(tags::OPERATION, "requesting-user-name")
-        .and_then(attr_text)
-        .or_else(|| ctx.username.clone())
-        .or_else(|| ctx.requesting_user.clone());
+        .and_then(attr_text);
 
     let uri_opt = uri_attr.and_then(attr_text);
     let dest = if let Some(ref uri) = uri_opt {
@@ -1808,9 +1883,14 @@ pub fn cancel_my_jobs(
                     outcome,
                     &policy,
                     op::CANCEL_MY_JOBS,
-                    target_user.as_deref(),
+                    auth_user,
                     Some(uri),
                 ) {
+                    return;
+                }
+                if verify_cancel_my_jobs_identity(ctx, outcome, req_user.as_deref(), Some(uri))
+                    .is_none()
+                {
                     return;
                 }
                 send_status(
@@ -1832,19 +1912,44 @@ pub fn cancel_my_jobs(
         outcome,
         &policy,
         op::CANCEL_MY_JOBS,
-        target_user.as_deref(),
+        auth_user,
         dest.as_deref(),
     ) {
         return;
     }
 
-    let Some(user) = target_user.filter(|s| !s.is_empty()) else {
-        send_status(
-            &mut outcome.response,
-            status::ERROR_BAD_REQUEST,
-            "Missing user identity for Cancel-My-Jobs.",
-        );
+    let Some(user) =
+        verify_cancel_my_jobs_identity(ctx, outcome, req_user.as_deref(), dest.as_deref())
+    else {
         return;
+    };
+
+    // Resolve matching job IDs and check per-destination `op_policy` when
+    // targeting all printers so restricted queues cannot be bypassed via `/`.
+    let allowed_job_ids: std::collections::HashSet<i32> = {
+        let jobs = ctx.jobs_read();
+        let candidates: Vec<(i32, String)> = jobs
+            .by_id
+            .values()
+            .filter(|j| {
+                !j.state.is_final()
+                    && dest.as_deref().is_none_or(|d| j.dest == d)
+                    && j.username.eq_ignore_ascii_case(user)
+            })
+            .map(|j| (j.id, j.dest.clone()))
+            .collect();
+        drop(jobs);
+        candidates
+            .into_iter()
+            .filter(|(_, jdest)| {
+                dest.is_some() || {
+                    let j_policy = ctx.effective_policy_for_dest(Some(jdest));
+                    evaluate_op_decision(ctx, &j_policy, op::CANCEL_MY_JOBS, Some(user))
+                        == authz::AccessDecision::Allowed
+                }
+            })
+            .map(|(id, _)| id)
+            .collect()
     };
 
     let now = now_secs();
@@ -1852,15 +1957,10 @@ pub fn cancel_my_jobs(
     {
         let mut jobs = ctx.jobs_write();
         for j in jobs.by_id.values_mut() {
-            if j.state.is_final() {
+            if j.state.is_final() || !allowed_job_ids.contains(&j.id) {
                 continue;
             }
-            if let Some(ref d) = dest {
-                if &j.dest != d {
-                    continue;
-                }
-            }
-            if j.username.eq_ignore_ascii_case(&user) {
+            if j.username.eq_ignore_ascii_case(user) {
                 j.state = JobState::Canceled;
                 j.reasons = vec!["job-canceled-by-user".into()];
                 j.completed_at = Some(now);
@@ -2978,7 +3078,7 @@ fn resolve_move_target(
     if !enforce_printer_user_allowed(ctx, outcome, &target_printer, op::CUPS_MOVE_JOB) {
         return None;
     }
-    Some(target_printer.name)
+    Some(target_printer.name.clone())
 }
 
 /// `CUPS-Move-Job` (0x400d) — moves either a single job (`job-id` / `job-uri`)

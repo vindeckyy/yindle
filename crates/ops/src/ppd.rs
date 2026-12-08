@@ -384,6 +384,83 @@ pub fn validate_driverd_ppd_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Strip a trailing `.ppd` extension case-insensitively (UTF-8 boundary-safe).
+fn strip_ppd_suffix(name: &str) -> &str {
+    let bytes = name.as_bytes();
+    if bytes.len() > 4 && bytes[bytes.len() - 4..].eq_ignore_ascii_case(b".ppd") {
+        &name[..bytes.len() - 4]
+    } else {
+        name
+    }
+}
+
+/// Extract a potential queue name when `raw_name` is a `file:` PPD reference
+/// targeting `{server_root}/ppd/<queue>[.ppd]` or a relative queue name
+/// (`file:<queue>`, `file:<queue>.ppd`, `file:./<queue>.ppd`) (`PO-03`).
+#[must_use]
+pub fn file_ppd_queue_candidate(raw_name: &str, server_root: &Path) -> Option<String> {
+    let target_spec = strip_prefix_ignore_ascii_case(raw_name, "file://localhost")
+        .or_else(|| strip_prefix_ignore_ascii_case(raw_name, "file://"))
+        .or_else(|| strip_prefix_ignore_ascii_case(raw_name, "file:"))?;
+
+    if target_spec.is_empty()
+        || target_spec.contains('\\')
+        || target_spec.bytes().any(|b| b < 0x20 || b == 0x7f)
+        || target_spec.split('/').any(|seg| seg == "..")
+    {
+        return None;
+    }
+
+    if target_spec.starts_with('/') {
+        let ppd_dir = server_root.join("ppd");
+        let spec_path = Path::new(target_spec);
+        let effective_path = if spec_path.starts_with(&ppd_dir) {
+            Some(spec_path.to_path_buf())
+        } else if let (Ok(canon_dir), Ok(canon_file)) =
+            (fs::canonicalize(&ppd_dir), fs::canonicalize(spec_path))
+        {
+            canon_file.starts_with(&canon_dir).then_some(canon_file)
+        } else {
+            None
+        };
+        let path = effective_path?;
+        let fname = path.file_name()?.to_str()?;
+        let stem = strip_ppd_suffix(fname);
+        return (!stem.is_empty()).then(|| stem.to_string());
+    }
+
+    let mut rel = target_spec;
+    while let Some(rest) = rel.strip_prefix("./") {
+        rel = rest;
+    }
+    if rel.is_empty() || rel.contains('/') {
+        return None;
+    }
+    let ppd_dir = server_root.join("ppd");
+    if let Ok(canon_dir) = fs::canonicalize(&ppd_dir) {
+        let candidates =
+            if rel.len() > 4 && rel.as_bytes()[rel.len() - 4..].eq_ignore_ascii_case(b".ppd") {
+                vec![ppd_dir.join(rel)]
+            } else {
+                vec![ppd_dir.join(format!("{rel}.ppd")), ppd_dir.join(rel)]
+            };
+        for cand in candidates {
+            if let Ok(canon_file) = fs::canonicalize(&cand) {
+                if canon_file.starts_with(&canon_dir) {
+                    if let Some(fname) = canon_file.file_name().and_then(|n| n.to_str()) {
+                        let stem = strip_ppd_suffix(fname);
+                        if !stem.is_empty() {
+                            return Some(stem.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let stem = strip_ppd_suffix(rel);
+    (!stem.is_empty()).then(|| stem.to_string())
+}
+
 /// Strictly resolve a `file:` PPD request under `allowed_roots`
 /// (`{ServerRoot}/ppd`, `{DataDir}/ppd`, `/usr/share/ppd`).
 ///
@@ -581,5 +658,52 @@ fn parse_ppd_resolution(tok: &str) -> Option<(i32, i32)> {
     } else {
         let v = base.parse::<i32>().ok()?;
         (v > 0).then_some((v, v))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_ppd_queue_candidate_handles_utf8_symlinks_and_rejects_escapes() {
+        let base = std::env::temp_dir().join(format!("yindle-ppd-cand-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let root = base.join("etc");
+        let ppd_dir = root.join("ppd");
+        fs::create_dir_all(&ppd_dir).unwrap();
+        let real_ppd = ppd_dir.join("secret_q.ppd");
+        fs::write(&real_ppd, b"*PPD-Adobe: \"4.3\"\n").unwrap();
+
+        // Multi-byte UTF-8 ending near the 4-byte boundary must never panic.
+        assert_eq!(
+            file_ppd_queue_candidate("file:pr\u{1f600}a", &root).as_deref(),
+            Some("pr\u{1f600}a")
+        );
+        assert_eq!(file_ppd_queue_candidate("everywhere", &root), None);
+        assert_eq!(file_ppd_queue_candidate("file:", &root), None);
+        assert_eq!(file_ppd_queue_candidate("file:a\\b", &root), None);
+        assert_eq!(file_ppd_queue_candidate("file:a\nb", &root), None);
+        assert_eq!(file_ppd_queue_candidate("file:../secret", &root), None);
+        assert_eq!(file_ppd_queue_candidate("file:sub/model.ppd", &root), None);
+        assert_eq!(file_ppd_queue_candidate("file:/etc/passwd", &root), None);
+
+        #[cfg(unix)]
+        {
+            let alias = base.join("alias.ppd");
+            std::os::unix::fs::symlink(&real_ppd, &alias).unwrap();
+            assert_eq!(
+                file_ppd_queue_candidate(&format!("file://{}", alias.display()), &root).as_deref(),
+                Some("secret_q")
+            );
+            let rel_alias = ppd_dir.join("rel_alias.ppd");
+            std::os::unix::fs::symlink(&real_ppd, &rel_alias).unwrap();
+            assert_eq!(
+                file_ppd_queue_candidate("file:rel_alias", &root).as_deref(),
+                Some("secret_q")
+            );
+        }
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

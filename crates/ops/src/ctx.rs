@@ -381,11 +381,12 @@ impl Ctx<'_> {
         detail: impl Into<String>,
     ) {
         let detail = detail.into();
+        let safe_target = target.map(printer::redact_device_uri);
         tracing::info!(
             actor = self.username.as_deref().unwrap_or("anonymous"),
             client = %self.client_addr,
             operation,
-            target = target.unwrap_or("-"),
+            target = safe_target.as_deref().unwrap_or("-"),
             outcome,
             detail = %detail,
             "ipp audit"
@@ -395,7 +396,7 @@ impl Ctx<'_> {
                 actor: self.username.clone(),
                 client: self.client_addr.to_string(),
                 operation: operation.to_string(),
-                target: target.map(str::to_string),
+                target: safe_target,
                 outcome: outcome.to_string(),
                 detail,
             });
@@ -481,7 +482,7 @@ impl Ctx<'_> {
         let subs = self.subs();
         let _ = subs.save_file_with_mode(
             &self.server_root.join("subscriptions.conf"),
-            self.config_file_perm,
+            printer::clamp_config_mode(self.config_file_perm),
         );
     }
 

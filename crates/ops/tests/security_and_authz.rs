@@ -3,14 +3,17 @@
 mod common;
 
 use common::{
-    find_attr_int, find_attr_text, ipp_req, with_job_attr, with_job_uri, with_op_attr,
-    with_printer_attr, with_printer_uri, with_sub_group, Harness, HookRecorder,
+    block_on, find_attr_int, find_attr_text, ipp_req, valid_sample_ppd, with_job_attr,
+    with_job_uri, with_op_attr, with_printer_attr, with_printer_uri, with_sub_group, write_file,
+    Harness, HookRecorder,
 };
 use cups_config::{
     AuthLevel, AuthType, Encryption, Location, OrderType, Policy, PolicyOp, Satisfy,
 };
 use ipp_codec::{ops::op, ops::status, tags, Attribute, Value};
-use ops::{dispatch, dispatch_outcome};
+use job::JobState;
+use ops::{dispatch, dispatch_async, dispatch_outcome};
+use printer::Printer;
 use std::net::{IpAddr, Ipv4Addr};
 
 fn submit_job(h: &Harness, user: &str, title: &str) -> i32 {
@@ -366,17 +369,18 @@ fn host_header_cannot_bypass_hostname_acl_and_encryption_upgrade_signaled() {
         "ipp://trusted.corp:631/printers/laser1",
     );
 
-    // 1. Unencrypted -> UpgradeRequired!
+    // 1. Allowed host on unencrypted transport -> UpgradeRequired!
     let mut ctx = h.ctx();
     ctx.client_addr = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10));
     ctx.hostname = "trusted.corp".into(); // attacker HTTP Host header!
-    ctx.peer_host = None;
+    ctx.peer_host = Some("trusted.corp".into());
     ctx.is_encrypted = false;
     let out = dispatch_outcome(&req, &ctx);
     assert_eq!(out.response.code, status::ERROR_CUPS_UPGRADE_REQUIRED);
     assert!(out.upgrade_required);
 
     // 2. Encrypted, attacker sets HTTP Host: trusted.corp, peer_host is None -> STILL FORBIDDEN!
+    ctx.peer_host = None;
     ctx.is_encrypted = true;
     let out = dispatch_outcome(&req, &ctx);
     assert_eq!(out.response.code, status::ERROR_FORBIDDEN);
@@ -1216,4 +1220,706 @@ fn policy_auth_type_enforces_scheme_and_fails_closed_on_negotiate() {
     assert_eq!(out_remote.response.code, status::ERROR_NOT_AUTHENTICATED);
     assert!(out_remote.need_auth);
     assert_eq!(out_remote.auth_type, Some(AuthType::Bearer));
+}
+
+#[test]
+fn po01_cancel_my_jobs_binds_to_auth_user_and_fails_closed_for_anonymous() {
+    let mut h = Harness::new("po01-cancel-my-jobs");
+
+    // Permissive policy with only `<Limit All> Order deny,allow` (no `@OWNER` limit!).
+    let mut open_loc = Location::new("<policy>");
+    open_loc.order = OrderType::Allow;
+    open_loc.auth_level = AuthLevel::Anon;
+    let open_pol = Policy {
+        name: "open-all".into(),
+        ops: vec![PolicyOp {
+            op: op::ANY_OPERATION,
+            loc: open_loc,
+        }],
+        job_access: vec!["@OWNER".into(), "@SYSTEM".into()],
+        job_values: vec!["default".into()],
+        sub_access: vec!["@OWNER".into(), "@SYSTEM".into()],
+        sub_values: vec!["default".into()],
+    };
+
+    // Strict TLS-only policy on a second queue.
+    let mut tls_loc = Location::new("<policy>");
+    tls_loc.order = OrderType::Allow;
+    tls_loc.encryption = Encryption::Required;
+    let tls_pol = Policy {
+        name: "strict-tls".into(),
+        ops: vec![PolicyOp {
+            op: op::ANY_OPERATION,
+            loc: tls_loc,
+        }],
+        job_access: vec!["@OWNER".into(), "@SYSTEM".into()],
+        job_values: vec!["default".into()],
+        sub_access: vec!["@OWNER".into(), "@SYSTEM".into()],
+        sub_values: vec!["default".into()],
+    };
+
+    h.cfg.cupsd.policies.push(open_pol);
+    h.cfg.cupsd.policies.push(tls_pol);
+    h.cfg.cupsd.default_policy = Some("open-all".into());
+    {
+        let mut reg = h.registry.write().unwrap();
+        reg.find_mut("laser1").unwrap().op_policy = Some("open-all".into());
+        let mut secure = Printer::new("secure_q", "ipps://secure.example/ipp/print");
+        secure.op_policy = Some("strict-tls".into());
+        reg.add(secure);
+    }
+
+    let alice_job = submit_job(&h, "alice", "Alice Payroll");
+    let bob_job = submit_job(&h, "bob", "Bob Draft");
+
+    // Submit a job for alice on `secure_q` over TLS.
+    let mut alice_tls = h.user_ctx("alice");
+    alice_tls.is_encrypted = true;
+    alice_tls.document = b"tls payload";
+    let secure_req = with_printer_uri(
+        ipp_req(op::PRINT_JOB),
+        "ipps://localhost:631/printers/secure_q",
+    );
+    let secure_resp = dispatch(&secure_req, &alice_tls);
+    assert_eq!(secure_resp.code, status::OK);
+    let alice_tls_job = find_attr_int(&secure_resp, tags::JOB, "job-id").unwrap();
+
+    // 1. Anonymous caller spoofing `requesting-user-name=alice` under `<Limit All>`
+    // MUST fail closed with NOT_AUTHENTICATED + need_auth (never cancel alice's job!).
+    let spoof_alice = with_op_attr(
+        with_printer_uri(
+            ipp_req(op::CANCEL_MY_JOBS),
+            "ipp://localhost:631/printers/laser1",
+        ),
+        "requesting-user-name",
+        tags::NAME,
+        Value::Name("alice".into()),
+    );
+    let anon = h.ctx();
+    let out_anon = dispatch_outcome(&spoof_alice, &anon);
+    assert_eq!(out_anon.response.code, status::ERROR_NOT_AUTHENTICATED);
+    assert!(out_anon.need_auth);
+    assert_eq!(
+        h.jobs.read().unwrap().get(alice_job).unwrap().state,
+        JobState::Pending
+    );
+
+    // Anonymous caller under DefaultAuthType Negotiate fails closed with FORBIDDEN.
+    let mut anon_neg = h.ctx();
+    anon_neg.default_auth_type = AuthType::Negotiate;
+    let out_anon_neg = dispatch_outcome(&spoof_alice, &anon_neg);
+    assert_eq!(out_anon_neg.response.code, status::ERROR_FORBIDDEN);
+    assert!(!out_anon_neg.need_auth);
+
+    // Anonymous caller on nonexistent printer under `<Limit All>` also fails closed before 404.
+    let anon_missing = with_printer_uri(
+        ipp_req(op::CANCEL_MY_JOBS),
+        "ipp://localhost:631/printers/no_such_q",
+    );
+    let out_anon_missing = dispatch_outcome(&anon_missing, &anon);
+    assert_eq!(
+        out_anon_missing.response.code,
+        status::ERROR_NOT_AUTHENTICATED
+    );
+    assert!(out_anon_missing.need_auth);
+
+    // 2. Authenticated `bob` spoofing `requesting-user-name=alice` under `<Limit All>`
+    // MUST be rejected with FORBIDDEN; neither alice's nor bob's job is canceled.
+    let bob = h.user_ctx("bob");
+    let out_bob = dispatch_outcome(&spoof_alice, &bob);
+    assert_eq!(out_bob.response.code, status::ERROR_FORBIDDEN);
+    assert!(!out_bob.need_auth);
+    assert_eq!(
+        h.jobs.read().unwrap().get(alice_job).unwrap().state,
+        JobState::Pending
+    );
+    assert_eq!(
+        h.jobs.read().unwrap().get(bob_job).unwrap().state,
+        JobState::Pending
+    );
+
+    // Even `@SYSTEM` admin passing a differing `requesting-user-name` to Cancel-My-Jobs is rejected.
+    let out_admin_mismatch = dispatch_outcome(&spoof_alice, &h.admin_ctx());
+    assert_eq!(out_admin_mismatch.response.code, status::ERROR_FORBIDDEN);
+    assert_eq!(
+        h.jobs.read().unwrap().get(alice_job).unwrap().state,
+        JobState::Pending
+    );
+
+    // 3. Authenticated `alice` calling Cancel-My-Jobs on `/` over plaintext cancels
+    // ONLY her job on `laser1` (NOT `bob_job` and NOT `alice_tls_job` on TLS-only `secure_q`).
+    let alice_all_plain = with_op_attr(
+        with_printer_uri(ipp_req(op::CANCEL_MY_JOBS), "ipp://localhost:631/"),
+        "requesting-user-name",
+        tags::NAME,
+        Value::Name("ALICE".into()),
+    );
+    assert_eq!(
+        dispatch(&alice_all_plain, &h.user_ctx("alice")).code,
+        status::OK
+    );
+    assert_eq!(
+        h.jobs.read().unwrap().get(alice_job).unwrap().state,
+        JobState::Canceled
+    );
+    assert_eq!(
+        h.jobs.read().unwrap().get(bob_job).unwrap().state,
+        JobState::Pending
+    );
+    assert_eq!(
+        h.jobs.read().unwrap().get(alice_tls_job).unwrap().state,
+        JobState::Pending
+    );
+}
+
+#[test]
+fn po02_allow_deny_user_enforced_across_all_read_operations() {
+    let h = Harness::new("po02-read-acls");
+    h.add_printer("public_q", "ipp://public.example/ipp/print");
+
+    let alice_job = submit_job(&h, "alice", "Restricted Job");
+
+    // Submit a job on `public_q`.
+    let mut pub_ctx = h.user_ctx("bob");
+    pub_ctx.document = b"public doc";
+    let pub_job = find_attr_int(
+        &dispatch(
+            &with_printer_uri(
+                ipp_req(op::PRINT_JOB),
+                "ipp://localhost:631/printers/public_q",
+            ),
+            &pub_ctx,
+        ),
+        tags::JOB,
+        "job-id",
+    )
+    .unwrap();
+
+    // Restrict `laser1` (also the default printer) to `AllowUser alice`.
+    {
+        let mut reg = h.registry.write().unwrap();
+        let p = reg.find_mut("laser1").unwrap();
+        p.users = vec!["alice".into()];
+        p.deny_users = false;
+        reg.default = Some("laser1".into());
+    }
+
+    let anon = h.ctx();
+    let bob = h.user_ctx("bob");
+    let alice = h.user_ctx("alice");
+    let admin = h.admin_ctx();
+
+    let single_target_read_reqs = vec![
+        with_printer_uri(
+            ipp_req(op::GET_PRINTER_ATTRIBUTES),
+            "ipp://localhost:631/printers/laser1",
+        ),
+        with_printer_uri(
+            ipp_req(op::GET_PRINTER_SUPPORTED_VALUES),
+            "ipp://localhost:631/printers/laser1",
+        ),
+        ipp_req(op::CUPS_GET_DEFAULT),
+        with_printer_uri(ipp_req(op::GET_JOBS), "ipp://localhost:631/printers/laser1"),
+        with_job_uri(
+            ipp_req(op::GET_JOBS),
+            &format!("ipp://localhost:631/jobs/{alice_job}"),
+        ),
+    ];
+
+    for req in &single_target_read_reqs {
+        let spoofed = with_op_attr(
+            req.clone(),
+            "requesting-user-name",
+            tags::NAME,
+            Value::Name("alice".into()),
+        );
+        let out_anon = dispatch_outcome(&spoofed, &anon);
+        assert_eq!(
+            out_anon.response.code,
+            status::ERROR_NOT_AUTHENTICATED,
+            "op {} must challenge anonymous caller on AllowUser queue",
+            op::name(req.code)
+        );
+        assert!(out_anon.need_auth);
+
+        let out_bob = dispatch_outcome(req, &bob);
+        assert_eq!(
+            out_bob.response.code,
+            status::ERROR_NOT_AUTHORIZED,
+            "op {} must deny excluded user bob on AllowUser queue",
+            op::name(req.code)
+        );
+        assert!(!out_bob.need_auth);
+
+        assert_eq!(
+            dispatch(req, &alice).code,
+            status::OK,
+            "op {} must allow permitted user alice",
+            op::name(req.code)
+        );
+        assert_eq!(
+            dispatch(req, &admin).code,
+            status::OK,
+            "op {} must allow @SYSTEM admin",
+            op::name(req.code)
+        );
+    }
+
+    // `Get-Jobs` on `/` (all_printers) hides `laser1`'s job from anon & bob,
+    // while still returning `public_q`'s job; alice sees both!
+    let gj_all = with_printer_uri(ipp_req(op::GET_JOBS), "ipp://localhost:631/");
+    for caller in [&anon, &bob] {
+        let resp = dispatch(&gj_all, caller);
+        assert_eq!(resp.code, status::OK);
+        let ids: Vec<i32> = resp
+            .groups
+            .iter()
+            .filter(|g| g.tag == tags::JOB)
+            .filter_map(|g| g.find("job-id").and_then(Attribute::int))
+            .collect();
+        assert_eq!(ids, vec![pub_job]);
+    }
+    let alice_all = dispatch(&gj_all, &alice);
+    assert_eq!(alice_all.code, status::OK);
+    let alice_ids: Vec<i32> = alice_all
+        .groups
+        .iter()
+        .filter(|g| g.tag == tags::JOB)
+        .filter_map(|g| g.find("job-id").and_then(Attribute::int))
+        .collect();
+    assert!(alice_ids.contains(&alice_job) && alice_ids.contains(&pub_job));
+
+    // Switch `laser1` to `DenyUser bob`: anon fails closed, bob denied, alice allowed.
+    {
+        let mut reg = h.registry.write().unwrap();
+        let p = reg.find_mut("laser1").unwrap();
+        p.users = vec!["bob".into()];
+        p.deny_users = true;
+    }
+    let gpa = with_printer_uri(
+        ipp_req(op::GET_PRINTER_ATTRIBUTES),
+        "ipp://localhost:631/printers/laser1",
+    );
+    assert_eq!(
+        dispatch_outcome(&gpa, &anon).response.code,
+        status::ERROR_NOT_AUTHENTICATED
+    );
+    assert_eq!(
+        dispatch_outcome(&gpa, &bob).response.code,
+        status::ERROR_NOT_AUTHORIZED
+    );
+    assert_eq!(dispatch(&gpa, &alice).code, status::OK);
+}
+
+#[test]
+fn po03_cups_get_ppd_file_queue_enforces_target_policy_and_user_acl() {
+    let mut h = Harness::new("po03-get-ppd-acl");
+
+    // Add a TLS-only policy and apply it + `AllowUser alice` to `secret_q`.
+    let mut tls_loc = Location::new("<policy>");
+    tls_loc.order = OrderType::Allow;
+    tls_loc.encryption = Encryption::Required;
+    let tls_pol = Policy {
+        name: "strict-tls".into(),
+        ops: vec![PolicyOp {
+            op: op::ANY_OPERATION,
+            loc: tls_loc,
+        }],
+        job_access: vec!["@OWNER".into(), "@SYSTEM".into()],
+        job_values: vec!["default".into()],
+        sub_access: vec!["@OWNER".into(), "@SYSTEM".into()],
+        sub_values: vec!["default".into()],
+    };
+    h.cfg.cupsd.policies.push(tls_pol);
+    {
+        let mut reg = h.registry.write().unwrap();
+        let mut p = Printer::new("secret_q", "ipps://secret.example/ipp/print");
+        p.op_policy = Some("strict-tls".into());
+        p.users = vec!["alice".into()];
+        p.deny_users = false;
+        reg.add(p);
+    }
+    let ppd = valid_sample_ppd();
+    let ppd_path = h.server_root.join("ppd/secret_q.ppd");
+    write_file(&ppd_path, ppd.as_bytes());
+
+    let variants = [
+        "file:secret_q".to_string(),
+        "file:secret_q.ppd".to_string(),
+        "FILE:./secret_q.ppd".to_string(),
+        format!("file://{}", ppd_path.display()),
+        format!("file://localhost{}", ppd_path.display()),
+    ];
+
+    for ppd_name in &variants {
+        // Even if caller also supplies a public `printer-uri`, `file:secret_q`
+        // must be authorized against `secret_q`'s policy and ACL!
+        let req = with_printer_uri(
+            with_op_attr(
+                ipp_req(op::CUPS_GET_PPD),
+                "ppd-name",
+                tags::NAME,
+                Value::Name(ppd_name.as_str().into()),
+            ),
+            "ipp://localhost:631/printers/laser1",
+        );
+
+        // 1. Plaintext alice -> UpgradeRequired by `secret_q`'s `strict-tls` policy!
+        let out_plain = dispatch_outcome(&req, &h.user_ctx("alice"));
+        assert_eq!(
+            out_plain.response.code,
+            status::ERROR_CUPS_UPGRADE_REQUIRED,
+            "variant {ppd_name} must enforce secret_q op_policy"
+        );
+        assert!(out_plain.upgrade_required);
+        assert_eq!(out_plain.response.document, Vec::<u8>::new());
+
+        // 2. Encrypted anonymous -> NOT_AUTHENTICATED by `AllowUser alice`!
+        let mut anon_tls = h.ctx();
+        anon_tls.is_encrypted = true;
+        let out_anon = dispatch_outcome(&req, &anon_tls);
+        assert_eq!(
+            out_anon.response.code,
+            status::ERROR_NOT_AUTHENTICATED,
+            "variant {ppd_name} must challenge anonymous on AllowUser"
+        );
+        assert!(out_anon.need_auth);
+        assert_eq!(out_anon.response.document, Vec::<u8>::new());
+
+        // 3. Encrypted bob -> NOT_AUTHORIZED by `AllowUser alice`!
+        let mut bob_tls = h.user_ctx("bob");
+        bob_tls.is_encrypted = true;
+        let out_bob = dispatch_outcome(&req, &bob_tls);
+        assert_eq!(
+            out_bob.response.code,
+            status::ERROR_NOT_AUTHORIZED,
+            "variant {ppd_name} must reject bob on AllowUser"
+        );
+        assert_eq!(out_bob.response.document, Vec::<u8>::new());
+
+        // 4. Encrypted alice -> OK with PPD content!
+        let mut alice_tls = h.user_ctx("alice");
+        alice_tls.is_encrypted = true;
+        let ok = dispatch(&req, &alice_tls);
+        assert_eq!(ok.code, status::OK, "variant {ppd_name} must succeed");
+        assert_eq!(ok.document, ppd.as_bytes());
+    }
+
+    // `printer-uri` lookup without `ppd-name` also enforces `AllowUser`!
+    let by_uri = with_printer_uri(
+        ipp_req(op::CUPS_GET_PPD),
+        "ipps://localhost:631/printers/secret_q",
+    );
+    let mut bob_tls = h.user_ctx("bob");
+    bob_tls.is_encrypted = true;
+    assert_eq!(
+        dispatch(&by_uri, &bob_tls).code,
+        status::ERROR_NOT_AUTHORIZED
+    );
+    let mut alice_tls = h.user_ctx("alice");
+    alice_tls.is_encrypted = true;
+    assert_eq!(dispatch(&by_uri, &alice_tls).code, status::OK);
+}
+
+#[test]
+fn po04_get_jobs_through_class_enforces_member_policy_and_user_acl() {
+    let mut h = Harness::new("po04-class-get-jobs");
+
+    let mut tls_loc = Location::new("<policy>");
+    tls_loc.order = OrderType::Allow;
+    tls_loc.encryption = Encryption::Required;
+    let tls_pol = Policy {
+        name: "strict-tls".into(),
+        ops: vec![PolicyOp {
+            op: op::ANY_OPERATION,
+            loc: tls_loc,
+        }],
+        job_access: vec!["@OWNER".into(), "@SYSTEM".into()],
+        job_values: vec!["default".into()],
+        sub_access: vec!["@OWNER".into(), "@SYSTEM".into()],
+        sub_values: vec!["default".into()],
+    };
+    h.cfg.cupsd.policies.push(tls_pol);
+
+    {
+        let mut reg = h.registry.write().unwrap();
+        let mut tls_q = Printer::new("tls_q", "ipps://tls.example/ipp/print");
+        tls_q.op_policy = Some("strict-tls".into());
+        reg.add(tls_q);
+
+        let mut acl_q = Printer::new("acl_q", "ipp://acl.example/ipp/print");
+        acl_q.users = vec!["alice".into()];
+        acl_q.deny_users = false;
+        reg.add(acl_q);
+
+        let mut pool = Printer::new_class("pool");
+        pool.add_member("laser1");
+        pool.add_member("tls_q");
+        pool.add_member("acl_q");
+        reg.add(pool);
+    }
+
+    let j_pub = submit_job(&h, "alice", "Public Job");
+
+    let mut alice_tls = h.user_ctx("alice");
+    alice_tls.is_encrypted = true;
+    alice_tls.document = b"tls";
+    let j_tls = find_attr_int(
+        &dispatch(
+            &with_printer_uri(
+                ipp_req(op::PRINT_JOB),
+                "ipps://localhost:631/printers/tls_q",
+            ),
+            &alice_tls,
+        ),
+        tags::JOB,
+        "job-id",
+    )
+    .unwrap();
+    let j_acl = find_attr_int(
+        &dispatch(
+            &with_printer_uri(ipp_req(op::PRINT_JOB), "ipp://localhost:631/printers/acl_q"),
+            &alice_tls,
+        ),
+        tags::JOB,
+        "job-id",
+    )
+    .unwrap();
+
+    let gj_pool = with_printer_uri(ipp_req(op::GET_JOBS), "ipp://localhost:631/classes/pool");
+    let extract_ids = |resp: &ipp_codec::IppMessage| -> Vec<i32> {
+        resp.groups
+            .iter()
+            .filter(|g| g.tag == tags::JOB)
+            .filter_map(|g| g.find("job-id").and_then(Attribute::int))
+            .collect()
+    };
+
+    // 1. Plaintext bob sees ONLY `j_pub` (`tls_q` blocked by member op_policy, `acl_q` by AllowUser).
+    let bob_plain = dispatch(&gj_pool, &h.user_ctx("bob"));
+    assert_eq!(bob_plain.code, status::OK);
+    assert_eq!(extract_ids(&bob_plain), vec![j_pub]);
+
+    // 2. Encrypted bob sees `j_pub` + `j_tls`, but `j_acl` is STILL hidden by `acl_q`'s AllowUser!
+    let mut bob_tls = h.user_ctx("bob");
+    bob_tls.is_encrypted = true;
+    let bob_enc = dispatch(&gj_pool, &bob_tls);
+    assert_eq!(bob_enc.code, status::OK);
+    let bob_enc_ids = extract_ids(&bob_enc);
+    assert!(bob_enc_ids.contains(&j_pub));
+    assert!(bob_enc_ids.contains(&j_tls));
+    assert!(!bob_enc_ids.contains(&j_acl));
+
+    // 3. Encrypted alice sees all 3 jobs.
+    let alice_enc = dispatch(&gj_pool, &alice_tls);
+    assert_eq!(alice_enc.code, status::OK);
+    let alice_ids = extract_ids(&alice_enc);
+    assert!(alice_ids.contains(&j_pub) && alice_ids.contains(&j_tls) && alice_ids.contains(&j_acl));
+}
+
+#[test]
+fn po05_po06_po07_atomic_set_printer_attrs_redacted_devices_and_audit() {
+    let h = Harness::new("po05-06-07");
+    let admin = h.admin_ctx();
+
+    // PO-06: `Set-Printer-Attributes` with valid `device-uri` + `printer-info` AND
+    // invalid `printer-state = 99` MUST NOT mutate the live registry!
+    let orig_uri = h
+        .registry
+        .read()
+        .unwrap()
+        .find("laser1")
+        .unwrap()
+        .device_uri
+        .clone();
+    let orig_info = h
+        .registry
+        .read()
+        .unwrap()
+        .find("laser1")
+        .unwrap()
+        .info
+        .clone();
+    let mut bad_spa = with_printer_uri(
+        ipp_req(op::SET_PRINTER_ATTRIBUTES),
+        "ipp://localhost:631/printers/laser1",
+    );
+    bad_spa.push(
+        tags::PRINTER,
+        Attribute::new(
+            "device-uri",
+            tags::URI,
+            vec![Value::Uri("ipp://attacker.example/ipp/print".into())],
+        ),
+    );
+    bad_spa.push(
+        tags::PRINTER,
+        Attribute::new(
+            "printer-info",
+            tags::TEXT,
+            vec![Value::Text("Mutated Before Error".into())],
+        ),
+    );
+    bad_spa.push(
+        tags::PRINTER,
+        Attribute::new("printer-state", tags::ENUM, vec![Value::Enum(99)]),
+    );
+    assert_eq!(
+        dispatch(&bad_spa, &admin).code,
+        status::ERROR_ATTRIBUTES_OR_VALUES
+    );
+    {
+        let reg = h.registry.read().unwrap();
+        let p = reg.find("laser1").unwrap();
+        assert_eq!(
+            p.device_uri, orig_uri,
+            "device_uri must not mutate on failed Set-Printer-Attributes"
+        );
+        assert_eq!(
+            p.info, orig_info,
+            "printer_info must not mutate on failed Set-Printer-Attributes"
+        );
+    }
+
+    // PO-07: `CUPS-Get-Devices` MUST redact embedded credentials in `device-uri` (sync & async)!
+    h.install_mock_script(
+        "daemon/cups-deviced",
+        "#!/bin/sh\necho 'network ipps://alice:SuperSecret7@192.0.2.55:631/ipp/print?token=tok999 \"HP Laser\" \"Network Printer\" \"MFG:HP;\"'\n",
+    );
+    for resp in [
+        dispatch(&ipp_req(op::CUPS_GET_DEVICES), &admin),
+        block_on(dispatch_async(&ipp_req(op::CUPS_GET_DEVICES), &admin)).response,
+    ] {
+        assert_eq!(resp.code, status::OK);
+        assert_eq!(
+            find_attr_text(&resp, tags::PRINTER, "device-uri").as_deref(),
+            Some("ipps://***@192.0.2.55:631/ipp/print?token=***")
+        );
+        let wire = ipp_codec::encode(&resp).unwrap();
+        assert!(!contains_bytes(&wire, b"SuperSecret7"));
+        assert!(!contains_bytes(&wire, b"alice"));
+        assert!(!contains_bytes(&wire, b"tok999"));
+    }
+
+    // PO-05: `printer-make-and-model` scheme fallback does not leak schemeless userinfo,
+    // and `ctx.audit` redacts URI credentials in audit targets.
+    {
+        let mut reg = h.registry.write().unwrap();
+        let mut weird = Printer::new("weird_q", "//bob:SecretPass@host/ipp");
+        weird.make_model = None;
+        reg.add(weird);
+    }
+    let gpa_weird = with_printer_uri(
+        ipp_req(op::GET_PRINTER_ATTRIBUTES),
+        "ipp://localhost:631/printers/weird_q",
+    );
+    let weird_resp = dispatch(&gpa_weird, &admin);
+    assert_eq!(weird_resp.code, status::OK);
+    assert_eq!(
+        find_attr_text(&weird_resp, tags::PRINTER, "printer-make-and-model").as_deref(),
+        Some("Unknown")
+    );
+
+    let mut anon_audited = h.ctx();
+    let hooks = HookRecorder::attach(&mut anon_audited);
+    let bad_uri_req = with_printer_uri(
+        ipp_req(op::CANCEL_JOBS),
+        "ipp://carol:AuditSecret@host/printers/nonexistent",
+    );
+    assert_eq!(
+        dispatch_outcome(&bad_uri_req, &anon_audited).response.code,
+        status::ERROR_NOT_AUTHENTICATED
+    );
+    let audits = hooks.audits.lock().unwrap();
+    assert!(!audits.is_empty());
+    for rec in audits.iter() {
+        if let Some(ref tgt) = rec.target {
+            assert!(
+                !tgt.contains("AuditSecret"),
+                "audit target leaked secret: {tgt}"
+            );
+            assert!(
+                !tgt.contains("carol"),
+                "audit target leaked username: {tgt}"
+            );
+        }
+    }
+}
+
+#[test]
+fn ipp04_malformed_requested_attributes_rejected_and_never_expands_to_all() {
+    let h = Harness::new("ipp04-ra");
+    let ctx = h.ctx();
+
+    // 1. Dispatch rejects malformed non-keyword `requested-attributes` with BAD_REQUEST!
+    let mut bad_int_req = with_printer_uri(
+        ipp_req(op::GET_PRINTER_ATTRIBUTES),
+        "ipp://localhost:631/printers/laser1",
+    );
+    bad_int_req.push(
+        tags::OPERATION,
+        Attribute::new(
+            "requested-attributes",
+            tags::INTEGER,
+            vec![Value::Integer(42)],
+        ),
+    );
+    assert_eq!(dispatch(&bad_int_req, &ctx).code, status::ERROR_BAD_REQUEST);
+
+    // Mixed valid keyword + malformed value -> BAD_REQUEST!
+    let mut mixed_req = with_printer_uri(
+        ipp_req(op::GET_PRINTER_ATTRIBUTES),
+        "ipp://localhost:631/printers/laser1",
+    );
+    mixed_req.push(
+        tags::OPERATION,
+        Attribute::new(
+            "requested-attributes",
+            tags::KEYWORD,
+            vec![Value::Keyword("printer-name".into()), Value::Boolean(true)],
+        ),
+    );
+    assert_eq!(dispatch(&mixed_req, &ctx).code, status::ERROR_BAD_REQUEST);
+
+    // Empty keyword value -> BAD_REQUEST!
+    let empty_kw = with_op_attr(
+        with_printer_uri(
+            ipp_req(op::GET_PRINTER_ATTRIBUTES),
+            "ipp://localhost:631/printers/laser1",
+        ),
+        "requested-attributes",
+        tags::KEYWORD,
+        Value::Keyword("".into()),
+    );
+    assert_eq!(dispatch(&empty_kw, &ctx).code, status::ERROR_BAD_REQUEST);
+
+    // Valid omitted, `"all"`, and legacy `Value::Name` still work cleanly!
+    let omitted = with_printer_uri(
+        ipp_req(op::GET_PRINTER_ATTRIBUTES),
+        "ipp://localhost:631/printers/laser1",
+    );
+    let omitted_resp = dispatch(&omitted, &ctx);
+    assert_eq!(omitted_resp.code, status::OK);
+    assert!(omitted_resp.find(tags::PRINTER, "printer-name").is_some());
+
+    let all_req = with_op_attr(
+        omitted.clone(),
+        "requested-attributes",
+        tags::KEYWORD,
+        Value::Keyword("all".into()),
+    );
+    let all_resp = dispatch(&all_req, &ctx);
+    assert_eq!(all_resp.code, status::OK);
+    assert!(all_resp.find(tags::PRINTER, "printer-name").is_some());
+
+    let name_req = with_op_attr(
+        omitted,
+        "requested-attributes",
+        tags::NAME,
+        Value::Name("printer-name".into()),
+    );
+    let name_resp = dispatch(&name_req, &ctx);
+    assert_eq!(name_resp.code, status::OK);
+    assert!(name_resp.find(tags::PRINTER, "printer-name").is_some());
+    assert!(name_resp.find(tags::PRINTER, "device-uri").is_none());
 }

@@ -477,7 +477,7 @@ pub fn enforce_printer_user_allowed(
             &mut outcome.response,
             status::ERROR_NOT_AUTHORIZED,
             format!(
-                "User \"{auth_user}\" is not allowed to print on \"{}\".",
+                "User \"{auth_user}\" is not allowed to access \"{}\".",
                 printer.name
             ),
         );

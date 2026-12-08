@@ -11,11 +11,9 @@
 
 use ipp_codec::model::{Attribute, IppMessage, Text, Value};
 use ipp_codec::tags;
-use std::collections::hash_map::RandomState;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
-use std::hash::{BuildHasher, Hasher};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -63,7 +61,6 @@ const O_NOFOLLOW: i32 = 0o400_000;
 const O_NOFOLLOW: i32 = 0x0100;
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
-static UUID_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// IPP `job-state` enum values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -1062,39 +1059,50 @@ pub fn write_atomic(path: &Path, data: &[u8], mode: u32) -> io::Result<()> {
 
 // ---------- RFC 4122 UUID v4 ----------
 
-/// Generate a valid RFC 4122 version 4 UUID using OS randomness (`/dev/urandom`).
+/// Generate a valid RFC 4122 version 4 UUID using OS CSPRNG (`/dev/urandom`).
+///
+/// Fails closed (panics) rather than silently degrading to weak entropy if the
+/// OS CSPRNG is unavailable. Call [`try_uuid_v4`] for fallible error handling.
 #[must_use]
 pub fn uuid_v4() -> String {
-    let mut bytes = [0u8; 16];
-    let mut src = File::open("/dev/urandom").ok();
-    fill_random_bytes(src.as_mut(), &mut bytes);
-    format_uuid_v4(bytes)
+    try_uuid_v4().expect("OS CSPRNG (/dev/urandom) unavailable for UUID v4 generation")
 }
 
-fn fill_random_bytes<R: Read>(src: Option<&mut R>, out: &mut [u8; 16]) {
-    if let Some(r) = src {
-        if r.read_exact(out).is_ok() {
-            return;
+/// Fallible RFC 4122 version 4 UUID generation backed strictly by OS CSPRNG
+/// (`/dev/urandom`), retrying `EINTR` and failing closed on I/O errors or EOF.
+pub fn try_uuid_v4() -> io::Result<String> {
+    try_uuid_v4_from_path(Path::new("/dev/urandom"))
+}
+
+fn try_uuid_v4_from_path(path: &Path) -> io::Result<String> {
+    let mut file = loop {
+        match File::open(path) {
+            Ok(f) => break f,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    };
+    let mut bytes = [0u8; 16];
+    fill_os_random_from(&mut file, &mut bytes)?;
+    Ok(format_uuid_v4(bytes))
+}
+
+fn fill_os_random_from<R: Read>(src: &mut R, out: &mut [u8; 16]) -> io::Result<()> {
+    let mut filled = 0;
+    while filled < out.len() {
+        match src.read(&mut out[filled..]) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "short read from OS CSPRNG",
+                ));
+            }
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
         }
     }
-    // Fallback when /dev/urandom is unavailable: mix RandomState (OS-seeded),
-    // high-res timestamp, PID, and a monotonic atomic counter.
-    let c = UUID_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    let pid = u64::from(std::process::id());
-    let mut h1 = RandomState::new().build_hasher();
-    h1.write_u64(c);
-    h1.write_u128(nanos);
-    h1.write_u64(pid);
-    let a = h1.finish();
-    let mut h2 = RandomState::new().build_hasher();
-    h2.write_u64(a ^ 0x9e37_79b9_7f4a_7c15);
-    h2.write_u64(c.wrapping_add(1));
-    let b = h2.finish();
-    out[..8].copy_from_slice(&a.to_le_bytes());
-    out[8..].copy_from_slice(&b.to_le_bytes());
+    Ok(())
 }
 
 fn format_uuid_v4(mut bytes: [u8; 16]) -> String {
@@ -1283,6 +1291,37 @@ mod tests {
 
     #[test]
     fn uuid_v4_valid_and_unique() {
+        struct FlakyRng {
+            step: usize,
+        }
+        impl Read for FlakyRng {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.step += 1;
+                match self.step {
+                    1 => Err(io::Error::new(io::ErrorKind::Interrupted, "eintr")),
+                    2 => {
+                        let n = buf.len().min(6);
+                        for (i, b) in buf[..n].iter_mut().enumerate() {
+                            *b = u8::try_from(i + 1).unwrap_or(0);
+                        }
+                        Ok(n)
+                    }
+                    3 => Err(io::Error::new(io::ErrorKind::Interrupted, "eintr2")),
+                    _ => {
+                        let n = buf.len();
+                        buf.fill(0xab);
+                        Ok(n)
+                    }
+                }
+            }
+        }
+        struct ErrRng;
+        impl Read for ErrRng {
+            fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::new(io::ErrorKind::PermissionDenied, "denied"))
+            }
+        }
+
         let mut seen = HashSet::new();
         for _ in 0..256 {
             let u = uuid_v4();
@@ -1300,15 +1339,30 @@ mod tests {
             assert!(seen.insert(u), "duplicate UUID generated");
         }
 
-        // Also test the fallback generator when reader is None or fails.
-        let mut out1 = [0u8; 16];
-        let mut out2 = [0u8; 16];
-        fill_random_bytes::<io::Empty>(None, &mut out1);
+        // Verify fallible CSPRNG helper retries EINTR, handles partial chunks,
+        // and fails closed on EOF, read error, or missing device (RNG-02).
+        let mut out = [0u8; 16];
+        fill_os_random_from(&mut FlakyRng { step: 0 }, &mut out).unwrap();
+        assert_eq!(&out[..6], &[1, 2, 3, 4, 5, 6]);
+        assert_eq!(&out[6..], &[0xab; 10]);
+        let u_flaky = format_uuid_v4(out);
+        assert_eq!(u_flaky.as_bytes()[14], b'4');
+
         let mut empty = io::empty();
-        fill_random_bytes(Some(&mut empty), &mut out2);
-        assert_ne!(out1, out2);
-        let u_fb = format_uuid_v4(out1);
-        assert_eq!(u_fb.as_bytes()[14], b'4');
+        assert_eq!(
+            fill_os_random_from(&mut empty, &mut out)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+        assert_eq!(
+            fill_os_random_from(&mut ErrRng, &mut out)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert!(try_uuid_v4_from_path(Path::new("/nonexistent/yindle/urandom")).is_err());
+        assert_eq!(try_uuid_v4().unwrap().len(), 36);
     }
 
     #[test]

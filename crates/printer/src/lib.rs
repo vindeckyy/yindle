@@ -8,11 +8,9 @@
 #![forbid(unsafe_code)]
 #![warn(clippy::pedantic)]
 
-use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, HashSet};
-use std::fmt::Write as _;
+use std::fmt::{self, Write as _};
 use std::fs::{self, File, OpenOptions};
-use std::hash::{BuildHasher, Hasher};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -67,7 +65,52 @@ const O_NOFOLLOW: i32 = 0o400_000;
 const O_NOFOLLOW: i32 = 0x0100;
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
-static UUID_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Zeroize a byte slice in place with compiler barriers to resist dead-store elimination.
+fn zeroize_bytes(buf: &mut [u8]) {
+    buf.fill(0);
+    std::hint::black_box(&mut *buf);
+    std::sync::atomic::compiler_fence(Ordering::SeqCst);
+}
+
+/// Zeroize the full allocation (including spare capacity) of a `Vec<u8>`.
+fn zeroize_vec(buf: &mut Vec<u8>) {
+    let cap = buf.capacity();
+    if cap > 0 {
+        buf.resize(cap, 0);
+        zeroize_bytes(buf.as_mut_slice());
+    }
+    buf.clear();
+}
+
+/// Zeroize the backing buffer of a `String` without reallocating.
+fn zeroize_string(s: &mut String) {
+    let mut bytes = std::mem::take(s).into_bytes();
+    zeroize_vec(&mut bytes);
+}
+
+struct ZeroizeGuard(Vec<u8>);
+
+impl Drop for ZeroizeGuard {
+    fn drop(&mut self) {
+        zeroize_vec(&mut self.0);
+    }
+}
+
+/// Clamp a destination-config file permission mode so `printers.conf` and
+/// `classes.conf` are never world-accessible (`& !0o007`) and never carry
+/// execute or setuid/setgid/sticky bits.
+///
+/// Falls back to `0o600` if no owner read/write bits remain after clamping.
+#[must_use]
+pub fn clamp_config_mode(mode: u32) -> u32 {
+    let clamped = mode & 0o660;
+    if clamped & 0o600 == 0 {
+        0o600
+    } else {
+        clamped
+    }
+}
 
 /// Validation errors for queue names and device URIs.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -228,6 +271,13 @@ pub fn redact_device_uri(uri: &str) -> String {
     backend_common::redact_uri(uri)
 }
 
+/// True when `uri` contains embedded credentials that [`redact_device_uri`]
+/// would scrub (userinfo or credential-like query/fragment parameters).
+#[must_use]
+pub fn device_uri_has_credentials(uri: &str) -> bool {
+    !uri.is_empty() && redact_device_uri(uri) != uri
+}
+
 /// IPP `printer-state` enum values.
 pub mod pstate {
     /// Idle.
@@ -299,7 +349,10 @@ pub mod ptype {
 }
 
 /// One destination (printer or class).
-#[derive(Debug, Clone)]
+///
+/// Scrubs `device_uri` in memory on drop (`CS-02`/`SCHED-07`) and redacts it
+/// in [`fmt::Debug`] output (`CS-07`).
+#[derive(Clone)]
 #[allow(clippy::struct_excessive_bools)] // flat PTYPE flag surface mirrors upstream
 pub struct Printer {
     /// Queue name (sans `ipp://host/printers/`).
@@ -388,6 +441,61 @@ pub struct Printer {
     pub members: Vec<String>,
 }
 
+impl Drop for Printer {
+    fn drop(&mut self) {
+        zeroize_string(&mut self.device_uri);
+    }
+}
+
+impl fmt::Debug for Printer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Printer")
+            .field("name", &self.name)
+            .field("printer_id", &self.printer_id)
+            .field("uuid", &self.uuid)
+            .field("info", &self.info)
+            .field("location", &self.location)
+            .field("geo_location", &self.geo_location)
+            .field("make_model", &self.make_model)
+            .field("organization", &self.organization)
+            .field("organizational_unit", &self.organizational_unit)
+            .field("device_uri", &redact_device_uri(&self.device_uri))
+            .field("port_monitor", &self.port_monitor)
+            .field("state", &self.state)
+            .field("state_message", &self.state_message)
+            .field("state_time", &self.state_time)
+            .field("config_time", &self.config_time)
+            .field("reasons", &self.reasons)
+            .field("ptype", &self.ptype)
+            .field("accepting", &self.accepting)
+            .field("shared", &self.shared)
+            .field("temporary", &self.temporary)
+            .field("job_sheets", &self.job_sheets)
+            .field("quota_period", &self.quota_period)
+            .field("page_limit", &self.page_limit)
+            .field("k_limit", &self.k_limit)
+            .field("users", &self.users)
+            .field("deny_users", &self.deny_users)
+            .field("op_policy", &self.op_policy)
+            .field("error_policy", &self.error_policy)
+            .field("options", &self.options)
+            .field("auth_info_required", &self.auth_info_required)
+            .field("alert", &self.alert)
+            .field("alert_description", &self.alert_description)
+            .field("marker_colors", &self.marker_colors)
+            .field("marker_levels", &self.marker_levels)
+            .field("marker_low_levels", &self.marker_low_levels)
+            .field("marker_high_levels", &self.marker_high_levels)
+            .field("marker_message", &self.marker_message)
+            .field("marker_names", &self.marker_names)
+            .field("marker_types", &self.marker_types)
+            .field("marker_time", &self.marker_time)
+            .field("reg_name", &self.reg_name)
+            .field("members", &self.members)
+            .finish()
+    }
+}
+
 impl Printer {
     /// Bare new queue — `accepting`, `idle`, unshared, `local` type.
     #[must_use]
@@ -446,6 +554,12 @@ impl Printer {
         let mut p = Self::new(name, "");
         p.ptype = ptype::LOCAL | ptype::CLASS;
         p
+    }
+
+    /// Replace `device_uri`, scrubbing the previous value from memory first.
+    pub fn set_device_uri(&mut self, uri: impl Into<String>) {
+        zeroize_string(&mut self.device_uri);
+        self.device_uri = uri.into();
     }
 
     /// Add a member printer name to a class (deduplicated).
@@ -683,7 +797,7 @@ impl Registry {
                 || name.eq_ignore_ascii_case("<Class")
                 || name.eq_ignore_ascii_case("<DefaultClass")
             {
-                if cur.is_none() && !val.is_empty() {
+                if cur.is_none() && validate_printer_name(val).is_ok() {
                     let is_class = name.eq_ignore_ascii_case("<Class")
                         || name.eq_ignore_ascii_case("<DefaultClass");
                     let mut p = if is_class {
@@ -723,7 +837,12 @@ impl Registry {
                 }
                 is_default_block = false;
             } else if let Some((p, is_class)) = cur.as_mut() {
-                apply_printer_directive(p, *is_class, name, val);
+                if let Err(err_msg) = apply_printer_directive(p, *is_class, name, val) {
+                    errors.push(format!(
+                        "Invalid directive on line {} of {filename}: {err_msg}",
+                        line.linenum
+                    ));
+                }
             }
         }
         errors
@@ -733,7 +852,7 @@ impl Registry {
     /// byte-compatible field order with `cupsdSaveAllPrinters`.
     #[must_use]
     pub fn save_printers_conf(&self) -> Vec<u8> {
-        let mut out = String::new();
+        let mut out = String::with_capacity(256 + self.printers.len().saturating_mul(1024));
         out.push_str("# Printer configuration file for CUPS v2.5-rust\n");
         out.push_str("# Written by cupsd\n");
         out.push_str("# DO NOT EDIT THIS FILE WHEN CUPSD IS RUNNING\n\n");
@@ -798,12 +917,14 @@ impl Registry {
     }
 
     /// Atomically write `printers.conf` with an explicit permission mode
-    /// (e.g., `ConfigFilePerm`).
+    /// (e.g., `ConfigFilePerm`), clamped against world-accessible bits
+    /// (`& !0o007`) and with the serialization buffer scrubbed on drop.
     ///
     /// # Errors
     /// Propagates filesystem creation, write, sync, or rename errors.
     pub fn save_printers_file_with_mode(&self, path: &Path, mode: u32) -> io::Result<()> {
-        write_atomic(path, &self.save_printers_conf(), mode)
+        let buf = ZeroizeGuard(self.save_printers_conf());
+        write_atomic(path, &buf.0, clamp_config_mode(mode))
     }
 
     /// Atomically write `classes.conf` with default mode `0640`.
@@ -814,21 +935,24 @@ impl Registry {
         self.save_classes_file_with_mode(path, CONFIG_FILE_MODE)
     }
 
-    /// Atomically write `classes.conf` with an explicit permission mode.
+    /// Atomically write `classes.conf` with an explicit permission mode,
+    /// clamped against world-accessible bits (`& !0o007`).
     ///
     /// # Errors
     /// Propagates filesystem creation, write, sync, or rename errors.
     pub fn save_classes_file_with_mode(&self, path: &Path, mode: u32) -> io::Result<()> {
-        write_atomic(path, &self.save_classes_conf(), mode)
+        write_atomic(path, &self.save_classes_conf(), clamp_config_mode(mode))
     }
 
-    /// Atomically save both `printers.conf` and `classes.conf` into `server_root`.
+    /// Atomically save both `printers.conf` and `classes.conf` into `server_root`,
+    /// clamping `mode` against world-accessible bits (`& !0o007`).
     ///
     /// # Errors
     /// Propagates filesystem creation, write, sync, or rename errors.
     pub fn save_all(&self, server_root: &Path, mode: u32) -> io::Result<()> {
-        self.save_printers_file_with_mode(&server_root.join("printers.conf"), mode)?;
-        self.save_classes_file_with_mode(&server_root.join("classes.conf"), mode)
+        let safe_mode = clamp_config_mode(mode);
+        self.save_printers_file_with_mode(&server_root.join("printers.conf"), safe_mode)?;
+        self.save_classes_file_with_mode(&server_root.join("classes.conf"), safe_mode)
     }
 }
 
@@ -871,7 +995,13 @@ fn write_printer_block(out: &mut String, p: &Printer, is_default: bool) {
         out.push_str(&format!("OrganizationalUnit {}\n", esc(v)));
     }
     if !p.is_class() {
-        out.push_str(&format!("DeviceURI {}\n", esc(&p.device_uri)));
+        // Validate DeviceURI on save and write directly into `out` without
+        // intermediate credential-bearing `String` temporaries (`CS-02`/`SCHED-02`).
+        if !p.device_uri.is_empty() && validate_device_uri(&p.device_uri, true).is_ok() {
+            out.push_str("DeviceURI ");
+            push_escaped(out, &p.device_uri);
+            out.push('\n');
+        }
         if let Some(v) = &p.port_monitor {
             out.push_str(&format!("PortMonitor {}\n", esc(v)));
         }
@@ -990,25 +1120,36 @@ fn int_list(v: &[i32]) -> String {
     v.iter().map(i32::to_string).collect::<Vec<_>>().join(",")
 }
 
+/// `cupsFilePutConf` escaping directly into `out` without allocating an
+/// intermediate buffer: `\` → `\\`, `#` → `\#`, newline → `\n`, CR → `\r`.
+fn push_escaped(out: &mut String, s: &str) {
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '#' => out.push_str("\\#"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            c => out.push(c),
+        }
+    }
+}
+
 /// `cupsFilePutConf` escaping: `\` → `\\`, `#` → `\#`, newline → `\n`,
 /// CR → `\r` (no quoting ever).
 fn esc(s: &str) -> String {
     let mut o = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '\\' => o.push_str("\\\\"),
-            '#' => o.push_str("\\#"),
-            '\n' => o.push_str("\\n"),
-            '\r' => o.push_str("\\r"),
-            c => o.push(c),
-        }
-    }
+    push_escaped(&mut o, s);
     o
 }
 
 /// Apply one directive inside a `<Printer>` or `<Class>` block.
 #[allow(clippy::ignored_unit_patterns, clippy::too_many_lines)]
-fn apply_printer_directive(p: &mut Printer, is_class: bool, name: &str, val: &str) {
+fn apply_printer_directive(
+    p: &mut Printer,
+    is_class: bool,
+    name: &str,
+    val: &str,
+) -> Result<(), String> {
     let yes = |v: &str| {
         v.eq_ignore_ascii_case("yes")
             || v.eq_ignore_ascii_case("on")
@@ -1036,7 +1177,15 @@ fn apply_printer_directive(p: &mut Printer, is_class: bool, name: &str, val: &st
         _ if name.eq_ignore_ascii_case("OrganizationalUnit") => {
             p.organizational_unit = Some(val.to_string());
         }
-        _ if name.eq_ignore_ascii_case("DeviceURI") => p.device_uri = val.to_string(),
+        _ if name.eq_ignore_ascii_case("DeviceURI") => {
+            // Validate DeviceURI on load so malformed/schemeless URIs (e.g.
+            // `//user:pass@host` from CS-03) or traversal URIs are rejected
+            // without echoing raw credential-bearing input in diagnostics.
+            if let Err(e) = validate_device_uri(val, true) {
+                return Err(format!("DeviceURI rejected ({e})"));
+            }
+            p.set_device_uri(val);
+        }
         _ if name.eq_ignore_ascii_case("PortMonitor") => {
             if val.eq_ignore_ascii_case("none") {
                 p.port_monitor = None;
@@ -1141,6 +1290,7 @@ fn apply_printer_directive(p: &mut Printer, is_class: bool, name: &str, val: &st
         }
         _ => {}
     }
+    Ok(())
 }
 
 // ---------- hardened atomic file I/O ----------
@@ -1223,36 +1373,56 @@ pub fn now() -> i64 {
 }
 
 /// RFC 4122 version 4 UUID generated from OS CSPRNG (`/dev/urandom`).
+///
+/// Fails closed (panics) rather than silently degrading to weak entropy if the
+/// OS CSPRNG is unavailable. Call [`try_uuid_v4`] for fallible error handling.
+///
+/// # Panics
+/// Panics if `/dev/urandom` cannot be opened or read.
 #[must_use]
 pub fn uuid_v4() -> String {
-    let mut bytes = [0u8; 16];
-    let mut src = File::open("/dev/urandom").ok();
-    fill_random_bytes(src.as_mut(), &mut bytes);
-    format_uuid_v4(bytes)
+    try_uuid_v4().expect("OS CSPRNG (/dev/urandom) unavailable for UUID v4 generation")
 }
 
-fn fill_random_bytes<R: Read>(src: Option<&mut R>, out: &mut [u8; 16]) {
-    if let Some(r) = src {
-        if r.read_exact(out).is_ok() {
-            return;
+/// Fallible RFC 4122 version 4 UUID generation backed strictly by OS CSPRNG
+/// (`/dev/urandom`), retrying `EINTR` and failing closed on I/O errors or EOF.
+///
+/// # Errors
+/// Returns an I/O error if `/dev/urandom` cannot be opened or fails to produce
+/// 16 random bytes.
+pub fn try_uuid_v4() -> io::Result<String> {
+    try_uuid_v4_from_path(Path::new("/dev/urandom"))
+}
+
+fn try_uuid_v4_from_path(path: &Path) -> io::Result<String> {
+    let mut file = loop {
+        match File::open(path) {
+            Ok(f) => break f,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    };
+    let mut bytes = [0u8; 16];
+    fill_os_random_from(&mut file, &mut bytes)?;
+    Ok(format_uuid_v4(bytes))
+}
+
+fn fill_os_random_from<R: Read>(src: &mut R, out: &mut [u8; 16]) -> io::Result<()> {
+    let mut filled = 0;
+    while filled < out.len() {
+        match src.read(&mut out[filled..]) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "short read from OS CSPRNG",
+                ));
+            }
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
         }
     }
-    let c = UUID_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    let pid = u64::from(std::process::id());
-    let mut h1 = RandomState::new().build_hasher();
-    h1.write_u64(c);
-    h1.write_u128(nanos);
-    h1.write_u64(pid);
-    let a = h1.finish();
-    let mut h2 = RandomState::new().build_hasher();
-    h2.write_u64(a ^ 0x9e37_79b9_7f4a_7c15);
-    h2.write_u64(c.wrapping_add(1));
-    let b = h2.finish();
-    out[..8].copy_from_slice(&a.to_le_bytes());
-    out[8..].copy_from_slice(&b.to_le_bytes());
+    Ok(())
 }
 
 fn format_uuid_v4(mut bytes: [u8; 16]) -> String {
@@ -1346,6 +1516,35 @@ mod tests {
 
     #[test]
     fn uuid_v4_csprng_unique_within_same_second() {
+        struct FlakyRng {
+            step: usize,
+        }
+        impl Read for FlakyRng {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.step += 1;
+                match self.step {
+                    1 => Err(io::Error::new(io::ErrorKind::Interrupted, "eintr")),
+                    2 => {
+                        let n = buf.len().min(5);
+                        buf[..n].fill(0x11);
+                        Ok(n)
+                    }
+                    3 => Err(io::Error::new(io::ErrorKind::Interrupted, "eintr2")),
+                    _ => {
+                        let n = buf.len();
+                        buf.fill(0x22);
+                        Ok(n)
+                    }
+                }
+            }
+        }
+        struct ErrRng;
+        impl Read for ErrRng {
+            fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::new(io::ErrorKind::PermissionDenied, "denied"))
+            }
+        }
+
         let mut set = HashSet::new();
         for _ in 0..256 {
             let u = uuid_v4();
@@ -1355,13 +1554,27 @@ mod tests {
             assert!(matches!(b[19], b'8' | b'9' | b'a' | b'b'));
             assert!(set.insert(u), "UUID collision within same second");
         }
-        // Test fallback path too.
-        let mut a = [0u8; 16];
-        let mut b = [0u8; 16];
-        fill_random_bytes::<io::Empty>(None, &mut a);
+        // Verify fallible CSPRNG helper retries EINTR, handles partial chunks,
+        // and fails closed on EOF, read error, or missing device (RNG-02).
+        let mut out = [0u8; 16];
+        fill_os_random_from(&mut FlakyRng { step: 0 }, &mut out).unwrap();
+        assert_eq!(&out[..5], &[0x11; 5]);
+        assert_eq!(&out[5..], &[0x22; 11]);
         let mut empty = io::empty();
-        fill_random_bytes(Some(&mut empty), &mut b);
-        assert_ne!(a, b);
+        assert_eq!(
+            fill_os_random_from(&mut empty, &mut out)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+        assert_eq!(
+            fill_os_random_from(&mut ErrRng, &mut out)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert!(try_uuid_v4_from_path(Path::new("/nonexistent/yindle/urandom")).is_err());
+        assert_eq!(try_uuid_v4().unwrap().len(), 36);
     }
 
     #[test]
@@ -1907,6 +2120,125 @@ Printer dp1
         assert_eq!(err.raw_os_error(), Some(40)); // ELOOP
         let err2 = reg.load_classes_file(&link).unwrap_err();
         assert_eq!(err2.raw_os_error(), Some(40)); // ELOOP
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn printer_debug_redacts_device_uri_and_drop_zeroizes() {
+        let mut p = Printer::new(
+            "cred_p",
+            "ipps://alice:SuperSecret99@print.example/ipp/print",
+        );
+        let dbg = format!("{p:?}");
+        assert!(dbg.contains("cred_p"));
+        assert!(dbg.contains("ipps://***@print.example/ipp/print"));
+        assert!(!dbg.contains("SuperSecret99"));
+        assert!(!dbg.contains("alice"));
+
+        // Registry Debug also inherits Printer's redacting Debug.
+        let mut reg = Registry::default();
+        reg.add(p.clone());
+        let reg_dbg = format!("{reg:?}");
+        assert!(!reg_dbg.contains("SuperSecret99"));
+        assert!(reg_dbg.contains("ipps://***@print.example/ipp/print"));
+
+        // set_device_uri replaces URI and device_uri_has_credentials detects secrets.
+        assert!(device_uri_has_credentials(&p.device_uri));
+        p.set_device_uri("ipp://print.example/ipp/print");
+        assert!(!device_uri_has_credentials(&p.device_uri));
+        assert!(!device_uri_has_credentials(""));
+
+        // Exercise zeroize helpers directly on non-empty and empty buffers.
+        let mut s = String::from("ipps://u:hunter2@host/ipp");
+        zeroize_string(&mut s);
+        assert_eq!(s, "");
+        let mut empty_v: Vec<u8> = Vec::new();
+        zeroize_vec(&mut empty_v);
+        assert_eq!(empty_v, Vec::<u8>::new());
+        let guard = ZeroizeGuard(b"secret-printers-conf".to_vec());
+        drop(guard);
+    }
+
+    #[test]
+    fn sched02_permission_clamping_and_device_uri_validation_on_load_save() {
+        assert_eq!(clamp_config_mode(0o640), 0o640);
+        assert_eq!(clamp_config_mode(0o600), 0o600);
+        assert_eq!(clamp_config_mode(0o666), 0o660);
+        assert_eq!(clamp_config_mode(0o644), 0o640);
+        assert_eq!(clamp_config_mode(0o7777), 0o660);
+        assert_eq!(clamp_config_mode(0o007), 0o600);
+
+        // Saving with overly permissive mode 0o666 clamps world bits away.
+        let dir = temp_dir("clamp-perm");
+        let mut reg = Registry::default();
+        reg.add(Printer::new(
+            "p1",
+            "ipps://alice:s3cr3t@192.0.2.1/ipp/print",
+        ));
+        reg.add(Printer::new("bad_in_mem", "//evil:badpass@192.0.2.9/ipp"));
+        reg.add(Printer::new("empty_uri", ""));
+        reg.add(Printer::new_class("cls1"));
+        reg.save_all(&dir, 0o666).unwrap();
+
+        #[cfg(unix)]
+        {
+            let pm = fs::metadata(dir.join("printers.conf"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            let cm = fs::metadata(dir.join("classes.conf"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(
+                pm & 0o007,
+                0,
+                "printers.conf must never be world-accessible"
+            );
+            assert_eq!(cm & 0o007, 0, "classes.conf must never be world-accessible");
+            assert_eq!(pm, 0o660);
+            assert_eq!(cm, 0o660);
+        }
+
+        // Invalid in-memory schemeless DeviceURI must NOT be serialized to printers.conf!
+        let saved_text = fs::read_to_string(dir.join("printers.conf")).unwrap();
+        assert!(!saved_text.contains("//evil:badpass@192.0.2.9/ipp"));
+        assert!(!saved_text.contains("badpass"));
+        assert!(saved_text.contains("DeviceURI ipps://alice:s3cr3t@192.0.2.1/ipp/print\n"));
+        assert!(!saved_text.contains("DeviceURI \n"));
+
+        // Loading printers.conf with schemeless / traversal / bad DeviceURI or bad printer name
+        // must emit diagnostics WITHOUT leaking secrets and leave DeviceURI unset.
+        let bad_conf = "\
+<Printer evil_schemeless>
+DeviceURI //bob:TopSecret42@printer.local/ipp/print
+</Printer>
+<Printer evil_trav>
+DeviceURI ipp://printer.local/../../etc/passwd
+</Printer>
+<Printer ../badname>
+DeviceURI ipp://printer.local/ipp/print
+</Printer>
+<Printer ok_file>
+DeviceURI file:///dev/null
+</Printer>
+";
+        let mut reg2 = Registry::default();
+        let errs = reg2.load_printers_conf(io::Cursor::new(bad_conf.as_bytes()));
+        assert_eq!(errs.len(), 3, "expected 3 validation errors: {errs:?}");
+        for err in &errs {
+            assert!(
+                !err.contains("TopSecret42"),
+                "load diagnostic leaked secret: {err}"
+            );
+        }
+        assert_eq!(reg2.find("evil_schemeless").unwrap().device_uri, "");
+        assert_eq!(reg2.find("evil_trav").unwrap().device_uri, "");
+        assert!(reg2.find("../badname").is_none());
+        assert_eq!(reg2.find("ok_file").unwrap().device_uri, "file:///dev/null");
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

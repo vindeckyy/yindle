@@ -83,7 +83,11 @@ pub fn send_status(resp: &mut IppMessage, code: u16, message: impl Into<String>)
 }
 
 /// `ippCreateRequestedArray()` — names from the request's
-/// `requested-attributes` keyword attr; `None` = all attrs.
+/// `requested-attributes` keyword attr; `None` = omitted (all non-opt-in attrs).
+///
+/// When `requested-attributes` is present with malformed non-keyword/non-name
+/// values, returns `Some(Vec::new())` rather than `None` so malformed filters
+/// never silently expand to returning every attribute (`IPP-04`).
 #[must_use]
 pub fn requested_attrs(req: &IppMessage) -> Option<Vec<String>> {
     let attr = req.find(tags::OPERATION, "requested-attributes")?;
@@ -91,15 +95,14 @@ pub fn requested_attrs(req: &IppMessage) -> Option<Vec<String>> {
         .values
         .iter()
         .filter_map(|v| match v {
-            Value::Keyword(t) | Value::Name(t) => Some(t.as_str().to_string()),
+            Value::Keyword(t) | Value::Name(t) => {
+                let s = t.as_str();
+                (!s.is_empty()).then(|| s.into_owned())
+            }
             _ => None,
         })
         .collect();
-    if names.is_empty() {
-        None
-    } else {
-        Some(names)
-    }
+    Some(names)
 }
 
 /// IPP job-attribute names — the bases for `xxx-default`/`xxx-supported`
@@ -694,7 +697,14 @@ fn stored_attrs(p: &Printer, ctx: &Ctx, ppd_caps: Option<&PpdCapabilities>) -> V
                     p.device_uri
                         .split_once(':')
                         .map(|(scheme, _)| scheme)
-                        .filter(|s| !s.is_empty())
+                        .filter(|s| {
+                            let b = s.as_bytes();
+                            !b.is_empty()
+                                && b[0].is_ascii_alphabetic()
+                                && b[1..].iter().all(|c| {
+                                    c.is_ascii_alphanumeric() || matches!(c, b'+' | b'-' | b'.')
+                                })
+                        })
                         .unwrap_or("Unknown")
                 })
                 .into(),
@@ -1811,4 +1821,44 @@ pub fn common_data(ctx: &Ctx) -> Vec<Attribute> {
         .collect(),
     );
     v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn requested_attrs_malformed_never_falls_back_to_all() {
+        let mut msg = IppMessage::new(ipp_codec::ops::op::GET_PRINTER_ATTRIBUTES);
+        assert_eq!(requested_attrs(&msg), None);
+        assert!(wants(&None, "printer-name"));
+        assert!(!wants(&None, "media-col-database"));
+
+        msg.push(
+            tags::OPERATION,
+            Attribute::new(
+                "requested-attributes",
+                tags::INTEGER,
+                vec![Value::Integer(42)],
+            ),
+        );
+        let ra = requested_attrs(&msg);
+        assert_eq!(ra, Some(Vec::new()));
+        assert!(!wants(&ra, "printer-name"));
+        assert!(!wants(&ra, "device-uri"));
+
+        let mut all_msg = IppMessage::new(ipp_codec::ops::op::GET_PRINTER_ATTRIBUTES);
+        all_msg.push(
+            tags::OPERATION,
+            Attribute::new(
+                "requested-attributes",
+                tags::KEYWORD,
+                vec![Value::Keyword("all".into())],
+            ),
+        );
+        let ra_all = requested_attrs(&all_msg);
+        assert_eq!(ra_all, Some(vec!["all".to_string()]));
+        assert!(wants(&ra_all, "printer-name"));
+        assert!(!wants(&ra_all, "media-col-database"));
+    }
 }

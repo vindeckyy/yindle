@@ -14,7 +14,7 @@ use crate::admin_ops;
 use crate::common::{copy_printer_attrs, new_response, requested_attrs, send_status};
 use crate::ctx::{Ctx, DispatchOutcome};
 use crate::jobs_ops;
-use crate::security::{authorize_op, check_printer_user_allowed};
+use crate::security::{authorize_op, check_printer_user_allowed, enforce_printer_user_allowed};
 use crate::sub_ops;
 
 /// `cupsdProcessIPPRequest()` — validate, authorize, and execute one IPP
@@ -154,6 +154,25 @@ fn validate_preamble<'a>(
             "Bad \"attributes-natural-language\" value.",
         );
         return Err(());
+    }
+
+    // Validate `requested-attributes` syntax when present (`IPP-04`): every
+    // value must be a non-empty keyword (or legacy name) so malformed types
+    // never silently fall back to returning all attributes.
+    if let Some(ra_attr) = req.find(tags::OPERATION, "requested-attributes") {
+        let valid = !ra_attr.values.is_empty()
+            && ra_attr.values.iter().all(|v| match v {
+                Value::Keyword(t) | Value::Name(t) => !t.as_str().is_empty(),
+                _ => false,
+            });
+        if !valid {
+            send_status(
+                resp,
+                status::ERROR_BAD_REQUEST,
+                "Bad \"requested-attributes\" value.",
+            );
+            return Err(());
+        }
     }
 
     let needs_uri = !matches!(
@@ -322,6 +341,9 @@ fn resolve_printer_for_read(
     if !authorize_op(ctx, outcome, &policy, op_code, None, Some(&printer.name)) {
         return None;
     }
+    if !enforce_printer_user_allowed(ctx, outcome, &printer, op_code) {
+        return None;
+    }
     Some(printer)
 }
 
@@ -390,6 +412,9 @@ fn get_default(req: &IppMessage, outcome: &mut DispatchOutcome, ctx: &Ctx<'_>) {
         );
         return;
     };
+    if !enforce_printer_user_allowed(ctx, outcome, &p, op::CUPS_GET_DEFAULT) {
+        return;
+    }
     let ra = requested_attrs(req);
     let qcount = ctx.queued_job_count_for(&p);
     copy_printer_attrs(&mut outcome.response, &p, ctx, &ra, qcount);
