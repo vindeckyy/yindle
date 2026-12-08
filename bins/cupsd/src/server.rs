@@ -17,12 +17,12 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Read};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::fd::{AsRawFd, OwnedFd};
-use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use authn::{AuthBackend, AuthSchemePolicy, Authenticator};
@@ -61,123 +61,404 @@ pub const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 
 const AUTH_FAILURE_WINDOW: Duration = Duration::from_secs(60);
 const AUTH_LOCKOUT_THRESHOLD: u32 = 5;
+const AUTH_ACCOUNT_LOCKOUT_THRESHOLD: u32 = 10;
+const AUTH_PREFIX_SPRAY_THRESHOLD: u32 = 15;
 const AUTH_LOCKOUT_DURATION: Duration = Duration::from_secs(30);
 const AUTH_THROTTLE_MAX_SOURCES: usize = 4096;
+const AUTH_IDENTITY_MAX_LEN: usize = 256;
 
-static UNIX_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+const AUTH_MAX_CONCURRENT: usize = 8;
+const AUTH_MAX_CONCURRENT_PER_SOURCE_REMOTE: usize = 2;
+const AUTH_MAX_CONCURRENT_PER_SOURCE_LOCAL: usize = 4;
+const AUTH_CONCURRENCY_WAIT: Duration = Duration::from_millis(250);
+
+/// Canonicalize a source IP into a prefix key: IPv4 `/32`, IPv4-mapped IPv6
+/// normalized to IPv4 `/32`, IPv6 loopback `::1` preserved, remote IPv6 masked
+/// to `/64` to resist IID rotation.
+fn canonical_source_prefix(addr: IpAddr) -> IpAddr {
+    match addr {
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                IpAddr::V4(v4)
+            } else if v6.is_loopback() {
+                IpAddr::V6(v6)
+            } else {
+                let s = v6.segments();
+                IpAddr::V6(Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0))
+            }
+        }
+    }
+}
+
+/// Source identity for auth throttling and concurrency limiting.
+///
+/// Unix-socket connections key by kernel `SO_PEERCRED` UID so one local user
+/// cannot lock out another local user (AUTH-04); TCP connections key by
+/// canonical source prefix (IPv4 `/32` or IPv6 `/64`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum ThrottleSource {
+    PeerUid(u32),
+    Ip(IpAddr),
+}
+
+impl ThrottleSource {
+    fn from_conn(conn: &ConnContext) -> Self {
+        if let Some(uid) = conn.peer_uid {
+            Self::PeerUid(uid)
+        } else {
+            Self::Ip(canonical_source_prefix(conn.client_addr))
+        }
+    }
+
+    fn is_local(self) -> bool {
+        match self {
+            Self::PeerUid(_) => true,
+            Self::Ip(ip) => is_loopback_ip(ip),
+        }
+    }
+
+    fn remote_prefix(self) -> Option<IpAddr> {
+        match self {
+            Self::PeerUid(_) => None,
+            Self::Ip(ip) if is_loopback_ip(ip) => None,
+            Self::Ip(ip) => Some(ip),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum ThrottleIdentity {
+    BasicUser(String),
+    Bearer,
+    Other,
+}
+
+fn extract_throttle_identity(raw_header: &str) -> ThrottleIdentity {
+    match authn::parse(raw_header) {
+        Some(creds) if creds.scheme.eq_ignore_ascii_case("basic") && !creds.user.is_empty() => {
+            let user: String = creds.user.chars().take(AUTH_IDENTITY_MAX_LEN).collect();
+            ThrottleIdentity::BasicUser(user)
+        }
+        Some(creds) if creds.scheme.eq_ignore_ascii_case("bearer") => ThrottleIdentity::Bearer,
+        _ => ThrottleIdentity::Other,
+    }
+}
 
 #[derive(Debug, Clone)]
-struct SourceAuthState {
+struct AuthBucket {
     failures: u32,
     last_failure: Instant,
     blocked_until: Option<Instant>,
 }
 
-struct StateAuthThrottle {
-    metrics_ref: Weak<Metrics>,
-    sources: HashMap<IpAddr, SourceAuthState>,
+/// Bounded, identity-scoped authentication throttle (AUTH-01 & AUTH-04).
+///
+/// - Tracks failures by `(source_prefix_or_peer_uid, identity)`.
+/// - Tracks per-account failures across IPs (`by_account`) to stop distributed
+///   password spraying.
+/// - Tracks per-remote-prefix total failures (`by_prefix`, exempting loopback
+///   and Unix sockets) to stop single-host username-rotation spraying.
+/// - Never resets a different identity's failure record or the shared Bearer/
+///   prefix buckets on a valid login.
+/// - Never evicts actively-blocked entries when at capacity (4096 entries).
+#[derive(Debug, Default)]
+pub struct AuthThrottle {
+    source_identity: HashMap<(ThrottleSource, ThrottleIdentity), AuthBucket>,
+    accounts: HashMap<String, AuthBucket>,
+    prefixes: HashMap<IpAddr, AuthBucket>,
 }
 
-static AUTH_THROTTLES: OnceLock<Mutex<HashMap<usize, StateAuthThrottle>>> = OnceLock::new();
+impl AuthThrottle {
+    /// Create an empty authentication throttle table.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
 
-fn with_state_throttle<R>(
-    state: &DaemonState,
-    f: impl FnOnce(&mut HashMap<IpAddr, SourceAuthState>) -> R,
-) -> R {
-    let lock = AUTH_THROTTLES.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut all = lock
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    all.retain(|_, entry| entry.metrics_ref.strong_count() > 0);
-    let key = Arc::as_ptr(&state.metrics) as usize;
-    let entry = all.entry(key).or_insert_with(|| StateAuthThrottle {
-        metrics_ref: Arc::downgrade(&state.metrics),
-        sources: HashMap::new(),
-    });
-    f(&mut entry.sources)
-}
+    fn check(
+        &mut self,
+        source: ThrottleSource,
+        identity: &ThrottleIdentity,
+        now: Instant,
+    ) -> Result<(), u64> {
+        let mut max_retry: Option<u64> = None;
+        if let Err(r) = check_bucket(&mut self.source_identity, &(source, identity.clone()), now) {
+            max_retry = Some(max_retry.map_or(r, |cur| cur.max(r)));
+        }
+        if let ThrottleIdentity::BasicUser(ref user) = identity {
+            if let Err(r) = check_bucket(&mut self.accounts, user, now) {
+                max_retry = Some(max_retry.map_or(r, |cur| cur.max(r)));
+            }
+        }
+        if let Some(prefix) = source.remote_prefix() {
+            if let Err(r) = check_bucket(&mut self.prefixes, &prefix, now) {
+                max_retry = Some(max_retry.map_or(r, |cur| cur.max(r)));
+            }
+        }
+        match max_retry {
+            Some(secs) => Err(secs),
+            None => Ok(()),
+        }
+    }
 
-fn check_auth_throttle(state: &DaemonState, addr: IpAddr, now: Instant) -> Result<(), u64> {
-    with_state_throttle(state, |sources| {
-        let Some(rec) = sources.get_mut(&addr) else {
-            return Ok(());
+    fn record_failure(
+        &mut self,
+        source: ThrottleSource,
+        identity: &ThrottleIdentity,
+        now: Instant,
+        max_entries: usize,
+    ) -> Duration {
+        let d_pair = record_bucket_failure(
+            &mut self.source_identity,
+            (source, identity.clone()),
+            AUTH_LOCKOUT_THRESHOLD,
+            max_entries,
+            now,
+        );
+        let d_acct = if let ThrottleIdentity::BasicUser(ref user) = identity {
+            record_bucket_failure(
+                &mut self.accounts,
+                user.clone(),
+                AUTH_ACCOUNT_LOCKOUT_THRESHOLD,
+                max_entries,
+                now,
+            )
+        } else {
+            Duration::ZERO
         };
-        if let Some(until) = rec.blocked_until {
-            if now < until {
-                return Err(until.duration_since(now).as_secs().max(1));
-            }
-            rec.blocked_until = None;
-            rec.failures = 0;
-        }
-        if now.saturating_duration_since(rec.last_failure) > AUTH_FAILURE_WINDOW {
-            sources.remove(&addr);
-        }
-        Ok(())
-    })
-}
+        let d_prefix = if let Some(prefix) = source.remote_prefix() {
+            record_bucket_failure(
+                &mut self.prefixes,
+                prefix,
+                AUTH_PREFIX_SPRAY_THRESHOLD,
+                max_entries,
+                now,
+            )
+        } else {
+            Duration::ZERO
+        };
+        d_pair.max(d_acct).max(d_prefix)
+    }
 
-fn record_auth_failure(state: &DaemonState, addr: IpAddr, now: Instant) -> Duration {
-    with_state_throttle(state, |sources| {
-        if sources.len() >= AUTH_THROTTLE_MAX_SOURCES && !sources.contains_key(&addr) {
-            sources.retain(|_, v| {
-                now.saturating_duration_since(v.last_failure) <= AUTH_FAILURE_WINDOW
-                    || v.blocked_until.is_some_and(|u| u > now)
-            });
-            if sources.len() >= AUTH_THROTTLE_MAX_SOURCES {
-                if let Some(oldest) = sources
-                    .iter()
-                    .min_by_key(|(_, v)| v.last_failure)
-                    .map(|(&ip, _)| ip)
-                {
-                    sources.remove(&oldest);
+    /// Clear ONLY the exact `(source, BasicUser(user))` bucket on a verified
+    /// Basic login when that bucket is not actively blocked. Never clears any
+    /// other user's bucket, any cross-IP account bucket, any remote spray
+    /// prefix bucket, or the shared Bearer bucket (AUTH-01).
+    fn record_success(
+        &mut self,
+        source: ThrottleSource,
+        identity: &ThrottleIdentity,
+        authenticated_user: &str,
+        now: Instant,
+    ) {
+        if let ThrottleIdentity::BasicUser(ref attempted) = identity {
+            if attempted == authenticated_user {
+                let key = (source, identity.clone());
+                let is_blocked = self
+                    .source_identity
+                    .get(&key)
+                    .is_some_and(|b| b.blocked_until.is_some_and(|u| u > now));
+                if !is_blocked {
+                    self.source_identity.remove(&key);
                 }
             }
         }
+    }
+}
 
-        let rec = sources.entry(addr).or_insert(SourceAuthState {
-            failures: 0,
-            last_failure: now,
-            blocked_until: None,
+fn check_bucket<K: Eq + std::hash::Hash>(
+    map: &mut HashMap<K, AuthBucket>,
+    key: &K,
+    now: Instant,
+) -> Result<(), u64> {
+    let Some(rec) = map.get_mut(key) else {
+        return Ok(());
+    };
+    if let Some(until) = rec.blocked_until {
+        if now < until {
+            return Err(until.duration_since(now).as_secs().max(1));
+        }
+        rec.blocked_until = None;
+        rec.failures = 0;
+    }
+    if now.saturating_duration_since(rec.last_failure) > AUTH_FAILURE_WINDOW {
+        map.remove(key);
+    }
+    Ok(())
+}
+
+fn record_bucket_failure<K: Eq + std::hash::Hash + Clone>(
+    map: &mut HashMap<K, AuthBucket>,
+    key: K,
+    threshold: u32,
+    max_entries: usize,
+    now: Instant,
+) -> Duration {
+    if !map.contains_key(&key) && map.len() >= max_entries {
+        map.retain(|_, v| {
+            now.saturating_duration_since(v.last_failure) <= AUTH_FAILURE_WINDOW
+                || v.blocked_until.is_some_and(|u| u > now)
         });
-        if now.saturating_duration_since(rec.last_failure) > AUTH_FAILURE_WINDOW {
-            rec.failures = 0;
-            rec.blocked_until = None;
-        }
-        rec.failures = rec.failures.saturating_add(1);
-        rec.last_failure = now;
-
-        match rec.failures {
-            0 | 1 => Duration::ZERO,
-            2 => Duration::from_millis(25),
-            3 => Duration::from_millis(50),
-            4 => Duration::from_millis(100),
-            _ => {
-                if rec.failures >= AUTH_LOCKOUT_THRESHOLD {
-                    rec.blocked_until = Some(now + AUTH_LOCKOUT_DURATION);
-                }
-                Duration::from_millis(200)
+        if map.len() >= max_entries {
+            let oldest_unblocked = map
+                .iter()
+                .filter(|(_, v)| v.blocked_until.is_none_or(|u| u <= now))
+                .min_by_key(|(_, v)| v.last_failure)
+                .map(|(k, _)| k.clone());
+            if let Some(evict) = oldest_unblocked {
+                map.remove(&evict);
+            } else {
+                return Duration::from_millis(200);
             }
         }
-    })
+    }
+
+    let rec = map.entry(key).or_insert(AuthBucket {
+        failures: 0,
+        last_failure: now,
+        blocked_until: None,
+    });
+    if now.saturating_duration_since(rec.last_failure) > AUTH_FAILURE_WINDOW
+        && rec.blocked_until.is_none_or(|u| u <= now)
+    {
+        rec.failures = 0;
+        rec.blocked_until = None;
+    }
+    rec.failures = rec.failures.saturating_add(1);
+    rec.last_failure = now;
+
+    if rec.failures >= threshold {
+        rec.blocked_until = Some(now + AUTH_LOCKOUT_DURATION);
+        return Duration::from_millis(200);
+    }
+    match rec.failures {
+        0 | 1 => Duration::ZERO,
+        2 => Duration::from_millis(25),
+        3 => Duration::from_millis(50),
+        _ => Duration::from_millis(100),
+    }
 }
 
-fn record_auth_success(state: &DaemonState, addr: IpAddr) {
-    with_state_throttle(state, |sources| {
-        sources.remove(&addr);
-    });
+/// Bounded authentication concurrency limiter preventing pre-auth CPU/blocking-pool
+/// amplification from concurrent PAM/shadow verifications (AUTH-05).
+pub struct AuthConcurrencyLimiter {
+    global: Arc<Semaphore>,
+    per_source: Arc<Mutex<HashMap<ThrottleSource, usize>>>,
+    max_per_remote: usize,
+    max_per_local: usize,
+    wait_timeout: Duration,
+}
+
+impl AuthConcurrencyLimiter {
+    /// Default production limiter (8 global, 2 per remote prefix, 4 per local source).
+    #[must_use]
+    pub fn new() -> Self {
+        Self::with_limits(
+            AUTH_MAX_CONCURRENT,
+            AUTH_MAX_CONCURRENT_PER_SOURCE_REMOTE,
+            AUTH_MAX_CONCURRENT_PER_SOURCE_LOCAL,
+            AUTH_CONCURRENCY_WAIT,
+        )
+    }
+
+    /// Construct a limiter with explicit concurrency caps (for testing).
+    #[must_use]
+    pub fn with_limits(
+        global_max: usize,
+        max_per_remote: usize,
+        max_per_local: usize,
+        wait_timeout: Duration,
+    ) -> Self {
+        Self {
+            global: Arc::new(Semaphore::new(global_max.max(1))),
+            per_source: Arc::new(Mutex::new(HashMap::new())),
+            max_per_remote: max_per_remote.max(1),
+            max_per_local: max_per_local.max(1),
+            wait_timeout,
+        }
+    }
+
+    async fn acquire(&self, source: ThrottleSource) -> Option<AuthConcurrencyPermit> {
+        let limit = if source.is_local() {
+            self.max_per_local
+        } else {
+            self.max_per_remote
+        };
+        {
+            let mut map = self
+                .per_source
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let cnt = map.entry(source).or_insert(0);
+            if *cnt >= limit {
+                return None;
+            }
+            *cnt += 1;
+        }
+        let source_guard = SourceAuthInFlightGuard {
+            per_source: Arc::clone(&self.per_source),
+            source,
+        };
+        let global_permit =
+            tokio::time::timeout(self.wait_timeout, Arc::clone(&self.global).acquire_owned())
+                .await
+                .ok()?
+                .ok()?;
+        Some(AuthConcurrencyPermit {
+            _global: global_permit,
+            _source: source_guard,
+        })
+    }
+}
+
+impl Default for AuthConcurrencyLimiter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+struct SourceAuthInFlightGuard {
+    per_source: Arc<Mutex<HashMap<ThrottleSource, usize>>>,
+    source: ThrottleSource,
+}
+
+impl Drop for SourceAuthInFlightGuard {
+    fn drop(&mut self) {
+        let mut map = self
+            .per_source
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(cnt) = map.get_mut(&self.source) {
+            if *cnt <= 1 {
+                map.remove(&self.source);
+            } else {
+                *cnt -= 1;
+            }
+        }
+    }
+}
+
+struct AuthConcurrencyPermit {
+    _global: OwnedSemaphorePermit,
+    _source: SourceAuthInFlightGuard,
 }
 
 /// All shared runtime state held by the daemon and passed to listeners & handlers.
 pub struct DaemonState {
     pub cfg: Arc<RwLock<Arc<Config>>>,
     pub httpd_cfg: Arc<RwLock<Arc<ServerConfig>>>,
+    pub config_gen: Arc<AtomicU64>,
     pub registry: Arc<RwLock<Registry>>,
     pub jobs: Arc<RwLock<Jobs>>,
     pub mime: Arc<RwLock<Arc<MimeDb>>>,
     pub subs: Arc<RwLock<Subscriptions>>,
     pub dnssd: Arc<RwLock<Option<Advertiser>>>,
     pub tls: Arc<RwLock<Option<ReloadableTls>>>,
+    pub client_ca_active: Arc<AtomicBool>,
     pub authenticator: Arc<Authenticator>,
+    pub auth_throttle: Arc<Mutex<AuthThrottle>>,
+    pub auth_limiter: Arc<AuthConcurrencyLimiter>,
     pub log: Arc<LogManager>,
     pub metrics: Arc<Metrics>,
     pub dbus: Arc<Notifier>,
@@ -189,6 +470,17 @@ pub struct DaemonState {
 }
 
 impl DaemonState {
+    /// Current configuration generation counter (incremented on every SIGHUP reload).
+    #[must_use]
+    pub fn config_generation(&self) -> u64 {
+        self.config_gen.load(Ordering::Acquire)
+    }
+
+    /// Increment configuration generation counter after a successful reload.
+    #[must_use]
+    pub fn bump_config_generation(&self) -> u64 {
+        self.config_gen.fetch_add(1, Ordering::AcqRel) + 1
+    }
     /// Snapshot the current [`Config`].
     #[must_use]
     pub fn current_cfg(&self) -> Arc<Config> {
@@ -428,7 +720,13 @@ fn validate_optional_client_ca(path: &Path) -> Result<bool, String> {
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| format!("invalid optional client CA PEM {}: {e}", path.display()))?;
     let mut roots = rustls::RootCertStore::empty();
-    let (added, _ignored) = roots.add_parsable_certificates(certs);
+    let (added, ignored) = roots.add_parsable_certificates(certs);
+    if ignored > 0 {
+        return Err(format!(
+            "optional client CA {} contains {ignored} unparsable certificate(s)",
+            path.display()
+        ));
+    }
     if added == 0 {
         return Err(format!(
             "optional client CA {} contains no valid certificates",
@@ -446,16 +744,64 @@ fn validate_optional_client_ca(path: &Path) -> Result<bool, String> {
     Ok(true)
 }
 
+/// Return whether `YINDLE_MTLS_REQUIRE` / `PRESSWORK_MTLS_REQUIRE` is enabled.
+pub fn mtls_required_from_env() -> io::Result<bool> {
+    Ok(resolve_mtls_env()?.is_some_and(|(_, req)| req))
+}
+
+/// Enforce CT-02: when `YINDLE_MTLS_REQUIRE` is enabled, fail closed if any
+/// non-SSL TCP listener is configured so mandatory client-certificate
+/// verification cannot be bypassed over a plaintext TCP port.
+pub fn validate_mtls_listeners(cfg: &Config, mtls_required: bool) -> io::Result<()> {
+    if !mtls_required {
+        return Ok(());
+    }
+    if let Some(plain) = cfg
+        .cupsd
+        .listeners
+        .iter()
+        .find(|l| !l.ssl && matches!(l.addr, ListenAddr::Tcp(_)))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "YINDLE_MTLS_REQUIRE is enabled but non-SSL TCP listener {:?} is configured; use SSLListen/SSLPort for all TCP listeners",
+                plain.addr
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// Convert `cups_config::TlsOptions` + optional mTLS CA path into [`cups_tls::TlsConfig`],
 /// validating through [`TlsConfig::from_ssl_options_str`].
 pub fn build_tls_config(opts: &TlsOptions, ssl_dir: &Path) -> io::Result<TlsConfig> {
-    build_tls_config_with_mtls(opts, ssl_dir, resolve_mtls_env()?)
+    build_tls_config_with_mtls(opts, ssl_dir, resolve_mtls_env()?, false, false)
+}
+
+/// Like [`build_tls_config`], for `SIGHUP` hot-reload (CT-03): never silently
+/// downgrades previously active optional client auth to `ClientAuth::None`
+/// when `client-ca.pem` becomes invalid, unreadable, or missing during rotation.
+pub fn build_tls_config_for_reload(
+    opts: &TlsOptions,
+    ssl_dir: &Path,
+    prev_client_ca_active: bool,
+) -> io::Result<TlsConfig> {
+    build_tls_config_with_mtls(
+        opts,
+        ssl_dir,
+        resolve_mtls_env()?,
+        true,
+        prev_client_ca_active,
+    )
 }
 
 fn build_tls_config_with_mtls(
     opts: &TlsOptions,
     ssl_dir: &Path,
     mtls_env: Option<(PathBuf, bool)>,
+    is_reload: bool,
+    prev_client_ca_active: bool,
 ) -> io::Result<TlsConfig> {
     let mut tokens: Vec<&'static str> = Vec::new();
     match opts.min_version {
@@ -482,15 +828,30 @@ fn build_tls_config_with_mtls(
             ClientAuth::OptionalCaFile(ca_path)
         };
     } else {
-        // Optional auto-discovered `{ssl_dir}/client-ca.pem`: must be a valid non-symlink CA file;
-        // malformed/symlinked files log an error and NEVER disable server TLS.
+        // Optional auto-discovered `{ssl_dir}/client-ca.pem`: must be a valid non-symlink CA file.
+        // At startup (L-5), a malformed/symlinked optional CA logs an error without disabling TLS.
+        // On SIGHUP reload (CT-03), invalid/unreadable CA files or removing a previously active CA
+        // fail the reload so the previous verifier is retained rather than silently downgraded!
         let default_ca = ssl_dir.join("client-ca.pem");
         match validate_optional_client_ca(&default_ca) {
             Ok(true) => {
                 tls_cfg.client_auth = ClientAuth::OptionalCaFile(default_ca);
             }
-            Ok(false) => {}
+            Ok(false) => {
+                if is_reload && prev_client_ca_active {
+                    return Err(io::Error::new(
+                        io::ErrorKind::NotFound,
+                        format!(
+                            "client CA {} disappeared during reload while client auth was active; refusing to downgrade to ClientAuth::None",
+                            default_ca.display()
+                        ),
+                    ));
+                }
+            }
             Err(msg) => {
+                if is_reload {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, msg));
+                }
                 tracing::error!("{msg}");
             }
         }
@@ -515,13 +876,27 @@ pub fn effective_ssl_dir(cfg: &Config, server_root: &Path) -> PathBuf {
 
 /// Initialize [`ReloadableTls`] from `cfg` and `server_root`.
 ///
-/// **Fail-closed invariant**: returns `Err` whenever an explicit `SSLListen` or
-/// `SSLPort` listener is configured and TLS initialization fails.
+/// **Fail-closed invariants**:
+/// - Returns `Err` whenever an explicit `SSLListen`/`SSLPort` listener is
+///   configured and TLS initialization fails.
+/// - Returns `Err` when `YINDLE_MTLS_REQUIRE` is enabled and any non-SSL TCP
+///   listener is configured (CT-02).
 pub fn init_tls(
     cfg: &Config,
     server_root: &Path,
     log: &LogManager,
 ) -> io::Result<Option<ReloadableTls>> {
+    Ok(init_tls_with_info(cfg, server_root, log)?.0)
+}
+
+/// Like [`init_tls`], also returning whether client-certificate authentication
+/// (`client-ca.pem` or `YINDLE_MTLS_CA`) is active so `SIGHUP` reloads can
+/// enforce CT-03 without silently downgrading.
+pub fn init_tls_with_info(
+    cfg: &Config,
+    server_root: &Path,
+    log: &LogManager,
+) -> io::Result<(Option<ReloadableTls>, bool)> {
     init_tls_with_mtls(cfg, server_root, log, resolve_mtls_env())
 }
 
@@ -530,7 +905,7 @@ fn init_tls_with_mtls(
     server_root: &Path,
     log: &LogManager,
     mtls_env_res: io::Result<Option<(PathBuf, bool)>>,
-) -> io::Result<Option<ReloadableTls>> {
+) -> io::Result<(Option<ReloadableTls>, bool)> {
     let ssl_dir = effective_ssl_dir(cfg, server_root);
     let cn = cfg.cupsd.server_name.clone().unwrap_or_else(local_hostname);
     let has_ssl_listener = cfg.cupsd.listeners.iter().any(|l| l.ssl);
@@ -538,26 +913,37 @@ fn init_tls_with_mtls(
     let mtls_env = mtls_env_res.inspect_err(|e| {
         log.err(Level::Error, format!("Invalid mTLS configuration: {e}"));
     })?;
+    let mtls_required = mtls_env.as_ref().is_some_and(|(_, require)| *require);
+    validate_mtls_listeners(cfg, mtls_required).inspect_err(|e| {
+        log.err(Level::Error, format!("{e}"));
+    })?;
+
     if mtls_env.is_none() {
         if let Err(msg) = validate_optional_client_ca(&ssl_dir.join("client-ca.pem")) {
             log.err(Level::Error, msg);
         }
     }
 
-    let tls_cfg =
-        match build_tls_config_with_mtls(&cfg.cupsd.tls_options, &ssl_dir, mtls_env.clone()) {
-            Ok(c) => c,
-            Err(e) => {
-                if has_ssl_listener {
-                    return Err(e);
-                }
-                log.err(
-                    Level::Warn,
-                    format!("Invalid TLS options ({e}); encryption disabled"),
-                );
-                return Ok(None);
+    let tls_cfg = match build_tls_config_with_mtls(
+        &cfg.cupsd.tls_options,
+        &ssl_dir,
+        mtls_env,
+        false,
+        false,
+    ) {
+        Ok(c) => c,
+        Err(e) => {
+            if has_ssl_listener || mtls_required {
+                return Err(e);
             }
-        };
+            log.err(
+                Level::Warn,
+                format!("Invalid TLS options ({e}); encryption disabled"),
+            );
+            return Ok((None, false));
+        }
+    };
+    let client_ca_active = tls_cfg.client_auth != ClientAuth::None;
 
     match ReloadableTls::load_or_create(&ssl_dir, &cn, cfg.files.create_self_signed_certs, tls_cfg)
     {
@@ -566,10 +952,10 @@ fn init_tls_with_mtls(
                 Level::Info,
                 format!("TLS initialized from {}", ssl_dir.display()),
             );
-            Ok(Some(handle))
+            Ok((Some(handle), client_ca_active))
         }
         Err(e) => {
-            if has_ssl_listener || mtls_env.is_some_and(|(_, require)| require) {
+            if has_ssl_listener || mtls_required {
                 log.err(
                     Level::Error,
                     format!("TLS required by configuration but failed to initialize: {e}"),
@@ -580,7 +966,7 @@ fn init_tls_with_mtls(
                 Level::Warn,
                 format!("Unable to set up TLS ({e}); encryption disabled"),
             );
-            Ok(None)
+            Ok((None, false))
         }
     }
 }
@@ -594,9 +980,65 @@ pub fn build_clients_semaphore(cfg: &Config) -> Option<Arc<Semaphore>> {
         .map(|n| Arc::new(Semaphore::new(n)))
 }
 
+fn fill_csprng_bytes(buf: &mut [u8]) -> io::Result<()> {
+    let mut f = std::fs::File::open("/dev/urandom")?;
+    f.read_exact(buf)
+}
+
+fn encode_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[usize::from(b >> 4)] as char);
+        out.push(HEX[usize::from(b & 0x0f)] as char);
+    }
+    out
+}
+
+fn validate_unix_socket_parent(parent: &Path) -> io::Result<()> {
+    let meta = std::fs::symlink_metadata(parent)?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing to bind Unix socket under non-directory or symlink parent {}",
+                parent.display()
+            ),
+        ));
+    }
+    let mode = meta.permissions().mode();
+    if (mode & 0o002) != 0 && (mode & 0o1000) == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing to bind Unix socket under world-writable unsticky directory {} (mode {:04o})",
+                parent.display(),
+                mode & 0o7777
+            ),
+        ));
+    }
+    let (euid, _) = pipeline::current_euid_egid();
+    if euid == 0 && meta.uid() != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing to bind Unix socket under non-root-owned directory {} (owner uid {})",
+                parent.display(),
+                meta.uid()
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// Safely bind a Unix domain socket with mode `0666` (NEVER `0777`!) without
-/// unlinking arbitrary non-socket files or exposing a chmod race window.
+/// unlinking arbitrary non-socket files, without trusting symlinked or
+/// world-writable unsticky parent directories, and using an unpredictable
+/// CSPRNG temporary filename with zero unlink/bind race (RNG-01).
 pub fn bind_unix(path: &Path) -> io::Result<UnixListener> {
+    // Linux `sockaddr_un.sun_path` is 108 bytes including trailing NUL.
+    const MAX_SUN_PATH: usize = 107;
+
     if let Ok(meta) = std::fs::symlink_metadata(path) {
         if !meta.file_type().is_socket() {
             return Err(io::Error::new(
@@ -605,33 +1047,71 @@ pub fn bind_unix(path: &Path) -> io::Result<UnixListener> {
             ));
         }
     }
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    if !parent.as_os_str().is_empty() {
-        std::fs::create_dir_all(parent)?;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if matches!(
+        std::fs::symlink_metadata(parent),
+        Err(ref e) if e.kind() == io::ErrorKind::NotFound
+    ) {
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o755)
+            .create(parent)?;
     }
-    let file_name = path
+    validate_unix_socket_parent(parent)?;
+
+    let _file_name = path
         .file_name()
         .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty())
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid unix socket path"))?;
-    let seq = UNIX_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = parent.join(format!(".{file_name}.{}.{seq}.tmp", std::process::id()));
-    let _ = std::fs::remove_file(&tmp_path);
 
-    let listener = UnixListener::bind(&tmp_path)?;
-    if let Err(e) = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o666)) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(e);
+    // Bind on an unpredictable CSPRNG temp path without any pre-bind unlink race.
+    for _ in 0..8 {
+        let mut rnd = [0u8; 16];
+        fill_csprng_bytes(&mut rnd)?;
+        let long_tmp = parent.join(format!(".cs.{}", encode_hex(&rnd)));
+        let tmp_path = if long_tmp.as_os_str().len() <= MAX_SUN_PATH {
+            long_tmp
+        } else {
+            parent.join(format!(".s.{}", encode_hex(&rnd[..8])))
+        };
+        match UnixListener::bind(&tmp_path) {
+            Ok(listener) => {
+                if let Err(e) =
+                    std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o666))
+                {
+                    let _ = std::fs::remove_file(&tmp_path);
+                    return Err(e);
+                }
+                if let Err(e) = std::fs::rename(&tmp_path, path) {
+                    let _ = std::fs::remove_file(&tmp_path);
+                    return Err(e);
+                }
+                return Ok(listener);
+            }
+            Err(e) if e.kind() == io::ErrorKind::AddrInUse => {}
+            Err(e) => return Err(e),
+        }
     }
-    if let Err(e) = std::fs::rename(&tmp_path, path) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(e);
-    }
-    Ok(listener)
+    Err(io::Error::new(
+        io::ErrorKind::AddrInUse,
+        "unable to allocate unique temporary Unix socket path",
+    ))
+}
+
+/// Systemd socket-activated file descriptor paired with its optional
+/// `LISTEN_FDNAMES` entry.
+pub struct ActivatedFd {
+    pub fd: OwnedFd,
+    pub name: Option<String>,
 }
 
 /// Bound listener handle ready to spawn accept tasks.
 pub enum BoundListener {
-    /// TCP listener with its bound address and `SSLListen` flag.
+    /// TCP listener with its bound address, optional configured address, and `SSLListen` flag.
     Tcp {
         listener: TcpListener,
         addr: SocketAddr,
@@ -653,12 +1133,36 @@ pub async fn bind_listeners_with_activated(
     log: &LogManager,
     activated: Vec<OwnedFd>,
 ) -> io::Result<Vec<BoundListener>> {
+    let named = activated
+        .into_iter()
+        .map(|fd| ActivatedFd { fd, name: None })
+        .collect();
+    bind_listeners_with_named_activated(cfg, has_tls, false, log, named).await
+}
+
+/// Like [`bind_listeners_with_activated`], additionally carrying per-fd
+/// `LISTEN_FDNAMES` provenance (CT-06) and `YINDLE_MTLS_REQUIRE` enforcement (CT-02).
+pub async fn bind_listeners_with_named_activated(
+    cfg: &Config,
+    has_tls: bool,
+    mtls_required: bool,
+    log: &LogManager,
+    activated: Vec<ActivatedFd>,
+) -> io::Result<Vec<BoundListener>> {
+    validate_mtls_listeners(cfg, mtls_required)?;
     let mut out = Vec::new();
     let mut covered_tcp: HashSet<SocketAddr> = HashSet::new();
     let mut covered_unix: HashSet<PathBuf> = HashSet::new();
 
-    for fd in activated {
-        if let Some(bl) = adopt_activated_fd(fd, cfg, has_tls, log)? {
+    for item in activated {
+        if let Some(bl) = adopt_activated_fd_named(
+            item.fd,
+            item.name.as_deref(),
+            cfg,
+            has_tls,
+            mtls_required,
+            log,
+        )? {
             match &bl {
                 BoundListener::Tcp { addr, .. } => {
                     covered_tcp.insert(*addr);
@@ -747,6 +1251,90 @@ pub async fn bind_listeners_with_activated(
     Ok(out)
 }
 
+fn canonical_socket_addr(addr: SocketAddr) -> SocketAddr {
+    match addr {
+        SocketAddr::V6(v6) => {
+            if let Some(v4) = v6.ip().to_ipv4_mapped() {
+                SocketAddr::new(IpAddr::V4(v4), v6.port())
+            } else {
+                SocketAddr::V6(v6)
+            }
+        }
+        SocketAddr::V4(_) => addr,
+    }
+}
+
+fn fd_name_tls_hint(fd_name: Option<&str>) -> Option<bool> {
+    let raw = fd_name?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let lower = raw.to_ascii_lowercase();
+    if matches!(lower.as_str(), "tls" | "ssl" | "https" | "ipps")
+        || lower.ends_with("-tls")
+        || lower.ends_with("_tls")
+        || lower.ends_with("-ssl")
+        || lower.ends_with("_ssl")
+        || lower.ends_with("-https")
+        || lower.ends_with("-ipps")
+        || lower.starts_with("tls-")
+        || lower.starts_with("ssl-")
+    {
+        return Some(true);
+    }
+    if matches!(lower.as_str(), "plain" | "http" | "ipp")
+        || lower.ends_with("-plain")
+        || lower.ends_with("_plain")
+        || lower.ends_with("-http")
+        || lower.ends_with("-ipp")
+    {
+        return Some(false);
+    }
+    None
+}
+
+/// Resolve whether an activated TCP fd at `addr` (with optional `LISTEN_FDNAMES`
+/// tag) is direct-TLS by matching exact `(ip, port)` or matching wildcard
+/// listeners, combined with `LISTEN_FDNAMES` provenance (CT-06).
+fn resolve_activated_tcp_ssl(
+    addr: SocketAddr,
+    fd_name: Option<&str>,
+    cfg: &Config,
+) -> io::Result<bool> {
+    let norm = canonical_socket_addr(addr);
+    let exact_match = cfg.cupsd.listeners.iter().find_map(|l| match l.addr {
+        ListenAddr::Tcp(ca) if canonical_socket_addr(ca) == norm => Some(l.ssl),
+        _ => None,
+    });
+    let wildcard_match = if exact_match.is_some() {
+        exact_match
+    } else {
+        cfg.cupsd.listeners.iter().find_map(|l| match l.addr {
+            ListenAddr::Tcp(ca)
+                if ca.port() == norm.port()
+                    && ca.ip().is_unspecified()
+                    && (ca.is_ipv4() == norm.is_ipv4() || ca.is_ipv6()) =>
+            {
+                Some(l.ssl)
+            }
+            _ => None,
+        })
+    };
+
+    let hint = fd_name_tls_hint(fd_name);
+    match (hint, wildcard_match) {
+        (Some(h), Some(c)) if h != c => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "activated fd {addr} LISTEN_FDNAMES={fd_name:?} (tls={h}) conflicts with configured listener (tls={c})"
+            ),
+        )),
+        (Some(h), _) => Ok(h),
+        (None, Some(c)) => Ok(c),
+        (None, None) => Ok(false),
+    }
+}
+
 /// Adopt one systemd socket-activated file descriptor as a [`BoundListener`].
 ///
 /// Returns `Ok(None)` for unsupported socket families (the fd is closed), and
@@ -756,6 +1344,19 @@ pub fn adopt_activated_fd(
     fd: OwnedFd,
     cfg: &Config,
     has_tls: bool,
+    log: &LogManager,
+) -> io::Result<Option<BoundListener>> {
+    adopt_activated_fd_named(fd, None, cfg, has_tls, false, log)
+}
+
+/// Like [`adopt_activated_fd`], matching by exact `(ip, port)` and optional
+/// `LISTEN_FDNAMES` tag (CT-06) and enforcing `YINDLE_MTLS_REQUIRE` (CT-02).
+pub fn adopt_activated_fd_named(
+    fd: OwnedFd,
+    fd_name: Option<&str>,
+    cfg: &Config,
+    has_tls: bool,
+    mtls_required: bool,
     log: &LogManager,
 ) -> io::Result<Option<BoundListener>> {
     let family = sys::socket_family(fd.as_raw_fd());
@@ -775,10 +1376,15 @@ pub fn adopt_activated_fd(
         std_l.set_nonblocking(true)?;
         let addr = std_l.local_addr()?;
         let listener = TcpListener::from_std(std_l)?;
-        // Determine if configured as SSLListen/SSLPort for this addr/port.
-        let ssl = cfg.cupsd.listeners.iter().any(|l| {
-            l.ssl && matches!(l.addr, ListenAddr::Tcp(ca) if ca == addr || ca.port() == addr.port())
-        });
+        let ssl = resolve_activated_tcp_ssl(addr, fd_name, cfg)?;
+        if mtls_required && !ssl {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "YINDLE_MTLS_REQUIRE is enabled but activated TCP socket {addr} is not TLS"
+                ),
+            ));
+        }
         if ssl && !has_tls {
             return Err(io::Error::other(format!(
                 "activated SSL listener {addr} requires TLS but TLS is disabled"
@@ -821,6 +1427,25 @@ pub struct ClientGuard {
     _permit: Option<OwnedSemaphorePermit>,
 }
 
+fn effective_per_host_limit(cfg: &Config, addr: IpAddr) -> usize {
+    let explicit = usize::try_from(cfg.cupsd.max_clients_per_host.max(0)).unwrap_or(0);
+    if explicit > 0 {
+        return explicit;
+    }
+    // AUTH-05: when `MaxClientsPerHost 0` (unset), still bound remote peers so
+    // one host cannot exhaust all `MaxClients` slots while leaving local/loopback
+    // clients unrestricted unless an explicit limit is configured.
+    if is_loopback_ip(addr) {
+        return 0;
+    }
+    let max_clients = usize::try_from(cfg.cupsd.max_clients.max(0)).unwrap_or(0);
+    if max_clients > 0 {
+        (max_clients / 3).clamp(1, 32)
+    } else {
+        32
+    }
+}
+
 impl ClientGuard {
     /// Attempt to admit a new client connection from `addr`.
     /// Returns `None` when `MaxClients` or `MaxClientsPerHost` is saturated.
@@ -830,14 +1455,15 @@ impl ClientGuard {
             Some(sem) => Some(sem.try_acquire_owned().ok()?),
             None => None,
         };
+        let key = canonical_source_prefix(addr);
         let cfg = state.current_cfg();
-        let per_host_limit = usize::try_from(cfg.cupsd.max_clients_per_host.max(0)).unwrap_or(0);
+        let per_host_limit = effective_per_host_limit(&cfg, key);
         {
             let mut map = state
                 .host_clients
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let entry = map.entry(addr).or_insert(0);
+            let entry = map.entry(key).or_insert(0);
             if per_host_limit > 0 && *entry >= per_host_limit {
                 return None;
             }
@@ -847,7 +1473,7 @@ impl ClientGuard {
         state.scheduler.touch_activity();
         Some(Self {
             state,
-            addr,
+            addr: key,
             _permit: permit,
         })
     }
@@ -894,6 +1520,23 @@ pub async fn accept_tcp_loop(
     listener: TcpListener,
     ssl_first_byte: bool,
     state: Arc<DaemonState>,
+    shutdown_rx: watch::Receiver<bool>,
+) {
+    accept_tcp_loop_dynamic(
+        listener,
+        Arc::new(AtomicBool::new(ssl_first_byte)),
+        state,
+        shutdown_rx,
+    )
+    .await;
+}
+
+/// Accept loop for a TCP listener whose direct-TLS flag (`Listen` vs `SSLListen`)
+/// can be toggled atomically across `SIGHUP` reloads (SCHED-01).
+pub async fn accept_tcp_loop_dynamic(
+    listener: TcpListener,
+    ssl_flag: Arc<AtomicBool>,
+    state: Arc<DaemonState>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     loop {
@@ -910,6 +1553,7 @@ pub async fn accept_tcp_loop(
                             let _ = reject_overloaded(&mut stream).await;
                             continue;
                         };
+                        let ssl_first_byte = ssl_flag.load(Ordering::Acquire);
                         let port = stream.local_addr().map_or(631, |a| a.port());
                         let local = is_loopback_ip(peer.ip());
                         let conn = ConnContext {
@@ -1008,8 +1652,6 @@ pub async fn serve_stream<S>(
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let httpd_cfg = state.current_httpd_cfg();
-
     if ssl_first_byte {
         let Some(tls) = state.current_tls() else {
             return;
@@ -1021,11 +1663,11 @@ pub async fn serve_stream<S>(
             return;
         };
         conn.encrypted = true;
-        let _ = serve_http_loop(&mut tls_stream, &httpd_cfg, &state, &conn).await;
+        let _ = serve_http_loop(&mut tls_stream, &state, &conn).await;
         return;
     }
 
-    match serve_http_loop(&mut stream, &httpd_cfg, &state, &conn).await {
+    match serve_http_loop(&mut stream, &state, &conn).await {
         Ok(ConnectionOutcome::UpgradeTls { leftover }) => {
             let Some(tls) = state.current_tls() else {
                 return;
@@ -1038,8 +1680,7 @@ pub async fn serve_stream<S>(
                 return;
             };
             conn.encrypted = true;
-            let upgraded_cfg = state.current_httpd_cfg();
-            let _ = serve_http_loop(&mut tls_stream, &upgraded_cfg, &state, &conn).await;
+            let _ = serve_http_loop(&mut tls_stream, &state, &conn).await;
         }
         Ok(ConnectionOutcome::Closed) | Err(_) => {}
     }
@@ -1047,20 +1688,65 @@ pub async fn serve_stream<S>(
 
 async fn serve_http_loop<S>(
     stream: &mut S,
-    httpd_cfg: &ServerConfig,
     state: &Arc<DaemonState>,
     conn: &ConnContext,
 ) -> Result<ConnectionOutcome, httpd::ServeError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    let conn_config_gen = state.config_generation();
+    let httpd_cfg = state.current_httpd_cfg();
     let handle = tokio::runtime::Handle::current();
-    httpd::serve_connection_with_config(stream, httpd_cfg, |req| {
+    httpd::serve_connection_with_config(stream, &httpd_cfg, |req| {
         tokio::task::block_in_place(|| {
-            handle.block_on(dispatch_http_request(Arc::clone(state), conn.clone(), req))
+            handle.block_on(dispatch_with_live_config(
+                Arc::clone(state),
+                conn.clone(),
+                req,
+                conn_config_gen,
+            ))
         })
     })
     .await
+}
+
+/// Per-request wrapper refreshing [`ServerConfig`] inside keep-alive loops (SCHED-03):
+/// immediately re-validates `Host:` and `max_body` after a `SIGHUP` reload and sets
+/// `Connection: close` so stale connection-level timeouts/settings cannot persist.
+async fn dispatch_with_live_config(
+    state: Arc<DaemonState>,
+    conn: ConnContext,
+    req: Request,
+    conn_config_gen: u64,
+) -> Response {
+    let cur_gen = state.config_generation();
+    let reloaded = cur_gen != conn_config_gen;
+    let cur_httpd = state.current_httpd_cfg();
+
+    if reloaded {
+        if let (Some(host_val), Some(validator)) =
+            (req.headers.get("host"), cur_httpd.host_validator.as_ref())
+        {
+            if !validator.is_allowed(host_val) {
+                let mut resp = Response::status(StatusCode::BAD_REQUEST).with_security_headers();
+                resp.headers.set("Connection", "close");
+                return resp;
+            }
+        }
+        if let Some(limit) = cur_httpd.max_body {
+            if req.body.byte_len() > limit as u64 {
+                let mut resp = Response::status(StatusCode::TOO_LARGE).with_security_headers();
+                resp.headers.set("Connection", "close");
+                return resp;
+            }
+        }
+    }
+
+    let mut resp = dispatch_http_request(state, conn, req).await;
+    if (reloaded || !cur_httpd.keep_alive) && resp.status != StatusCode::SWITCHING_PROTOCOLS {
+        resp.headers.set("Connection", "close");
+    }
+    resp
 }
 
 /// Result of per-request authentication.
@@ -1079,16 +1765,20 @@ enum AuthResult {
         reason: &'static str,
         detail: &'static str,
     },
+    /// Authentication concurrency limiter saturated (AUTH-05) — return `429`.
+    ConcurrencyLimited,
 }
 
-/// Authenticate a request using `Authorization` header (offloaded via
-/// `spawn_blocking` and constrained by `scheme_policy`) OR `SO_PEERCRED`
-/// (only when NO `Authorization` header was sent and `allow_peercred` is true).
+/// Authenticate a request using `Authorization` header (bounded by
+/// [`AuthConcurrencyLimiter`], offloaded via `spawn_blocking`, and constrained
+/// by `scheme_policy`) OR `SO_PEERCRED` (only when NO `Authorization` header
+/// was sent and `allow_peercred` is true).
 async fn authenticate_request(
     req: &Request,
     conn: &ConnContext,
     cfg: &Config,
     authenticator: &Arc<Authenticator>,
+    auth_limiter: &AuthConcurrencyLimiter,
     scheme_policy: AuthSchemePolicy,
     allow_peercred: bool,
 ) -> AuthResult {
@@ -1105,6 +1795,10 @@ async fn authenticate_request(
             "basic"
         } else {
             "negotiate"
+        };
+        let source = ThrottleSource::from_conn(conn);
+        let Some(_permit) = auth_limiter.acquire(source).await else {
+            return AuthResult::ConcurrencyLimited;
         };
         let auth = Arc::clone(authenticator);
         let verified =
@@ -1403,7 +2097,14 @@ pub async fn dispatch_http_request(
         return Response::status(StatusCode::NOT_IMPLEMENTED).with_security_headers();
     }
 
-    // 2. Resolve matching `<Location>` BEFORE parsing/verifying `Authorization` (M-1).
+    // 2. Resolve matching `<Location>` BEFORE parsing/verifying `Authorization` (M-1, AUTH-06).
+    //    Pre-auth ordering invariant (AUTH-06):
+    //      (a) Host ACL under `Satisfy All` -> `403 Forbidden` (denied hosts never see 426/501/401)
+    //      (b) `Encryption Required|Always` -> `426 Upgrade Required` (zero credential parsing/PAM before TLS)
+    //      (c) Unimplemented/incompatible `AuthType` -> `501 Not Implemented` / `403 Forbidden`
+    //      (d) Credential check -> `429 Too Many Requests` / `401 Unauthorized`
+    //    Distinct 426/401/501 responses for host-allowed peers are required by RFC 2817 and
+    //    CUPS clients (`lp`/`lpadmin`/browsers) to negotiate TLS upgrades and auth challenges.
     let loc_path = if req.method == Method::Options && req.uri == "*" {
         "/"
     } else {
@@ -1496,16 +2197,28 @@ pub async fn dispatch_http_request(
         && matches!(clean_path, "/healthz" | "/readyz" | "/metrics");
     let is_ipp = req.method == Method::Post && is_ipp_content_type(req.content_type());
 
-    // 3. Authenticate (skip PAM/shadow on unauthenticated probe endpoints; enforce throttling
-    //    and strict AuthType scheme matching; NEVER fall back to SO_PEERCRED on invalid header!).
+    // 3. Authenticate (skip PAM/shadow on unauthenticated probe endpoints; enforce identity-scoped
+    //    throttling, concurrency limits, and strict AuthType scheme matching; NEVER fall back to
+    //    SO_PEERCRED on an invalid Authorization header!).
     let (auth_user, auth_groups, auth_method) = if (is_probe && !loc_requires_auth)
         || (!is_ipp && !loc_requires_auth && loc.auth_type == AuthType::None)
     {
         (None, Vec::new(), "none")
     } else {
-        if req.headers.contains("authorization") {
-            if let Err(retry_after) = check_auth_throttle(&state, conn.client_addr, Instant::now())
-            {
+        let auth_hdr_identity = req
+            .headers
+            .get("authorization")
+            .map(extract_throttle_identity);
+        let throttle_source = ThrottleSource::from_conn(&conn);
+        if let Some(ref identity) = auth_hdr_identity {
+            let check_res = {
+                let mut throttle = state
+                    .auth_throttle
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                throttle.check(throttle_source, identity, Instant::now())
+            };
+            if let Err(retry_after) = check_res {
                 let mut resp = deny_response_with_log(
                     &state,
                     &conn,
@@ -1529,6 +2242,7 @@ pub async fn dispatch_http_request(
             &conn,
             &cfg,
             &state.authenticator,
+            &state.auth_limiter,
             scheme_policy,
             allow_peercred,
         )
@@ -1540,13 +2254,45 @@ pub async fn dispatch_http_request(
                 groups,
                 method,
             } => {
-                if req.headers.contains("authorization") {
-                    record_auth_success(&state, conn.client_addr);
+                if let Some(ref identity) = auth_hdr_identity {
+                    let mut throttle = state
+                        .auth_throttle
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    throttle.record_success(throttle_source, identity, &user, Instant::now());
                 }
                 (Some(user), groups, method)
             }
+            AuthResult::ConcurrencyLimited => {
+                let mut resp = deny_response_with_log(
+                    &state,
+                    &conn,
+                    &req,
+                    http_ver,
+                    None,
+                    "throttled",
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "auth_concurrency_limited",
+                    "Too many concurrent authentication attempts",
+                );
+                resp.headers.set("Retry-After", "1");
+                return resp;
+            }
             AuthResult::InvalidAuthHeader { reason, detail } => {
-                let delay = record_auth_failure(&state, conn.client_addr, Instant::now());
+                let delay = if let Some(ref identity) = auth_hdr_identity {
+                    let mut throttle = state
+                        .auth_throttle
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    throttle.record_failure(
+                        throttle_source,
+                        identity,
+                        Instant::now(),
+                        AUTH_THROTTLE_MAX_SOURCES,
+                    )
+                } else {
+                    Duration::ZERO
+                };
                 if !delay.is_zero() {
                     tokio::time::sleep(delay).await;
                 }
@@ -1629,6 +2375,10 @@ pub async fn dispatch_http_request(
     }
 
     // 5. Built-in observability probes (`/healthz`, `/readyz`, `/metrics`).
+    //    Intentional (WEB-04): probe endpoints remain reachable when `WebInterface No`
+    //    disables HTML/CGI routes so Kubernetes/systemd health probes keep working;
+    //    they remain fully subject to `<Location>` host ACLs, `Encryption Required`,
+    //    and any `<Location /metrics>` authentication requirements evaluated above.
     if matches!(req.method, Method::Get | Method::Head) {
         let probe_resp = match clean_path {
             "/healthz" => Some(state.metrics.healthz_response()),
@@ -1704,10 +2454,15 @@ pub async fn dispatch_http_request(
 
     // 7. Web UI / CGI / Static routes (enforce `WebInterface No`!).
     if matches!(req.method, Method::Get | Method::Head | Method::Post) {
+        let access_cat = if req.method == Method::Post {
+            AccessCategory::Action
+        } else {
+            AccessCategory::Query
+        };
         if !cfg.cupsd.web_interface {
             state.metrics.record_http_request(req.method.as_str(), 403);
             state.log.access(
-                AccessCategory::Query,
+                access_cat,
                 &host_log,
                 auth_user.as_deref(),
                 req.method.as_str(),
@@ -1777,7 +2532,7 @@ pub async fn dispatch_http_request(
         let len = resp.body.len() as u64;
         state.metrics.record_http_request(req.method.as_str(), code);
         state.log.access(
-            AccessCategory::Query,
+            access_cat,
             &host_log,
             auth_user.as_deref(),
             req.method.as_str(),
@@ -1793,7 +2548,7 @@ pub async fn dispatch_http_request(
 
     state.metrics.record_http_request(req.method.as_str(), 501);
     state.log.access(
-        AccessCategory::Query,
+        AccessCategory::Action,
         &host_log,
         auth_user.as_deref(),
         req.method.as_str(),
@@ -2089,7 +2844,7 @@ mod tests {
         let dbus = Arc::new(Notifier::noop());
         let cfg_lock = Arc::new(RwLock::new(Arc::new(cfg.clone())));
         let root_lock = Arc::new(RwLock::new(dir.to_path_buf()));
-        let tls = init_tls(&cfg, dir, &log).unwrap();
+        let (tls, client_ca_active) = init_tls_with_info(&cfg, dir, &log).unwrap();
         let clients_sem = build_clients_semaphore(&cfg);
         let scheduler = Scheduler::new(
             Arc::clone(&cfg_lock),
@@ -2110,13 +2865,17 @@ mod tests {
         Arc::new(DaemonState {
             cfg: cfg_lock,
             httpd_cfg: Arc::new(RwLock::new(httpd_cfg)),
+            config_gen: Arc::new(AtomicU64::new(0)),
             registry,
             jobs,
             mime,
             subs,
             dnssd,
             tls: Arc::new(RwLock::new(tls)),
+            client_ca_active: Arc::new(AtomicBool::new(client_ca_active)),
             authenticator,
+            auth_throttle: Arc::new(Mutex::new(AuthThrottle::new())),
+            auth_limiter: Arc::new(AuthConcurrencyLimiter::new()),
             log,
             metrics,
             dbus,
@@ -2955,10 +3714,11 @@ DefaultAuthType Basic
             &covered
         ));
 
-        // TLS option variants and valid mTLS CA discovery.
-        let ca_seed_dir = dir.join("ca_seed");
-        let _ = cups_tls::load_or_create(&ca_seed_dir, "test-client-ca").unwrap();
-        let valid_ca_pem = std::fs::read(ca_seed_dir.join("server.crt")).unwrap();
+        // TLS option variants and valid mTLS CA discovery (`CA:TRUE` for TLS-03 compatibility).
+        let mut ca_params = rcgen::CertificateParams::new(vec!["test-client-ca".into()]).unwrap();
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let ca_kp = rcgen::KeyPair::generate().unwrap();
+        let valid_ca_pem = ca_params.self_signed(&ca_kp).unwrap().pem().into_bytes();
         let ssl_dir = dir.join("ssl");
         std::fs::create_dir_all(&ssl_dir).unwrap();
         std::fs::write(ssl_dir.join("client-ca.pem"), &valid_ca_pem).unwrap();
@@ -3878,5 +4638,774 @@ DefaultAuthType Negotiate
 
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&dir_neg);
+    }
+
+    #[allow(clippy::too_many_lines)]
+    #[tokio::test]
+    async fn auth01_auth04_throttle_keying_no_cross_reset_no_evict_blocked_and_local_isolation() {
+        let dir = tmp_dir("auth01_04");
+        let conf = "\
+DefaultAuthType Auto
+<Location />
+  Order allow,deny
+  Allow from all
+</Location>
+<Location /admin-gate>
+  AuthType Auto
+  Require valid-user
+  Encryption Required
+  Order allow,deny
+  Allow from all
+</Location>
+";
+        let state = test_state(&dir, conf);
+        std::fs::create_dir_all(dir.join("doc-root").join("admin-gate")).unwrap();
+        std::fs::write(dir.join("doc-root").join("admin-gate").join("ok"), b"ok").unwrap();
+
+        let remote_tls = ConnContext {
+            local: false,
+            port: 631,
+            client_addr: "203.0.113.42".parse().unwrap(),
+            peer_host: None,
+            peer_uid: None,
+            encrypted: true,
+        };
+
+        // 1. AUTH-01 (Bearer interleaving): 4 bad Bearer + 1 valid Bearer + 1 bad Bearer
+        //    MUST still reach lockout (5) and block subsequent Bearer attempts with 429!
+        for _ in 0..(AUTH_LOCKOUT_THRESHOLD - 1) {
+            let r = dispatch_http_request(
+                Arc::clone(&state),
+                remote_tls.clone(),
+                make_req(
+                    Method::Get,
+                    "/admin-gate/ok",
+                    &[("Authorization", "Bearer wrong-token")],
+                    vec![],
+                ),
+            )
+            .await;
+            assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+        }
+        let r_interleaved_ok = dispatch_http_request(
+            Arc::clone(&state),
+            remote_tls.clone(),
+            make_req(
+                Method::Get,
+                "/admin-gate/ok",
+                &[("Authorization", "Bearer good-token")],
+                vec![],
+            ),
+        )
+        .await;
+        assert_eq!(r_interleaved_ok.status, StatusCode::OK);
+        let r_fifth_bad = dispatch_http_request(
+            Arc::clone(&state),
+            remote_tls.clone(),
+            make_req(
+                Method::Get,
+                "/admin-gate/ok",
+                &[("Authorization", "Bearer wrong-token")],
+                vec![],
+            ),
+        )
+        .await;
+        assert_eq!(r_fifth_bad.status, StatusCode::UNAUTHORIZED);
+        let r_locked = dispatch_http_request(
+            Arc::clone(&state),
+            remote_tls.clone(),
+            make_req(
+                Method::Get,
+                "/admin-gate/ok",
+                &[("Authorization", "Bearer good-token")],
+                vec![],
+            ),
+        )
+        .await;
+        assert_eq!(r_locked.status, StatusCode::TOO_MANY_REQUESTS);
+
+        // 2. AUTH-01 unit throttle invariants:
+        //    - Cross-identity Basic login NEVER clears another user's failure record.
+        //    - Cross-IP per-account failure tracking locks out distributed spraying.
+        //    - IPv6 /64 prefix canonicalization + IPv4-mapped IPv6 normalization.
+        //    - Actively-blocked entries are NEVER evicted when the table is full!
+        let mut tbl = AuthThrottle::new();
+        let now = Instant::now();
+        let ip_v4 = ThrottleSource::Ip(canonical_source_prefix("198.51.100.9".parse().unwrap()));
+        let ip_mapped = ThrottleSource::Ip(canonical_source_prefix(
+            "::ffff:198.51.100.9".parse().unwrap(),
+        ));
+        assert_eq!(ip_v4, ip_mapped);
+
+        let v6_a = canonical_source_prefix("2001:db8:1:2::1".parse().unwrap());
+        let v6_b = canonical_source_prefix("2001:db8:1:2::dead:beef".parse().unwrap());
+        assert_eq!(v6_a, v6_b);
+        assert_eq!(
+            canonical_source_prefix("::1".parse().unwrap()),
+            "::1".parse::<IpAddr>().unwrap()
+        );
+
+        let root_id = ThrottleIdentity::BasicUser("root".into());
+        let low_id = ThrottleIdentity::BasicUser("lowpriv".into());
+        for _ in 0..(AUTH_LOCKOUT_THRESHOLD - 1) {
+            let _ = tbl.record_failure(ip_v4, &root_id, now, 4096);
+        }
+        // Valid login on `lowpriv` does NOT clear `root`!
+        tbl.record_success(ip_v4, &low_id, "lowpriv", now);
+        let _ = tbl.record_failure(ip_v4, &root_id, now, 4096);
+        assert!(tbl.check(ip_v4, &root_id, now).is_err());
+
+        // Own-account Basic success before lockout clears ONLY that (source, user).
+        let alice_id = ThrottleIdentity::BasicUser("alice".into());
+        let _ = tbl.record_failure(ip_v4, &alice_id, now, 4096);
+        tbl.record_success(ip_v4, &alice_id, "alice", now);
+        assert!(tbl.check(ip_v4, &alice_id, now).is_ok());
+        assert!(tbl.check(ip_v4, &root_id, now).is_err());
+
+        // Distributed per-account tracking across distinct IPs locks `victim`.
+        let mut dist = AuthThrottle::new();
+        let victim = ThrottleIdentity::BasicUser("victim".into());
+        for i in 1..=AUTH_ACCOUNT_LOCKOUT_THRESHOLD {
+            let src = ThrottleSource::Ip(IpAddr::V4(Ipv4Addr::new(
+                198,
+                51,
+                100,
+                u8::try_from(i).unwrap(),
+            )));
+            let _ = dist.record_failure(src, &victim, now, 4096);
+        }
+        let fresh_ip = ThrottleSource::Ip("203.0.113.200".parse().unwrap());
+        assert!(dist.check(fresh_ip, &victim, now).is_err());
+
+        // Remote prefix spray across distinct usernames on one /64 locks the prefix.
+        let mut spray = AuthThrottle::new();
+        let v6_src = ThrottleSource::Ip(v6_a);
+        for i in 0..AUTH_PREFIX_SPRAY_THRESHOLD {
+            let u = ThrottleIdentity::BasicUser(format!("user{i}"));
+            let _ = spray.record_failure(v6_src, &u, now, 4096);
+        }
+        assert!(spray
+            .check(v6_src, &ThrottleIdentity::BasicUser("other".into()), now)
+            .is_err());
+
+        // Map-full preservation: NEVER evict actively-blocked entries!
+        let mut bounded = AuthThrottle::new();
+        let blocked_keys: Vec<(ThrottleSource, ThrottleIdentity)> = (1..=4u8)
+            .map(|i| {
+                (
+                    ThrottleSource::Ip(IpAddr::V4(Ipv4Addr::new(192, 0, 2, i))),
+                    ThrottleIdentity::Bearer,
+                )
+            })
+            .collect();
+        for (src, id) in &blocked_keys {
+            for _ in 0..AUTH_LOCKOUT_THRESHOLD {
+                let _ = bounded.record_failure(*src, id, now, 4);
+            }
+            assert!(bounded.check(*src, id, now).is_err());
+        }
+        // Flood with a 5th source when all 4 slots are blocked -> none of the 4 is evicted!
+        let flood_src = ThrottleSource::Ip("192.0.2.99".parse().unwrap());
+        let d = bounded.record_failure(flood_src, &ThrottleIdentity::Bearer, now, 4);
+        assert_eq!(d, Duration::from_millis(200));
+        for (src, id) in &blocked_keys {
+            assert!(
+                bounded.check(*src, id, now).is_err(),
+                "blocked entry {src:?} must not be evicted"
+            );
+        }
+
+        // Unblocked oldest entry IS evicted when capacity is reached.
+        let mut mixed = AuthThrottle::new();
+        let unblocked_src = ThrottleSource::Ip("192.0.2.10".parse().unwrap());
+        let _ = mixed.record_failure(unblocked_src, &ThrottleIdentity::Bearer, now, 2);
+        let blk_src = ThrottleSource::Ip("192.0.2.11".parse().unwrap());
+        for _ in 0..AUTH_LOCKOUT_THRESHOLD {
+            let _ = mixed.record_failure(blk_src, &ThrottleIdentity::Bearer, now, 2);
+        }
+        let newer_src = ThrottleSource::Ip("192.0.2.12".parse().unwrap());
+        let _ = mixed.record_failure(newer_src, &ThrottleIdentity::Bearer, now, 2);
+        assert!(mixed
+            .check(blk_src, &ThrottleIdentity::Bearer, now)
+            .is_err());
+
+        // 3. AUTH-04: Local Unix-socket PeerUid & loopback isolation:
+        //    User uid 1001 locking out on Unix socket MUST NOT lock out uid 1002 or 127.0.0.1!
+        let unix_u1 = ConnContext {
+            local: true,
+            port: 631,
+            client_addr: "127.0.0.1".parse().unwrap(),
+            peer_host: Some("localhost".into()),
+            peer_uid: Some(1001),
+            encrypted: true,
+        };
+        let unix_u2 = ConnContext {
+            peer_uid: Some(1002),
+            ..unix_u1.clone()
+        };
+        let lo_tcp = ConnContext {
+            peer_uid: None,
+            ..unix_u1.clone()
+        };
+        for _ in 0..AUTH_LOCKOUT_THRESHOLD {
+            let r = dispatch_http_request(
+                Arc::clone(&state),
+                unix_u1.clone(),
+                make_req(
+                    Method::Get,
+                    "/admin-gate/ok",
+                    &[("Authorization", "Bearer wrong-token")],
+                    vec![],
+                ),
+            )
+            .await;
+            assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+        }
+        // uid 1001 is locked out (429), while uid 1002 and loopback TCP are NOT!
+        let r_u1 = dispatch_http_request(
+            Arc::clone(&state),
+            unix_u1,
+            make_req(
+                Method::Get,
+                "/admin-gate/ok",
+                &[("Authorization", "Bearer good-token")],
+                vec![],
+            ),
+        )
+        .await;
+        assert_eq!(r_u1.status, StatusCode::TOO_MANY_REQUESTS);
+
+        let r_u2 = dispatch_http_request(
+            Arc::clone(&state),
+            unix_u2,
+            make_req(
+                Method::Get,
+                "/admin-gate/ok",
+                &[("Authorization", "Bearer good-token")],
+                vec![],
+            ),
+        )
+        .await;
+        assert_eq!(r_u2.status, StatusCode::OK);
+
+        let r_lo = dispatch_http_request(
+            Arc::clone(&state),
+            lo_tcp.clone(),
+            make_req(
+                Method::Get,
+                "/admin-gate/ok",
+                &[("Authorization", "Bearer good-token")],
+                vec![],
+            ),
+        )
+        .await;
+        assert_eq!(r_lo.status, StatusCode::OK);
+
+        // On loopback TCP, locking `Basic usera` does NOT lock `Basic userb`.
+        let mut lo_tbl = AuthThrottle::new();
+        let lo_src = ThrottleSource::Ip("127.0.0.1".parse().unwrap());
+        let ua = ThrottleIdentity::BasicUser("usera".into());
+        let ub = ThrottleIdentity::BasicUser("userb".into());
+        for _ in 0..AUTH_LOCKOUT_THRESHOLD {
+            let _ = lo_tbl.record_failure(lo_src, &ua, now, 4096);
+        }
+        assert!(lo_tbl.check(lo_src, &ua, now).is_err());
+        assert!(lo_tbl.check(lo_src, &ub, now).is_ok());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn auth05_concurrency_semaphore_and_default_remote_per_host_limit() {
+        let dir = tmp_dir("auth05");
+        let limiter = AuthConcurrencyLimiter::with_limits(2, 1, 2, Duration::from_millis(25));
+        let rem1 = ThrottleSource::Ip("203.0.113.1".parse().unwrap());
+        let rem2 = ThrottleSource::Ip("203.0.113.2".parse().unwrap());
+        let rem3 = ThrottleSource::Ip("203.0.113.3".parse().unwrap());
+
+        let p1 = limiter.acquire(rem1).await.unwrap();
+        // Same remote host exceeds per-source cap (1) -> immediate None.
+        assert!(limiter.acquire(rem1).await.is_none());
+        // Second remote host takes second global slot (2/2).
+        let p2 = limiter.acquire(rem2).await.unwrap();
+        // Third remote host hits global cap timeout -> None.
+        assert!(limiter.acquire(rem3).await.is_none());
+        drop(p1);
+        drop(p2);
+        // Slots released cleanly.
+        assert!(limiter.acquire(rem1).await.is_some());
+
+        // End-to-end 429 when auth concurrency limiter is saturated.
+        let state = test_state(
+            &dir,
+            "MaxClients 6\nMaxClientsPerHost 0\n<Location />\n  AuthType Bearer\n  Require valid-user\n  Order allow,deny\n  Allow from all\n</Location>\n",
+        );
+        // Saturate global auth permits on `state.auth_limiter`.
+        let mut held = Vec::new();
+        for i in 1..=AUTH_MAX_CONCURRENT {
+            let src = ThrottleSource::Ip(IpAddr::V4(Ipv4Addr::new(
+                198,
+                51,
+                100,
+                u8::try_from(i).unwrap(),
+            )));
+            held.push(state.auth_limiter.acquire(src).await.unwrap());
+        }
+        let conn = ConnContext {
+            local: false,
+            port: 631,
+            client_addr: "203.0.113.77".parse().unwrap(),
+            peer_host: None,
+            peer_uid: None,
+            encrypted: true,
+        };
+        let resp = dispatch_http_request(
+            Arc::clone(&state),
+            conn,
+            make_req(
+                Method::Get,
+                "/",
+                &[("Authorization", "Bearer good-token")],
+                vec![],
+            ),
+        )
+        .await;
+        assert_eq!(resp.status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(resp.headers.get("retry-after"), Some("1"));
+        drop(held);
+
+        // AUTH-05: When MaxClientsPerHost == 0 and MaxClients == 6, remote IP is
+        // capped at (6/3) = 2 concurrent connections while loopback is unrestricted up to MaxClients.
+        let rem_ip: IpAddr = "203.0.113.55".parse().unwrap();
+        let g1 = ClientGuard::try_acquire(Arc::clone(&state), rem_ip).unwrap();
+        let g2 = ClientGuard::try_acquire(Arc::clone(&state), rem_ip).unwrap();
+        assert!(ClientGuard::try_acquire(Arc::clone(&state), rem_ip).is_none());
+        let lo_ip: IpAddr = "127.0.0.1".parse().unwrap();
+        let l1 = ClientGuard::try_acquire(Arc::clone(&state), lo_ip).unwrap();
+        let l2 = ClientGuard::try_acquire(Arc::clone(&state), lo_ip).unwrap();
+        let l3 = ClientGuard::try_acquire(Arc::clone(&state), lo_ip).unwrap();
+        drop((g1, g2, l1, l2, l3));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn auth06_pre_auth_426_never_verifies_or_throttles_credentials() {
+        let dir = tmp_dir("auth06");
+        let state = test_state(
+            &dir,
+            "<Location /secure>\n  AuthType Bearer\n  Require valid-user\n  Encryption Required\n  Order allow,deny\n  Allow from 127.0.0.1\n</Location>\n",
+        );
+        let plain = ConnContext {
+            local: true,
+            port: 631,
+            client_addr: "127.0.0.1".parse().unwrap(),
+            peer_host: Some("localhost".into()),
+            peer_uid: None,
+            encrypted: false,
+        };
+        for _ in 0..(AUTH_LOCKOUT_THRESHOLD + 2) {
+            let r = dispatch_http_request(
+                Arc::clone(&state),
+                plain.clone(),
+                make_req(
+                    Method::Get,
+                    "/secure",
+                    &[("Authorization", "Bearer wrong-token")],
+                    vec![],
+                ),
+            )
+            .await;
+            assert_eq!(r.status, StatusCode::UPGRADE_REQUIRED);
+        }
+        // Throttle must remain completely empty: zero credential checks occurred before 426.
+        let throttle = state.auth_throttle.lock().unwrap();
+        assert!(throttle.source_identity.is_empty());
+        assert!(throttle.accounts.is_empty());
+        assert!(throttle.prefixes.is_empty());
+        drop(throttle);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[allow(clippy::too_many_lines)]
+    #[tokio::test]
+    async fn ct02_ct03_ct06_rng01_tls_activated_fd_and_unix_socket_hardening() {
+        let dir = tmp_dir("ct_rng");
+        let mut cfg = Config {
+            cupsd: cups_config::CupsdConfig::defaults(),
+            files: cups_config::CupsFilesConfig::defaults(),
+        };
+        cfg.files.server_root = Some(dir.to_string_lossy().into_owned());
+        let log = LogManager::new(&cfg, cups_log::LogFormat::Text, false);
+
+        // CT-02: YINDLE_MTLS_REQUIRE rejects plaintext TCP listeners, allows SSLListen + Unix.
+        cfg.cupsd.listeners = vec![cups_config::Listener {
+            addr: ListenAddr::Tcp("127.0.0.1:8631".parse().unwrap()),
+            ssl: false,
+        }];
+        assert!(validate_mtls_listeners(&cfg, true).is_err());
+        assert!(validate_mtls_listeners(&cfg, false).is_ok());
+
+        let mut ca_params = rcgen::CertificateParams::new(vec!["mtls-ca".into()]).unwrap();
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let ca_kp = rcgen::KeyPair::generate().unwrap();
+        let valid_pem = ca_params.self_signed(&ca_kp).unwrap().pem().into_bytes();
+        let ca_path = dir.join("mtls-ca.pem");
+        std::fs::write(&ca_path, &valid_pem).unwrap();
+        assert!(init_tls_with_mtls(&cfg, &dir, &log, Ok(Some((ca_path, true)))).is_err());
+
+        cfg.cupsd.listeners = vec![
+            cups_config::Listener {
+                addr: ListenAddr::Tcp("127.0.0.1:8443".parse().unwrap()),
+                ssl: true,
+            },
+            cups_config::Listener {
+                addr: ListenAddr::Unix(dir.join("ok.sock")),
+                ssl: false,
+            },
+        ];
+        assert!(validate_mtls_listeners(&cfg, true).is_ok());
+
+        // CT-02 on activated plaintext TCP fd -> rejected when mtls_required = true.
+        let std_plain = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        assert!(
+            adopt_activated_fd_named(OwnedFd::from(std_plain), None, &cfg, true, true, &log)
+                .is_err()
+        );
+
+        // CT-03: reload refuses to downgrade active client-ca.pem when corrupt, symlinked,
+        // partial, or deleted mid-rotation.
+        let ssl_dir = dir.join("ssl_ct03");
+        std::fs::create_dir_all(&ssl_dir).unwrap();
+        let ca_file = ssl_dir.join("client-ca.pem");
+        std::fs::write(&ca_file, &valid_pem).unwrap();
+        let tc_ok =
+            build_tls_config_with_mtls(&cfg.cupsd.tls_options, &ssl_dir, None, true, true).unwrap();
+        assert!(matches!(tc_ok.client_auth, ClientAuth::OptionalCaFile(_)));
+
+        // Corrupt PEM on reload -> Err!
+        std::fs::write(&ca_file, b"corrupt-pem").unwrap();
+        assert!(
+            build_tls_config_with_mtls(&cfg.cupsd.tls_options, &ssl_dir, None, true, true).is_err()
+        );
+        // Deleted client-ca.pem when previously active -> Err (no silent downgrade)!
+        std::fs::remove_file(&ca_file).unwrap();
+        assert!(
+            build_tls_config_with_mtls(&cfg.cupsd.tls_options, &ssl_dir, None, true, true).is_err()
+        );
+        // Missing when NOT previously active -> Ok(ClientAuth::None).
+        let tc_none =
+            build_tls_config_with_mtls(&cfg.cupsd.tls_options, &ssl_dir, None, true, false)
+                .unwrap();
+        assert_eq!(tc_none.client_auth, ClientAuth::None);
+
+        // CT-06: activated fd matches exact (ip, port) and LISTEN_FDNAMES rather than port alone.
+        let tcp_lo = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let lo_addr = tcp_lo.local_addr().unwrap();
+        let other_ip_same_port = SocketAddr::new("10.0.0.1".parse().unwrap(), lo_addr.port());
+        let mut ct06_cfg = cfg.clone();
+        ct06_cfg.cupsd.listeners = vec![
+            cups_config::Listener {
+                addr: ListenAddr::Tcp(lo_addr),
+                ssl: false,
+            },
+            cups_config::Listener {
+                addr: ListenAddr::Tcp(other_ip_same_port),
+                ssl: true,
+            },
+        ];
+        // Exact match is plaintext 127.0.0.1:P, NOT forced TLS by 10.0.0.1:P!
+        let bl =
+            adopt_activated_fd_named(OwnedFd::from(tcp_lo), None, &ct06_cfg, true, false, &log)
+                .unwrap()
+                .unwrap();
+        assert!(matches!(bl, BoundListener::Tcp { ssl: false, .. }));
+        drop(bl);
+
+        // LISTEN_FDNAMES="ipps" forces TLS even when no SSLListen is in config!
+        let tcp_fdname = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let empty_cfg = Config {
+            cupsd: cups_config::CupsdConfig::defaults(),
+            files: cups_config::CupsFilesConfig::defaults(),
+        };
+        let bl_tls = adopt_activated_fd_named(
+            OwnedFd::from(tcp_fdname),
+            Some("ipps"),
+            &empty_cfg,
+            true,
+            false,
+            &log,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(matches!(bl_tls, BoundListener::Tcp { ssl: true, .. }));
+        drop(bl_tls);
+
+        // Contradiction between LISTEN_FDNAMES="plain" and explicit SSLListen -> Err!
+        let tcp_conflict = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let conflict_addr = tcp_conflict.local_addr().unwrap();
+        let mut ssl_only = empty_cfg.clone();
+        ssl_only.cupsd.listeners = vec![cups_config::Listener {
+            addr: ListenAddr::Tcp(conflict_addr),
+            ssl: true,
+        }];
+        assert!(adopt_activated_fd_named(
+            OwnedFd::from(tcp_conflict),
+            Some("plain"),
+            &ssl_only,
+            true,
+            false,
+            &log
+        )
+        .is_err());
+
+        // Wildcard SSLListen 0.0.0.0:P matches activated 127.0.0.1:P.
+        let tcp_wild = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let wild_port = tcp_wild.local_addr().unwrap().port();
+        let mut wild_cfg = empty_cfg;
+        wild_cfg.cupsd.listeners = vec![cups_config::Listener {
+            addr: ListenAddr::Tcp(SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                wild_port,
+            )),
+            ssl: true,
+        }];
+        let bl_wild = adopt_activated_fd_named(
+            OwnedFd::from(tcp_wild),
+            Some("cups.socket"),
+            &wild_cfg,
+            true,
+            false,
+            &log,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(matches!(bl_wild, BoundListener::Tcp { ssl: true, .. }));
+        drop(bl_wild);
+
+        // RNG-01: bind_unix rejects world-writable unsticky parent dir and symlink parent dir!
+        let ww_dir = dir.join("world_writable");
+        std::fs::create_dir_all(&ww_dir).unwrap();
+        std::fs::set_permissions(&ww_dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let err_ww = bind_unix(&ww_dir.join("cups.sock")).unwrap_err();
+        assert_eq!(err_ww.kind(), io::ErrorKind::PermissionDenied);
+
+        let sym_dir = dir.join("sym_parent");
+        let real_dir = dir.join("real_parent");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        std::os::unix::fs::symlink(&real_dir, &sym_dir).unwrap();
+        let err_sym = bind_unix(&sym_dir.join("cups.sock")).unwrap_err();
+        assert_eq!(err_sym.kind(), io::ErrorKind::PermissionDenied);
+
+        // Sticky world-writable dir (0o1777) IS allowed (like /tmp).
+        std::fs::set_permissions(&ww_dir, std::fs::Permissions::from_mode(0o1777)).unwrap();
+        let _ok_sticky = bind_unix(&ww_dir.join("sticky.sock")).unwrap();
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sched03_keep_alive_refreshes_server_config_on_reload() {
+        let dir = tmp_dir("sched03_ka");
+        let conf = "\
+ServerName localhost
+ServerAlias old-alias.local
+KeepAlive On
+MaxRequestSize 4096
+<Location />\n  Order allow,deny\n  Allow from 127.0.0.1\n</Location>\n";
+        let state = test_state(&dir, conf);
+        let (tx, rx) = watch::channel(false);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(accept_tcp_loop(listener, false, Arc::clone(&state), rx));
+
+        // 1. Persistent keep-alive connection sends Request #1 with `Host: old-alias.local` -> 200 OK.
+        let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+        s.write_all(
+            b"GET /healthz HTTP/1.1\r\nHost: old-alias.local\r\nConnection: keep-alive\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let h1 = read_head(&mut s).await;
+        assert!(h1.starts_with("HTTP/1.1 200 OK"), "{h1}");
+        // Drain body of response #1 using Content-Length.
+        let cl: usize = h1
+            .lines()
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.eq_ignore_ascii_case("content-length")
+                    .then(|| v.trim().parse().ok())
+                    .flatten()
+            })
+            .unwrap();
+        let mut body1 = vec![0u8; cl];
+        s.read_exact(&mut body1).await.unwrap();
+
+        // 2. Simulate SIGHUP removing `ServerAlias old-alias.local` and bumping config_gen!
+        {
+            let mut next_cfg = (*state.current_cfg()).clone();
+            next_cfg.cupsd.server_aliases.clear();
+            let new_httpd = Arc::new(build_server_config(&next_cfg));
+            *state.cfg.write().unwrap() = Arc::new(next_cfg);
+            *state.httpd_cfg.write().unwrap() = new_httpd;
+            let _ = state.bump_config_generation();
+        }
+
+        // 3. Request #2 on the SAME keep-alive connection with revoked `Host: old-alias.local`
+        //    MUST be rejected immediately with 400 Bad Request + Connection: close!
+        s.write_all(
+            b"GET /healthz HTTP/1.1\r\nHost: old-alias.local\r\nConnection: keep-alive\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let mut resp2 = String::new();
+        s.read_to_string(&mut resp2).await.unwrap();
+        assert!(resp2.starts_with("HTTP/1.1 400 Bad Request"), "{resp2}");
+        assert!(resp2.to_ascii_lowercase().contains("connection: close"));
+
+        // 4. Direct test for newly tightened `max_body` and `Connection: close` after reload.
+        {
+            let mut next_cfg = (*state.current_cfg()).clone();
+            next_cfg.cupsd.max_request_size = 8;
+            let new_httpd = Arc::new(build_server_config(&next_cfg));
+            *state.cfg.write().unwrap() = Arc::new(next_cfg);
+            *state.httpd_cfg.write().unwrap() = new_httpd;
+            let _ = state.bump_config_generation();
+        }
+        let peer_ctx = ConnContext {
+            local: true,
+            port: addr.port(),
+            client_addr: "127.0.0.1".parse().unwrap(),
+            peer_host: Some("localhost".into()),
+            peer_uid: None,
+            encrypted: false,
+        };
+        let r_big = dispatch_with_live_config(
+            Arc::clone(&state),
+            peer_ctx.clone(),
+            make_req(Method::Post, "/admin", &[], vec![b'A'; 32]),
+            0,
+        )
+        .await;
+        assert_eq!(r_big.status, StatusCode::TOO_LARGE);
+        assert_eq!(r_big.headers.get("connection"), Some("close"));
+
+        let r_ok_close = dispatch_with_live_config(
+            Arc::clone(&state),
+            peer_ctx,
+            make_req(Method::Get, "/healthz", &[], vec![]),
+            0,
+        )
+        .await;
+        assert_eq!(r_ok_close.status, StatusCode::OK);
+        assert_eq!(r_ok_close.headers.get("connection"), Some("close"));
+
+        tx.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), srv)
+            .await
+            .unwrap()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn web04_post_logged_under_actions_and_probes_honor_location_auth() {
+        let dir = tmp_dir("web04");
+        let conf = "\
+AccessLogLevel actions
+WebInterface No
+<Location />
+  Order allow,deny
+  Allow from 127.0.0.1
+</Location>
+<Location /metrics>
+  AuthType Bearer
+  Require user @SYSTEM
+  Order allow,deny
+  Allow from 127.0.0.1
+</Location>
+";
+        let state = test_state(&dir, conf);
+        let peer_ctx = ConnContext {
+            local: true,
+            port: 631,
+            client_addr: "127.0.0.1".parse().unwrap(),
+            peer_host: Some("localhost".into()),
+            peer_uid: None,
+            encrypted: false,
+        };
+
+        // 1. Under `WebInterface No`: `/healthz` still succeeds, while `/metrics` enforces `<Location /metrics>` auth!
+        let hz = dispatch_http_request(
+            Arc::clone(&state),
+            peer_ctx.clone(),
+            make_req(Method::Get, "/healthz", &[], vec![]),
+        )
+        .await;
+        assert_eq!(hz.status, StatusCode::OK);
+
+        let met_unauth = dispatch_http_request(
+            Arc::clone(&state),
+            peer_ctx.clone(),
+            make_req(Method::Get, "/metrics", &[], vec![]),
+        )
+        .await;
+        assert_eq!(met_unauth.status, StatusCode::UNAUTHORIZED);
+
+        let met_auth = dispatch_http_request(
+            Arc::clone(&state),
+            peer_ctx.clone(),
+            make_req(
+                Method::Get,
+                "/metrics",
+                &[("Authorization", "Bearer good-token")],
+                vec![],
+            ),
+        )
+        .await;
+        assert_eq!(met_auth.status, StatusCode::OK);
+
+        // 2. Under `AccessLogLevel actions`, web/CGI POST requests ARE logged as Actions
+        //    (both when WebInterface No rejects them and when WebInterface Yes handles them).
+        let r_post_off = dispatch_http_request(
+            Arc::clone(&state),
+            peer_ctx.clone(),
+            make_req(Method::Post, "/admin/web-off-post", &[], b"a=1".to_vec()),
+        )
+        .await;
+        assert_eq!(r_post_off.status, StatusCode::FORBIDDEN);
+
+        {
+            let cgi_bin = dir.join("server-bin").join("cgi-bin");
+            std::fs::create_dir_all(&cgi_bin).unwrap();
+            let admin_cgi = cgi_bin.join("admin.cgi");
+            std::fs::write(
+                &admin_cgi,
+                "#!/bin/sh\nprintf 'Content-Type: text/plain\\r\\n\\r\\nposted'\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&admin_cgi, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+            let mut next = (*state.current_cfg()).clone();
+            next.cupsd.web_interface = true;
+            next.files.server_bin = Some(dir.join("server-bin").to_string_lossy().into_owned());
+            *state.cfg.write().unwrap() = Arc::new(next);
+        }
+        let r_post_on = dispatch_http_request(
+            Arc::clone(&state),
+            peer_ctx,
+            make_req(Method::Post, "/admin/web-on-post", &[], b"a=1".to_vec()),
+        )
+        .await;
+        assert_eq!(r_post_on.status, StatusCode::OK);
+        assert_eq!(r_post_on.body, b"posted");
+
+        let access_log = std::fs::read_to_string(dir.join("logs").join("access_log")).unwrap();
+        assert!(access_log.contains("/admin/web-off-post"), "{access_log}");
+        assert!(access_log.contains("/admin/web-on-post"), "{access_log}");
+        assert!(!access_log.contains("/healthz"), "{access_log}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

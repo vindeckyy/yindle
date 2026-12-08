@@ -3,10 +3,13 @@
 //! hot-reload, and graceful `SIGTERM`/`SIGINT`/`IdleExitTimeout` draining & flush.
 
 use std::collections::HashMap;
-use std::io;
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read, Write};
 use std::net::SocketAddr;
 use std::os::fd::OwnedFd;
+use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -26,9 +29,11 @@ use crate::logging::{init_tracing, LogManager};
 use crate::metrics::Metrics;
 use crate::scheduler::{Scheduler, SchedulerOptions};
 use crate::server::{
-    accept_tcp_loop, accept_unix_loop, bind_listeners_with_activated, build_clients_semaphore,
-    build_server_config, build_tls_config, default_authenticator, init_tls, local_hostname,
-    BoundListener, DaemonState,
+    accept_tcp_loop_dynamic, accept_unix_loop, bind_listeners_with_named_activated, bind_unix,
+    build_clients_semaphore, build_server_config, build_tls_config_for_reload,
+    default_authenticator, init_tls_with_info, local_hostname, mtls_required_from_env,
+    validate_mtls_listeners, ActivatedFd, AuthConcurrencyLimiter, AuthThrottle, BoundListener,
+    DaemonState,
 };
 
 /// Options customizing daemon startup (allows tests to use fast housekeeping/drain intervals).
@@ -58,6 +63,191 @@ impl Default for DaemonRuntimeOptions {
     }
 }
 
+/// Exclusive daemon instance lockfile (SCHED-06) preventing two `cupsd`
+/// processes from concurrently mutating shared `printers.conf`,
+/// `subscriptions.conf`, `job.cache`, and spool state under the same root.
+///
+/// Uses atomic `O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC` with live-PID
+/// verification and stale-PID recovery (MSRV 1.88 safe Rust; Phase 2 also
+/// layers `sys::try_lock_exclusive` once merged).
+pub struct DaemonLock {
+    path: PathBuf,
+    pid: u32,
+    _file: File,
+}
+
+fn is_pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    if pid == std::process::id() {
+        return true;
+    }
+    Path::new(&format!("/proc/{pid}")).is_dir()
+}
+
+fn resolve_lock_dir(cfg: &Config, server_root: &Path) -> PathBuf {
+    let default_root = Path::new("/etc/cups");
+    if let Some(ref sd) = cfg.files.state_dir {
+        if !sd.is_empty() && (sd != "/run/cups" || server_root == default_root) {
+            let p = PathBuf::from(sd);
+            if std::fs::create_dir_all(&p).is_ok() {
+                return p;
+            }
+        }
+    }
+    if let Some(ref cd) = cfg.files.cache_dir {
+        if !cd.is_empty() && (cd != "/var/cache/cups" || server_root == default_root) {
+            let p = PathBuf::from(cd);
+            if std::fs::create_dir_all(&p).is_ok() {
+                return p;
+            }
+        }
+    }
+    let _ = std::fs::create_dir_all(server_root);
+    server_root.to_path_buf()
+}
+
+impl DaemonLock {
+    /// Acquire an exclusive `cupsd.lock` inside `dir`.
+    pub fn acquire(dir: &Path) -> io::Result<Self> {
+        let lock_path = dir.join("cupsd.lock");
+        let my_pid = std::process::id();
+
+        for _ in 0..3 {
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(&lock_path)
+            {
+                Ok(mut file) => {
+                    writeln!(file, "{my_pid}")?;
+                    let _ = file.sync_all();
+                    return Ok(Self {
+                        path: lock_path,
+                        pid: my_pid,
+                        _file: file,
+                    });
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    let meta = std::fs::symlink_metadata(&lock_path)?;
+                    if !meta.file_type().is_file() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!(
+                                "refusing to use non-regular lockfile {}",
+                                lock_path.display()
+                            ),
+                        ));
+                    }
+                    let mut text = String::new();
+                    if let Ok(existing) = sys::open_readonly_nofollow(&lock_path) {
+                        let _ = existing.take(64).read_to_string(&mut text);
+                    }
+                    let existing_pid = text.trim().parse::<u32>().ok();
+                    match existing_pid {
+                        Some(pid) if is_pid_alive(pid) => {
+                            return Err(io::Error::new(
+                                io::ErrorKind::AddrInUse,
+                                format!(
+                                    "another cupsd instance (pid {pid}) already holds lock {}",
+                                    lock_path.display()
+                                ),
+                            ));
+                        }
+                        Some(_) => {
+                            // Stale lockfile from an exited process: reclaim safely.
+                            let _ = std::fs::remove_file(&lock_path);
+                        }
+                        None => {
+                            return Err(io::Error::new(
+                                io::ErrorKind::AddrInUse,
+                                format!(
+                                    "lockfile {} already exists with unreadable owner PID",
+                                    lock_path.display()
+                                ),
+                            ));
+                        }
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::AddrInUse,
+            format!("unable to acquire daemon lock {}", lock_path.display()),
+        ))
+    }
+
+    /// Path to the active lockfile.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for DaemonLock {
+    fn drop(&mut self) {
+        let mut text = String::new();
+        if let Ok(f) = sys::open_readonly_nofollow(&self.path) {
+            let _ = f.take(64).read_to_string(&mut text);
+        }
+        if text.trim().parse::<u32>().ok() == Some(self.pid) {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+struct ActiveTcpListener {
+    config_addr: SocketAddr,
+    bound_addr: SocketAddr,
+    ssl: Arc<AtomicBool>,
+    activated: bool,
+    stop_tx: watch::Sender<bool>,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+struct ActiveUnixListener {
+    config_path: PathBuf,
+    canon_path: PathBuf,
+    activated: bool,
+    stop_tx: watch::Sender<bool>,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+struct ListenerPool {
+    tcp: Vec<ActiveTcpListener>,
+    unix: Vec<ActiveUnixListener>,
+}
+
+impl ListenerPool {
+    fn active_tcp(&self) -> Vec<(SocketAddr, bool)> {
+        self.tcp
+            .iter()
+            .map(|l| (l.bound_addr, l.ssl.load(Ordering::Acquire)))
+            .collect()
+    }
+
+    fn active_unix(&self) -> Vec<PathBuf> {
+        self.unix.iter().map(|l| l.config_path.clone()).collect()
+    }
+
+    fn stop_all(&mut self) -> Vec<tokio::task::JoinHandle<()>> {
+        let mut handles = Vec::with_capacity(self.tcp.len() + self.unix.len());
+        for l in self.tcp.drain(..) {
+            let _ = l.stop_tx.send(true);
+            handles.push(l.handle);
+        }
+        for l in self.unix.drain(..) {
+            let _ = l.stop_tx.send(true);
+            handles.push(l.handle);
+        }
+        handles
+    }
+}
+
 /// Live handle to a running `cupsd` instance (used both by the CLI entrypoint
 /// and by live loopback integration tests).
 pub struct RunningDaemon {
@@ -65,23 +255,50 @@ pub struct RunningDaemon {
     paths: Paths,
     bound_tcp: Vec<SocketAddr>,
     bound_unix: Vec<PathBuf>,
+    listeners: Mutex<ListenerPool>,
+    runtime_handle: tokio::runtime::Handle,
     shutdown_tx: watch::Sender<bool>,
     idle_exit_rx: watch::Receiver<bool>,
     tasks: JoinSet<()>,
     drain_timeout: Duration,
+    lock: DaemonLock,
 }
 
 impl RunningDaemon {
-    /// Bound TCP listener addresses (useful when binding ephemeral port `0`).
+    /// Bound TCP listener addresses at startup (useful when binding ephemeral port `0`).
     #[must_use]
     pub fn bound_tcp_addrs(&self) -> &[SocketAddr] {
         &self.bound_tcp
     }
 
-    /// Bound Unix domain socket paths.
+    /// Bound Unix domain socket paths at startup.
     #[must_use]
     pub fn bound_unix_paths(&self) -> &[PathBuf] {
         &self.bound_unix
+    }
+
+    /// Current live TCP listeners `(bound_addr, ssl)` reflecting any `SIGHUP` listener reloads.
+    #[must_use]
+    pub fn active_tcp_listeners(&self) -> Vec<(SocketAddr, bool)> {
+        self.listeners
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .active_tcp()
+    }
+
+    /// Current live Unix domain socket listener paths reflecting any `SIGHUP` listener reloads.
+    #[must_use]
+    pub fn active_unix_paths(&self) -> Vec<PathBuf> {
+        self.listeners
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .active_unix()
+    }
+
+    /// Path to this daemon's exclusive lockfile.
+    #[must_use]
+    pub fn lock_path(&self) -> &Path {
+        self.lock.path()
     }
 
     /// Subscribe to on-demand `IdleExitTimeout` exit signal.
@@ -90,13 +307,234 @@ impl RunningDaemon {
         self.idle_exit_rx.clone()
     }
 
-    /// Perform zero-downtime `SIGHUP` hot-reload:
+    /// Reconcile bound TCP and Unix listeners against `new_cfg` (SCHED-01):
+    /// binds newly added listeners before stopping removed ones (atomic rollback
+    /// on bind error), preserves unchanged listeners with zero downtime, and
+    /// toggles `Listen` <-> `SSLListen` atomically on matching addresses.
+    #[allow(clippy::too_many_lines)]
+    fn reconcile_listeners(
+        &self,
+        new_cfg: &Config,
+        has_tls: bool,
+        mtls_required: bool,
+    ) -> io::Result<()> {
+        validate_mtls_listeners(new_cfg, mtls_required)?;
+        for ln in &new_cfg.cupsd.listeners {
+            if ln.ssl && !has_tls {
+                return Err(io::Error::other(format!(
+                    "SSLListen {:?} requires TLS but TLS is unavailable",
+                    ln.addr
+                )));
+            }
+        }
+
+        let mut desired_tcp: Vec<(SocketAddr, bool)> = Vec::new();
+        let mut desired_unix: Vec<(PathBuf, PathBuf)> = Vec::new();
+        for ln in &new_cfg.cupsd.listeners {
+            match &ln.addr {
+                ListenAddr::Tcp(addr) => desired_tcp.push((*addr, ln.ssl)),
+                ListenAddr::Unix(path) => {
+                    let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.clone());
+                    desired_unix.push((path.clone(), canon));
+                }
+            }
+        }
+
+        let mut pool = self
+            .listeners
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        let mut keep_tcp = vec![false; pool.tcp.len()];
+        let mut ssl_updates: Vec<(usize, bool)> = Vec::new();
+        let mut to_bind_tcp: Vec<(SocketAddr, bool)> = Vec::new();
+
+        for &(want_addr, want_ssl) in &desired_tcp {
+            if let Some((idx, existing)) = pool.tcp.iter().enumerate().find(|(i, cur)| {
+                !keep_tcp[*i]
+                    && (cur.config_addr == want_addr
+                        || cur.bound_addr == want_addr
+                        || (cur.activated
+                            && cur.bound_addr.port() == want_addr.port()
+                            && cur.bound_addr.ip().is_unspecified()
+                            && (cur.bound_addr.is_ipv4() == want_addr.is_ipv4()
+                                || cur.bound_addr.is_ipv6())))
+            }) {
+                keep_tcp[idx] = true;
+                if existing.ssl.load(Ordering::Acquire) != want_ssl {
+                    ssl_updates.push((idx, want_ssl));
+                }
+            } else {
+                to_bind_tcp.push((want_addr, want_ssl));
+            }
+        }
+        // Keep systemd-activated TCP sockets when no explicit config listeners replaced them.
+        if desired_tcp.is_empty() && desired_unix.is_empty() {
+            for (i, cur) in pool.tcp.iter().enumerate() {
+                if cur.activated {
+                    keep_tcp[i] = true;
+                }
+            }
+        }
+
+        let mut keep_unix = vec![false; pool.unix.len()];
+        let mut to_bind_unix: Vec<PathBuf> = Vec::new();
+        for (want_path, want_canon) in &desired_unix {
+            if let Some((idx, _)) = pool.unix.iter().enumerate().find(|(i, cur)| {
+                !keep_unix[*i] && (&cur.config_path == want_path || &cur.canon_path == want_canon)
+            }) {
+                keep_unix[idx] = true;
+            } else {
+                to_bind_unix.push(want_path.clone());
+            }
+        }
+        if desired_tcp.is_empty() && desired_unix.is_empty() {
+            for (i, cur) in pool.unix.iter().enumerate() {
+                if cur.activated {
+                    keep_unix[i] = true;
+                }
+            }
+        }
+
+        let kept_count =
+            keep_tcp.iter().filter(|&&k| k).count() + keep_unix.iter().filter(|&&k| k).count();
+        if kept_count + to_bind_tcp.len() + to_bind_unix.len() == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::AddrNotAvailable,
+                "reloaded configuration leaves zero active listeners",
+            ));
+        }
+
+        // Phase A: bind all newly added listeners BEFORE mutating or stopping existing ones.
+        let _rt_guard = self.runtime_handle.enter();
+        let mut newly_bound_tcp: Vec<(SocketAddr, SocketAddr, bool, tokio::net::TcpListener)> =
+            Vec::new();
+        for (cfg_addr, ssl) in to_bind_tcp {
+            let std_l = std::net::TcpListener::bind(cfg_addr)?;
+            std_l.set_nonblocking(true)?;
+            let bound_addr = std_l.local_addr().unwrap_or(cfg_addr);
+            let listener = tokio::net::TcpListener::from_std(std_l)?;
+            newly_bound_tcp.push((cfg_addr, bound_addr, ssl, listener));
+        }
+        let mut newly_bound_unix: Vec<(PathBuf, tokio::net::UnixListener)> = Vec::new();
+        for path in to_bind_unix {
+            let listener = bind_unix(&path)?;
+            newly_bound_unix.push((path, listener));
+        }
+
+        // Phase B: commit — flip SSL flags on kept listeners, stop removed ones, spawn new ones.
+        for (idx, new_ssl) in ssl_updates {
+            pool.tcp[idx].ssl.store(new_ssl, Ordering::Release);
+            self.state.log.err(
+                Level::Info,
+                format!(
+                    "Updated listener {} TLS mode to {}",
+                    pool.tcp[idx].bound_addr, new_ssl
+                ),
+            );
+        }
+
+        let old_tcp = std::mem::take(&mut pool.tcp);
+        for (idx, ln) in old_tcp.into_iter().enumerate() {
+            if keep_tcp[idx] {
+                pool.tcp.push(ln);
+            } else {
+                self.state.log.err(
+                    Level::Info,
+                    format!("Closing removed TCP listener {}.", ln.bound_addr),
+                );
+                let _ = ln.stop_tx.send(true);
+            }
+        }
+
+        let old_unix = std::mem::take(&mut pool.unix);
+        for (idx, ln) in old_unix.into_iter().enumerate() {
+            if keep_unix[idx] {
+                pool.unix.push(ln);
+            } else {
+                self.state.log.err(
+                    Level::Info,
+                    format!(
+                        "Closing removed Unix listener {}.",
+                        ln.config_path.display()
+                    ),
+                );
+                let _ = ln.stop_tx.send(true);
+                if !ln.activated {
+                    if let Ok(meta) = std::fs::symlink_metadata(&ln.config_path) {
+                        if meta.file_type().is_socket() {
+                            let _ = std::fs::remove_file(&ln.config_path);
+                        }
+                    }
+                }
+            }
+        }
+
+        for (config_addr, bound_addr, ssl, listener) in newly_bound_tcp {
+            let ssl_flag = Arc::new(AtomicBool::new(ssl));
+            let (stop_tx, stop_rx) = watch::channel(false);
+            let handle = self.runtime_handle.spawn(accept_tcp_loop_dynamic(
+                listener,
+                Arc::clone(&ssl_flag),
+                Arc::clone(&self.state),
+                stop_rx,
+            ));
+            self.state.log.err(
+                Level::Info,
+                format!(
+                    "Listening for client connections on {bound_addr}{}",
+                    if ssl { " (TLS)" } else { "" }
+                ),
+            );
+            pool.tcp.push(ActiveTcpListener {
+                config_addr,
+                bound_addr,
+                ssl: ssl_flag,
+                activated: false,
+                stop_tx,
+                handle,
+            });
+        }
+
+        for (config_path, listener) in newly_bound_unix {
+            let canon_path =
+                std::fs::canonicalize(&config_path).unwrap_or_else(|_| config_path.clone());
+            let (stop_tx, stop_rx) = watch::channel(false);
+            let handle = self.runtime_handle.spawn(accept_unix_loop(
+                listener,
+                Arc::clone(&self.state),
+                stop_rx,
+            ));
+            self.state.log.err(
+                Level::Info,
+                format!(
+                    "Listening for client connections on {}.",
+                    config_path.display()
+                ),
+            );
+            pool.unix.push(ActiveUnixListener {
+                config_path,
+                canon_path,
+                activated: false,
+                stop_tx,
+                handle,
+            });
+        }
+
+        Ok(())
+    }
+
+    /// Perform transactional zero-downtime `SIGHUP` hot-reload:
     /// - Emits `sd_notify("RELOADING=1")`
     /// - Reloads `cupsd.conf` / `cups-files.conf` (keeping old config on parse error!)
-    /// - Reloads `MimeDb::load_standard`
-    /// - Reloads `ReloadableTls` atomically
-    /// - Reopens all log sinks and updates `Logger`
-    /// - Refreshes `httpd::ServerConfig`, `FilterLimit`, `MaxClients`, and DNS-SD
+    /// - Validates mTLS listener constraints (CT-02)
+    /// - Reloads or initializes TLS/mTLS atomically and propagates ANY error
+    ///   without logging "Configuration reload complete" or emitting `ServerRestarted`
+    ///   (CT-03, CT-07, SCHED-04)
+    /// - Reconciles added/removed/modified listeners atomically (SCHED-01)
+    /// - Reloads `MimeDb::load_standard` and reopens log sinks
+    /// - Swaps `Config`, `httpd::ServerConfig` (bumping `config_gen` for SCHED-03),
+    ///   `FilterLimit`, `MaxClients`, and refreshes DNS-SD per-listener endpoints (DN-03)
     /// - Emits `ServerRestarted` on D-Bus and `sd_notify("READY=1")`
     #[allow(clippy::too_many_lines)]
     pub fn reload(&self) -> io::Result<()> {
@@ -119,6 +557,112 @@ impl RunningDaemon {
         }
         let new_cfg = Arc::new(outcome.config);
         let new_server_root = effective_server_root(&new_cfg, &self.paths);
+
+        let mtls_required = match mtls_required_from_env() {
+            Ok(req) => req,
+            Err(e) => {
+                self.state
+                    .log
+                    .err(Level::Error, format!("mTLS reload validation failed: {e}"));
+                let _ = sys::sd_notify("READY=1");
+                return Err(e);
+            }
+        };
+        if let Err(e) = validate_mtls_listeners(&new_cfg, mtls_required) {
+            self.state
+                .log
+                .err(Level::Error, format!("mTLS listener reload failed: {e}"));
+            let _ = sys::sd_notify("READY=1");
+            return Err(e);
+        }
+
+        // Reload TLS certificates, SSLOptions, and client-CA verifier atomically
+        // (CT-03, CT-07, SCHED-04): propagate ALL failures so reload never claims
+        // success when TLS/mTLS failed!
+        let ssl_dir = crate::server::effective_ssl_dir(&new_cfg, &new_server_root);
+        let cn = new_cfg
+            .cupsd
+            .server_name
+            .clone()
+            .unwrap_or_else(local_hostname);
+        let prev_client_ca = self.state.client_ca_active.load(Ordering::Acquire);
+        let mut staged_new_tls: Option<cups_tls::ReloadableTls> = None;
+        let next_client_ca_active: bool;
+
+        if let Some(tls_handle) = self.state.current_tls() {
+            let reload_res =
+                build_tls_config_for_reload(&new_cfg.cupsd.tls_options, &ssl_dir, prev_client_ca)
+                    .and_then(|tc| {
+                        let ca_active = tc.client_auth != cups_tls::ClientAuth::None;
+                        tls_handle
+                            .reload_from(&ssl_dir, &cn, new_cfg.files.create_self_signed_certs, tc)
+                            .map(|()| ca_active)
+                    });
+            match reload_res {
+                Ok(ca_active) => {
+                    next_client_ca_active = ca_active;
+                    self.state
+                        .client_ca_active
+                        .store(ca_active, Ordering::Release);
+                    self.state
+                        .log
+                        .err(Level::Info, "TLS certificates reloaded cleanly.");
+                }
+                Err(e) => {
+                    self.state.log.err(
+                        Level::Error,
+                        format!(
+                            "TLS reload failed ({e}); keeping previous active certificates and configuration"
+                        ),
+                    );
+                    let _ = sys::sd_notify("READY=1");
+                    return Err(e);
+                }
+            }
+        } else {
+            match init_tls_with_info(&new_cfg, &new_server_root, &self.state.log) {
+                Ok((Some(handle), ca_active)) => {
+                    staged_new_tls = Some(handle);
+                    next_client_ca_active = ca_active;
+                }
+                Ok((None, _)) => {
+                    next_client_ca_active = false;
+                }
+                Err(e) => {
+                    self.state.log.err(
+                        Level::Error,
+                        format!("TLS initialization on reload failed ({e}); keeping previous active configuration"),
+                    );
+                    let _ = sys::sd_notify("READY=1");
+                    return Err(e);
+                }
+            }
+        }
+
+        let has_tls = self.state.current_tls().is_some() || staged_new_tls.is_some();
+
+        // Reconcile TCP and Unix listeners (SCHED-01).
+        if let Err(e) = self.reconcile_listeners(&new_cfg, has_tls, mtls_required) {
+            self.state.log.err(
+                Level::Error,
+                format!("Listener reload failed ({e}); keeping previous active listeners and configuration"),
+            );
+            let _ = sys::sd_notify("READY=1");
+            return Err(e);
+        }
+
+        if let Some(handle) = staged_new_tls {
+            *self
+                .state
+                .tls
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(handle);
+        }
+        self.state
+            .client_ca_active
+            .store(next_client_ca_active, Ordering::Release);
+
+        // Reload MIME DB (non-fatal warning retains previous MIME table).
         let data_dir = PathBuf::from(
             new_cfg
                 .files
@@ -126,8 +670,6 @@ impl RunningDaemon {
                 .as_deref()
                 .unwrap_or("/usr/share/cups"),
         );
-
-        // Reload MIME DB.
         match MimeDb::load_standard(&data_dir, &new_server_root) {
             Ok(db) => {
                 *self
@@ -144,38 +686,6 @@ impl RunningDaemon {
             }
         }
 
-        // Reload TLS certificates & SSLOptions atomically (rollback on error); if TLS was
-        // disabled at startup, attempt initialization so newly deployed certs take effect.
-        let ssl_dir = crate::server::effective_ssl_dir(&new_cfg, &new_server_root);
-        let cn = new_cfg
-            .cupsd
-            .server_name
-            .clone()
-            .unwrap_or_else(local_hostname);
-        if let Some(tls_handle) = self.state.current_tls() {
-            match build_tls_config(&new_cfg.cupsd.tls_options, &ssl_dir).and_then(|tc| {
-                tls_handle.reload_from(&ssl_dir, &cn, new_cfg.files.create_self_signed_certs, tc)
-            }) {
-                Ok(()) => {
-                    self.state
-                        .log
-                        .err(Level::Info, "TLS certificates reloaded cleanly.");
-                }
-                Err(e) => {
-                    self.state.log.err(
-                        Level::Error,
-                        format!("TLS reload failed ({e}); keeping previous active certificates"),
-                    );
-                }
-            }
-        } else if let Ok(Some(handle)) = init_tls(&new_cfg, &new_server_root, &self.state.log) {
-            *self
-                .state
-                .tls
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(handle);
-        }
-
         // Reopen log files & update Logger thresholds.
         if let Err(e) = self.state.log.reload(&new_cfg) {
             self.state
@@ -183,7 +693,8 @@ impl RunningDaemon {
                 .err(Level::Warn, format!("Log reopen warning: {e}"));
         }
 
-        // Swap runtime config, httpd ServerConfig, FilterLimit, MaxClients, ServerRoot.
+        // Swap runtime config, httpd ServerConfig, FilterLimit, MaxClients, ServerRoot,
+        // and bump `config_gen` so keep-alive connections refresh immediately (SCHED-03).
         let new_httpd = Arc::new(build_server_config(&new_cfg));
         let new_sem = build_clients_semaphore(&new_cfg);
         let new_filter_limit = u64::try_from(new_cfg.cupsd.filter_limit.max(0)).unwrap_or(0);
@@ -208,12 +719,15 @@ impl RunningDaemon {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = new_sem;
         self.state.metrics.set_filter_limit(new_filter_limit);
+        let _ = self.state.bump_config_generation();
 
-        // Refresh DNS-SD advertiser with updated AdvertiserConfig.
-        refresh_dnssd(
+        // Refresh DNS-SD advertiser with actual active per-listener endpoints (DN-03).
+        let active_tcp = self.active_tcp_listeners();
+        refresh_dnssd_for_listeners(
             &new_cfg,
             &new_server_root,
-            self.state.current_tls().is_some(),
+            &active_tcp,
+            has_tls,
             &self.state.registry,
             &self.state.dnssd,
             &self.state.log,
@@ -247,8 +761,13 @@ impl RunningDaemon {
             .log
             .err(Level::Info, "Scheduler initiating graceful shutdown.");
 
-        // 1. Stop accept loops, scheduler loop, and watchdog.
+        // 1. Stop all active listener accept loops, scheduler loop, and watchdog.
         let _ = self.shutdown_tx.send(true);
+        let listener_handles = self
+            .listeners
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .stop_all();
 
         // 2. Deregister DNS-SD immediately so clients stop discovering this instance.
         if let Some(adv) = self
@@ -289,6 +808,15 @@ impl RunningDaemon {
 
         // 5. Await accept/scheduler/watchdog task termination cleanly.
         let join_deadline = Instant::now() + Duration::from_secs(2);
+        for h in listener_handles {
+            if let Some(rem) = join_deadline.checked_duration_since(Instant::now()) {
+                if tokio::time::timeout(rem, h).await.is_err() {
+                    break;
+                }
+            } else {
+                h.abort();
+            }
+        }
         while !self.tasks.is_empty() {
             let Some(rem) = join_deadline.checked_duration_since(Instant::now()) else {
                 self.tasks.abort_all();
@@ -322,18 +850,34 @@ pub async fn start_daemon(
     paths: Paths,
     rt_opts: DaemonRuntimeOptions,
 ) -> io::Result<RunningDaemon> {
-    start_daemon_with_activated(cfg, args, paths, rt_opts, Vec::new()).await
+    start_daemon_with_named_activated(cfg, args, paths, rt_opts, Vec::new()).await
 }
 
 /// Like [`start_daemon`], additionally adopting systemd socket-activated
 /// listener fds (obtained via `sys::sd_listen_fds()` before the runtime started).
-#[allow(clippy::too_many_lines)]
 pub async fn start_daemon_with_activated(
     cfg: Config,
     args: &CliArgs,
     paths: Paths,
     rt_opts: DaemonRuntimeOptions,
     activated: Vec<OwnedFd>,
+) -> io::Result<RunningDaemon> {
+    let named = activated
+        .into_iter()
+        .map(|fd| ActivatedFd { fd, name: None })
+        .collect();
+    start_daemon_with_named_activated(cfg, args, paths, rt_opts, named).await
+}
+
+/// Like [`start_daemon_with_activated`], additionally carrying per-fd
+/// `LISTEN_FDNAMES` provenance (CT-06).
+#[allow(clippy::too_many_lines)]
+pub async fn start_daemon_with_named_activated(
+    cfg: Config,
+    args: &CliArgs,
+    paths: Paths,
+    rt_opts: DaemonRuntimeOptions,
+    activated: Vec<ActivatedFd>,
 ) -> io::Result<RunningDaemon> {
     let log_format = args.log_format.to_cups_log_format();
     init_tracing(cfg.cupsd.log_level, log_format);
@@ -350,6 +894,10 @@ pub async fn start_daemon_with_activated(
 
     let _ = std::fs::create_dir_all(&request_root);
     let _ = std::fs::create_dir_all(&cache_dir);
+
+    // Acquire exclusive daemon instance lockfile before touching shared state (SCHED-06).
+    let lock_dir = resolve_lock_dir(&cfg, &server_root);
+    let daemon_lock = DaemonLock::acquire(&lock_dir)?;
 
     let log = Arc::new(LogManager::new(&cfg, log_format, rt_opts.echo_stderr));
     let filter_limit = u64::try_from(cfg.cupsd.filter_limit.max(0)).unwrap_or(0);
@@ -425,23 +973,44 @@ pub async fn start_daemon_with_activated(
     };
     let mime = Arc::new(RwLock::new(Arc::new(mime_db)));
 
-    // Initialize TLS (fail-closed when explicit SSLListen/SSLPort cannot start TLS!).
-    let tls_handle = init_tls(&cfg, &server_root, &log)?;
+    // Initialize TLS (fail-closed when explicit SSLListen/SSLPort or YINDLE_MTLS_REQUIRE cannot start!).
+    let mtls_required = mtls_required_from_env()?;
+    let (tls_handle, client_ca_active) = init_tls_with_info(&cfg, &server_root, &log)?;
     let has_tls = tls_handle.is_some();
     let tls = Arc::new(RwLock::new(tls_handle));
 
     // Connect system D-Bus notifier (degrades gracefully to no-op when bus absent).
     let dbus = Arc::new(Notifier::connect_system());
 
+    // Bind systemd activated fds + configured listeners FIRST so DNS-SD receives
+    // actual bound ports and per-listener TLS state (DN-03).
+    let activated_len = activated.len();
+    let bound =
+        bind_listeners_with_named_activated(&cfg, has_tls, mtls_required, &log, activated).await?;
+
+    let active_tcp_snapshot: Vec<(SocketAddr, bool)> = bound
+        .iter()
+        .filter_map(|ln| match ln {
+            BoundListener::Tcp { addr, ssl, .. } => Some((*addr, *ssl)),
+            BoundListener::Unix { .. } => None,
+        })
+        .collect();
+
     // Start DNS-SD advertiser when Browsing + BrowseLocalProtocols dnssd enabled.
     let dnssd = Arc::new(RwLock::new(None));
-    refresh_dnssd(&cfg, &server_root, has_tls, &registry, &dnssd, &log);
-
-    // Bind systemd activated fds + configured listeners.
-    let bound = bind_listeners_with_activated(&cfg, has_tls, &log, activated).await?;
+    refresh_dnssd_for_listeners(
+        &cfg,
+        &server_root,
+        &active_tcp_snapshot,
+        has_tls,
+        &registry,
+        &dnssd,
+        &log,
+    );
 
     let httpd_cfg = Arc::new(RwLock::new(Arc::new(build_server_config(&cfg))));
     let clients_sem = Arc::new(RwLock::new(build_clients_semaphore(&cfg)));
+    let configured_listeners = cfg.cupsd.listeners.clone();
     let cfg_lock = Arc::new(RwLock::new(Arc::new(cfg)));
     let root_lock = Arc::new(RwLock::new(server_root));
 
@@ -464,13 +1033,17 @@ pub async fn start_daemon_with_activated(
     let state = Arc::new(DaemonState {
         cfg: cfg_lock,
         httpd_cfg,
+        config_gen: Arc::new(AtomicU64::new(0)),
         registry,
         jobs,
         mime,
         subs,
         dnssd,
         tls,
+        client_ca_active: Arc::new(AtomicBool::new(client_ca_active)),
         authenticator: default_authenticator(),
+        auth_throttle: Arc::new(Mutex::new(AuthThrottle::new())),
+        auth_limiter: Arc::new(AuthConcurrencyLimiter::new()),
         log: Arc::clone(&log),
         metrics,
         dbus: Arc::clone(&dbus),
@@ -481,13 +1054,29 @@ pub async fn start_daemon_with_activated(
         clients_drained: Arc::new(Notify::new()),
     });
 
+    let runtime_handle = tokio::runtime::Handle::current();
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let (idle_exit_tx, idle_exit_rx) = watch::channel(false);
     let mut tasks = JoinSet::new();
     let mut bound_tcp = Vec::new();
     let mut bound_unix = Vec::new();
+    let mut pool = ListenerPool {
+        tcp: Vec::new(),
+        unix: Vec::new(),
+    };
 
-    for ln in bound {
+    // Match non-activated bound TCP listeners back to their configured address
+    // (preserving ephemeral port `0` specs so SIGHUP keeps unchanged listeners!).
+    let mut unmatched_cfg_tcp: Vec<(SocketAddr, bool)> = configured_listeners
+        .iter()
+        .filter_map(|l| match l.addr {
+            ListenAddr::Tcp(a) => Some((a, l.ssl)),
+            ListenAddr::Unix(_) => None,
+        })
+        .collect();
+
+    for (idx, ln) in bound.into_iter().enumerate() {
+        let is_activated = idx < activated_len;
         match ln {
             BoundListener::Tcp {
                 listener,
@@ -495,22 +1084,55 @@ pub async fn start_daemon_with_activated(
                 ssl,
             } => {
                 bound_tcp.push(addr);
-                tasks.spawn(accept_tcp_loop(
+                let config_addr = if is_activated {
+                    addr
+                } else if let Some(pos) = unmatched_cfg_tcp
+                    .iter()
+                    .position(|&(ca, c_ssl)| ca == addr && c_ssl == ssl)
+                    .or_else(|| {
+                        unmatched_cfg_tcp.iter().position(|&(ca, c_ssl)| {
+                            ca.port() == 0 && ca.ip() == addr.ip() && c_ssl == ssl
+                        })
+                    })
+                {
+                    unmatched_cfg_tcp.remove(pos).0
+                } else {
+                    addr
+                };
+                let ssl_flag = Arc::new(AtomicBool::new(ssl));
+                let (stop_tx, stop_rx) = watch::channel(false);
+                let handle = runtime_handle.spawn(accept_tcp_loop_dynamic(
                     listener,
-                    ssl,
+                    Arc::clone(&ssl_flag),
                     Arc::clone(&state),
-                    shutdown_rx.clone(),
+                    stop_rx,
                 ));
+                pool.tcp.push(ActiveTcpListener {
+                    config_addr,
+                    bound_addr: addr,
+                    ssl: ssl_flag,
+                    activated: is_activated,
+                    stop_tx,
+                    handle,
+                });
             }
             BoundListener::Unix { listener, path } => {
+                let cfg_path = path.clone().unwrap_or_default();
                 if let Some(p) = path {
                     bound_unix.push(p);
                 }
-                tasks.spawn(accept_unix_loop(
-                    listener,
-                    Arc::clone(&state),
-                    shutdown_rx.clone(),
-                ));
+                let canon_path =
+                    std::fs::canonicalize(&cfg_path).unwrap_or_else(|_| cfg_path.clone());
+                let (stop_tx, stop_rx) = watch::channel(false);
+                let handle =
+                    runtime_handle.spawn(accept_unix_loop(listener, Arc::clone(&state), stop_rx));
+                pool.unix.push(ActiveUnixListener {
+                    config_path: cfg_path,
+                    canon_path,
+                    activated: is_activated,
+                    stop_tx,
+                    handle,
+                });
             }
         }
     }
@@ -538,10 +1160,13 @@ pub async fn start_daemon_with_activated(
         paths,
         bound_tcp,
         bound_unix,
+        listeners: Mutex::new(pool),
+        runtime_handle,
         shutdown_tx,
         idle_exit_rx,
         tasks,
         drain_timeout: rt_opts.drain_timeout,
+        lock: daemon_lock,
     })
 }
 
@@ -553,6 +1178,21 @@ pub async fn run_daemon_with_signals(
     paths: Paths,
     activated: Vec<OwnedFd>,
 ) -> std::process::ExitCode {
+    let named = activated
+        .into_iter()
+        .map(|fd| ActivatedFd { fd, name: None })
+        .collect();
+    run_daemon_with_named_signals(cfg, args, paths, named).await
+}
+
+/// Like [`run_daemon_with_signals`], additionally carrying per-fd
+/// `LISTEN_FDNAMES` provenance (CT-06).
+pub async fn run_daemon_with_named_signals(
+    cfg: Config,
+    args: CliArgs,
+    paths: Paths,
+    activated: Vec<ActivatedFd>,
+) -> std::process::ExitCode {
     let drain_secs = u64::try_from(cfg.cupsd.reload_timeout.clamp(1, 30)).unwrap_or(10);
     let rt_opts = DaemonRuntimeOptions {
         housekeeping_interval: Duration::from_secs(1),
@@ -562,13 +1202,14 @@ pub async fn run_daemon_with_signals(
         watchdog_usec: None,
     };
 
-    let daemon = match start_daemon_with_activated(cfg, &args, paths, rt_opts, activated).await {
-        Ok(d) => d,
-        Err(e) => {
-            eprintln!("cupsd: startup failed: {e}");
-            return std::process::ExitCode::from(1);
-        }
-    };
+    let daemon =
+        match start_daemon_with_named_activated(cfg, &args, paths, rt_opts, activated).await {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("cupsd: startup failed: {e}");
+                return std::process::ExitCode::from(1);
+            }
+        };
 
     let Ok(mut sigint) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
     else {
@@ -610,13 +1251,127 @@ pub async fn run_daemon_with_signals(
     std::process::ExitCode::SUCCESS
 }
 
-/// Start, reload, or stop the DNS-SD [`Advertiser`] honoring `Browsing`,
-/// `BrowseLocalProtocols`, `BrowseWebIF`, `BrowseIPPSOnly`, `BrowseDNSSDSubTypes`,
-/// and real PPD PDL formats.
+/// Resolved per-listener TCP endpoints for DNS-SD advertisement (DN-03).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DnssdEndpoints {
+    /// Bound plaintext HTTP/IPP port (if any).
+    pub http_port: Option<u16>,
+    /// Bound direct-TLS HTTPS/IPPS port (if any and TLS is initialized).
+    pub tls_port: Option<u16>,
+}
+
+/// Compute actual per-listener HTTP and direct-TLS ports from bound TCP
+/// listeners (preferring non-loopback addresses over loopback).
+#[must_use]
+pub fn resolve_dnssd_endpoints(
+    active_tcp: &[(SocketAddr, bool)],
+    tls_available: bool,
+) -> DnssdEndpoints {
+    let pick = |want_ssl: bool| -> Option<u16> {
+        active_tcp
+            .iter()
+            .find(|(a, ssl)| *ssl == want_ssl && !a.ip().is_loopback())
+            .or_else(|| active_tcp.iter().find(|(_, ssl)| *ssl == want_ssl))
+            .map(|(a, _)| a.port())
+    };
+    DnssdEndpoints {
+        http_port: pick(false),
+        tls_port: if tls_available { pick(true) } else { None },
+    }
+}
+
+/// Build an [`AdvertiserConfig`] honoring actual per-listener ports and TLS
+/// flags (DN-03): never advertises `_ipps._tcp` / `https://` on a plaintext
+/// listener, nor `_ipp._tcp` on a direct-TLS-only listener.
+#[must_use]
+pub fn build_dnssd_advertiser_config(
+    cfg: &Config,
+    active_tcp: &[(SocketAddr, bool)],
+    tls_available: bool,
+) -> Option<AdvertiserConfig> {
+    let enabled =
+        cfg.cupsd.browsing && (cfg.cupsd.browse_local_protocols.0 & BrowseProtocols::DNSSD.0) != 0;
+    if !enabled {
+        return None;
+    }
+    let endpoints = resolve_dnssd_endpoints(active_tcp, tls_available);
+    let (raw_port, advertise_tls, ipps_only) = if cfg.cupsd.browse_ipps_only {
+        let tp = endpoints.tls_port?;
+        (tp, true, true)
+    } else {
+        match (endpoints.http_port, endpoints.tls_port) {
+            (Some(hp), None) => (hp, false, false),
+            (None, Some(tp)) => (tp, true, true),
+            (Some(hp), Some(tp)) if hp == tp => (tp, true, false),
+            // Until Phase 2 wires separate HTTP & TLS ports in `dnssd::AdvertiserConfig`,
+            // advertise on the actual TLS port as IPPS-only rather than advertising TLS
+            // on a plaintext port or cleartext IPP on a direct-TLS port.
+            (Some(_hp), Some(tp)) => (tp, true, true),
+            (None, None) => return None,
+        }
+    };
+    let port = if raw_port == 0 { 631 } else { raw_port };
+    let host = cfg
+        .cupsd
+        .dnssd_host_name
+        .clone()
+        .unwrap_or_else(local_hostname);
+    let computer = cfg
+        .cupsd
+        .dnssd_computer_name
+        .clone()
+        .unwrap_or_else(local_hostname);
+    let subtypes = dnssd::parse_subtypes(cfg.cupsd.dnssd_subtypes.as_deref());
+
+    Some(AdvertiserConfig {
+        host,
+        computer,
+        port,
+        tls: advertise_tls,
+        browse_web_if: cfg.cupsd.browse_web_if,
+        browse_ipps_only: ipps_only,
+        subtypes,
+    })
+}
+
+/// Start, reload, or stop the DNS-SD [`Advertiser`] using the configured TCP
+/// listeners (backward-compatible wrapper around [`refresh_dnssd_for_listeners`]).
 pub fn refresh_dnssd(
     cfg: &Config,
     server_root: &Path,
     has_tls: bool,
+    registry: &RwLock<Registry>,
+    dnssd_slot: &RwLock<Option<Advertiser>>,
+    log: &LogManager,
+) {
+    let cfg_tcp: Vec<(SocketAddr, bool)> = cfg
+        .cupsd
+        .listeners
+        .iter()
+        .filter_map(|l| match l.addr {
+            ListenAddr::Tcp(a) => Some((a, l.ssl)),
+            ListenAddr::Unix(_) => None,
+        })
+        .collect();
+    refresh_dnssd_for_listeners(
+        cfg,
+        server_root,
+        &cfg_tcp,
+        has_tls,
+        registry,
+        dnssd_slot,
+        log,
+    );
+}
+
+/// Start, reload, or stop the DNS-SD [`Advertiser`] honoring `Browsing`,
+/// `BrowseLocalProtocols`, `BrowseWebIF`, `BrowseIPPSOnly`, `BrowseDNSSDSubTypes`,
+/// real PPD PDL formats, and actual per-listener TCP/TLS endpoints (DN-03).
+pub fn refresh_dnssd_for_listeners(
+    cfg: &Config,
+    server_root: &Path,
+    active_tcp: &[(SocketAddr, bool)],
+    tls_available: bool,
     registry: &RwLock<Registry>,
     dnssd_slot: &RwLock<Option<Advertiser>>,
     log: &LogManager,
@@ -630,42 +1385,10 @@ pub fn refresh_dnssd(
         old.shutdown();
     }
 
-    let enabled =
-        cfg.cupsd.browsing && (cfg.cupsd.browse_local_protocols.0 & BrowseProtocols::DNSSD.0) != 0;
-    if !enabled {
+    let Some(adv_cfg) = build_dnssd_advertiser_config(cfg, active_tcp, tls_available) else {
         return;
-    }
-
-    let port = cfg
-        .cupsd
-        .listeners
-        .iter()
-        .find_map(|l| match &l.addr {
-            ListenAddr::Tcp(a) => Some(a.port()),
-            ListenAddr::Unix(_) => None,
-        })
-        .unwrap_or(631);
-    let host = cfg
-        .cupsd
-        .dnssd_host_name
-        .clone()
-        .unwrap_or_else(local_hostname);
-    let computer = cfg
-        .cupsd
-        .dnssd_computer_name
-        .clone()
-        .unwrap_or_else(local_hostname);
-    let subtypes = dnssd::parse_subtypes(cfg.cupsd.dnssd_subtypes.as_deref());
-
-    let adv_cfg = AdvertiserConfig {
-        host: host.clone(),
-        computer,
-        port,
-        tls: has_tls,
-        browse_web_if: cfg.cupsd.browse_web_if,
-        browse_ipps_only: cfg.cupsd.browse_ipps_only,
-        subtypes,
     };
+    let host = adv_cfg.host.clone();
 
     match Advertiser::start_with_config(adv_cfg) {
         Ok(mut adv) => {
@@ -994,9 +1717,11 @@ mod tests {
         let tls = daemon.state.current_tls();
         assert!(tls.is_some());
 
-        // Corrupt the TLS identity + break the error log path: reload keeps old TLS
-        // and degrades gracefully while still applying the new config.
+        // Corrupt the TLS identity: SCHED-04 requires reload() to return Err,
+        // retain the previous active TLS certificates, and NOT claim success!
         let ssl_dir = base.join("etc").join("ssl");
+        let orig_crt = std::fs::read(ssl_dir.join("server.crt")).unwrap();
+        let orig_key = std::fs::read(ssl_dir.join("server.key")).unwrap();
         for f in ["server.crt", "server.key"] {
             std::fs::write(ssl_dir.join(f), b"not a pem").unwrap();
         }
@@ -1017,6 +1742,14 @@ mod tests {
             conf.replace("LogLevel info", "LogLevel debug\nFilterLimit 77"),
         )
         .unwrap();
+        assert!(daemon.reload().is_err());
+        assert_eq!(daemon.state.metrics.filter_limit(), 0);
+        assert!(daemon.state.current_tls().is_some());
+
+        // Restore valid TLS identity (still keeping broken ErrorLog path): non-fatal
+        // log reopen warning still applies the new config cleanly!
+        std::fs::write(ssl_dir.join("server.crt"), &orig_crt).unwrap();
+        std::fs::write(ssl_dir.join("server.key"), &orig_key).unwrap();
         daemon.reload().unwrap();
         assert_eq!(daemon.state.metrics.filter_limit(), 77);
         assert!(daemon.state.current_tls().is_some());
@@ -1222,15 +1955,315 @@ mod tests {
             .await
             .is_err());
 
-        // Point ServerKeychain at empty ssl_bad with CreateSelfSignedCerts No -> rolls back cleanly.
+        // Point ServerKeychain at empty ssl_bad with CreateSelfSignedCerts No ->
+        // SCHED-04: reload MUST return Err while keeping previous cert active!
         write_keychain_files_conf(&base, &ssl_bad, "No");
-        daemon.reload().unwrap();
+        assert!(daemon.reload().is_err());
         let served_after_err = try_tls_handshake_leaf(addr, &pem2, "localhost")
             .await
             .unwrap();
         assert_eq!(served_after_err, expected_der2);
 
         daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    fn free_tcp_port() -> u16 {
+        std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sched01_sighup_reconciles_added_removed_and_ssl_toggled_listeners() {
+        let base = tmp_dir("sched01_rebind");
+        let paths = write_test_tree(&base, "");
+        let p1 = free_tcp_port();
+        let p2 = free_tcp_port();
+        let sock2 = base.join("run").join("cups2.sock");
+        std::fs::write(
+            &paths.cupsd_conf,
+            format!(
+                "LogLevel info\nServerName localhost\nListen 127.0.0.1:{p1}\nBrowsing No\n<Location />\n  Order allow,deny\n  Allow from 127.0.0.1\n</Location>\n"
+            ),
+        )
+        .unwrap();
+
+        let loaded = cups_config::load(&paths);
+        assert!(loaded.ok);
+        let daemon = start_daemon(
+            loaded.config,
+            &CliArgs::default(),
+            paths.clone(),
+            DaemonRuntimeOptions {
+                housekeeping_interval: Duration::from_millis(50),
+                drain_timeout: Duration::from_millis(300),
+                echo_stderr: false,
+                on_demand: false,
+                watchdog_usec: None,
+            },
+        )
+        .await
+        .unwrap();
+        let pem = std::fs::read(base.join("etc").join("ssl").join("server.crt")).unwrap();
+        let addr1: SocketAddr = format!("127.0.0.1:{p1}").parse().unwrap();
+        let addr2: SocketAddr = format!("127.0.0.1:{p2}").parse().unwrap();
+
+        // 1. Initially p1 is plaintext; p2 is not listening.
+        let mut s = tokio::net::TcpStream::connect(addr1).await.unwrap();
+        s.write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).await.unwrap();
+        assert!(resp.starts_with("HTTP/1.1 200 OK"), "{resp}");
+
+        // 2. SIGHUP adds `SSLListen 127.0.0.1:p2` + Unix socket `sock2` while keeping `p1`!
+        std::fs::write(
+            &paths.cupsd_conf,
+            format!(
+                "LogLevel info\nServerName localhost\nListen 127.0.0.1:{p1}\nSSLListen 127.0.0.1:{p2}\nListen {}\nBrowsing No\n<Location />\n  Order allow,deny\n  Allow from 127.0.0.1\n</Location>\n",
+                sock2.display()
+            ),
+        )
+        .unwrap();
+        daemon.reload().unwrap();
+        assert_eq!(daemon.active_tcp_listeners().len(), 2);
+        assert_eq!(daemon.active_unix_paths(), vec![sock2.clone()]);
+        assert!(try_tls_handshake_leaf(addr2, &pem, "localhost")
+            .await
+            .is_ok());
+
+        // 3. SIGHUP toggles `p1` from plaintext to `SSLListen`, removes `p2` and `sock2`!
+        std::fs::write(
+            &paths.cupsd_conf,
+            format!(
+                "LogLevel info\nServerName localhost\nSSLListen 127.0.0.1:{p1}\nBrowsing No\n<Location />\n  Order allow,deny\n  Allow from 127.0.0.1\n</Location>\n"
+            ),
+        )
+        .unwrap();
+        daemon.reload().unwrap();
+        assert_eq!(daemon.active_tcp_listeners(), vec![(addr1, true)]);
+        assert_eq!(daemon.active_unix_paths(), Vec::<PathBuf>::new());
+        assert!(try_tls_handshake_leaf(addr1, &pem, "localhost")
+            .await
+            .is_ok());
+        // Removed listener p2 stops accepting new connections.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(tokio::net::TcpStream::connect(addr2).await.is_err());
+
+        // 4. SIGHUP with an unbindable listener fails cleanly and preserves active `p1`!
+        std::fs::write(
+            &paths.cupsd_conf,
+            "LogLevel info\nServerName localhost\nListen 192.0.2.1:9\nBrowsing No\n<Location />\n  Order allow,deny\n  Allow from 127.0.0.1\n</Location>\n",
+        )
+        .unwrap();
+        assert!(daemon.reload().is_err());
+        assert_eq!(daemon.active_tcp_listeners(), vec![(addr1, true)]);
+        assert!(try_tls_handshake_leaf(addr1, &pem, "localhost")
+            .await
+            .is_ok());
+
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ct07_ct03_sched04_reload_propagates_init_tls_and_client_ca_failures() {
+        // Part A (CT-07 + SCHED-04): daemon starts with no TLS (`CreateSelfSignedCerts No`),
+        // then SIGHUP adds `SSLListen` -> reload MUST return Err and NOT log "reload complete"!
+        let base_a = tmp_dir("ct07_reload");
+        let paths_a = write_test_tree(&base_a, "");
+        let fc = std::fs::read_to_string(&paths_a.cups_files_conf).unwrap();
+        std::fs::write(
+            &paths_a.cups_files_conf,
+            format!("{fc}CreateSelfSignedCerts No\n"),
+        )
+        .unwrap();
+        let loaded_a = cups_config::load(&paths_a);
+        assert!(loaded_a.ok);
+        let daemon_a = start_daemon(
+            loaded_a.config,
+            &CliArgs::default(),
+            paths_a.clone(),
+            DaemonRuntimeOptions {
+                echo_stderr: false,
+                drain_timeout: Duration::from_millis(200),
+                ..DaemonRuntimeOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(daemon_a.state.current_tls().is_none());
+
+        std::fs::write(
+            &paths_a.cupsd_conf,
+            "LogLevel info\nSSLListen 127.0.0.1:0\nBrowsing No\n<Location />\n  Order allow,deny\n  Allow from 127.0.0.1\n</Location>\n",
+        )
+        .unwrap();
+        assert!(daemon_a.reload().is_err());
+        let err_log_a = std::fs::read_to_string(base_a.join("logs").join("error_log")).unwrap();
+        assert!(
+            !err_log_a.contains("Configuration reload complete."),
+            "failed TLS reload must not log reload complete: {err_log_a}"
+        );
+        daemon_a.shutdown().await;
+        let _ = std::fs::remove_dir_all(&base_a);
+
+        // Part B (CT-03 + SCHED-04): daemon starts with valid `client-ca.pem` active;
+        // corrupting or deleting `client-ca.pem` on SIGHUP MUST fail reload and retain
+        // active client-CA state rather than silently downgrading to ClientAuth::None!
+        let base_b = tmp_dir("ct03_reload");
+        let paths_b = write_test_tree(&base_b, "");
+        let ssl_dir = base_b.join("etc").join("ssl");
+        let _ = cups_tls::load_or_create(&ssl_dir, "localhost").unwrap();
+        let mut ca_params = rcgen::CertificateParams::new(vec!["test-client-ca".into()]).unwrap();
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let ca_kp = rcgen::KeyPair::generate().unwrap();
+        let ca_pem = ca_params.self_signed(&ca_kp).unwrap().pem().into_bytes();
+        std::fs::write(ssl_dir.join("client-ca.pem"), &ca_pem).unwrap();
+
+        let loaded_b = cups_config::load(&paths_b);
+        assert!(loaded_b.ok);
+        let daemon_b = start_daemon(
+            loaded_b.config,
+            &CliArgs::default(),
+            paths_b,
+            DaemonRuntimeOptions {
+                echo_stderr: false,
+                drain_timeout: Duration::from_millis(200),
+                ..DaemonRuntimeOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(daemon_b.state.client_ca_active.load(Ordering::Acquire));
+
+        // Corrupt client-ca.pem -> reload fails and keeps client_ca_active == true!
+        std::fs::write(ssl_dir.join("client-ca.pem"), b"corrupt").unwrap();
+        assert!(daemon_b.reload().is_err());
+        assert!(daemon_b.state.client_ca_active.load(Ordering::Acquire));
+
+        // Delete client-ca.pem mid-rotation -> reload fails and keeps client_ca_active == true!
+        std::fs::remove_file(ssl_dir.join("client-ca.pem")).unwrap();
+        assert!(daemon_b.reload().is_err());
+        assert!(daemon_b.state.client_ca_active.load(Ordering::Acquire));
+
+        // Restore valid client-ca.pem -> reload succeeds!
+        std::fs::write(ssl_dir.join("client-ca.pem"), &ca_pem).unwrap();
+        daemon_b.reload().unwrap();
+        assert!(daemon_b.state.client_ca_active.load(Ordering::Acquire));
+
+        daemon_b.shutdown().await;
+        let _ = std::fs::remove_dir_all(&base_b);
+    }
+
+    #[test]
+    fn dn03_dnssd_endpoints_track_per_listener_tls_and_ports() {
+        let mut cfg = Config {
+            cupsd: cups_config::CupsdConfig::defaults(),
+            files: cups_config::CupsFilesConfig::defaults(),
+        };
+        cfg.cupsd.browsing = true;
+        cfg.cupsd.browse_local_protocols = BrowseProtocols::DNSSD;
+        cfg.cupsd.dnssd_host_name = Some("print.local".into());
+
+        // 1. Plaintext-only listener with global TLS handle (RFC 2817): MUST NOT advertise tls=true!
+        let plain_only = vec![("127.0.0.1:8631".parse().unwrap(), false)];
+        let ep1 = resolve_dnssd_endpoints(&plain_only, true);
+        assert_eq!(ep1.http_port, Some(8631));
+        assert_eq!(ep1.tls_port, None);
+        let adv1 = build_dnssd_advertiser_config(&cfg, &plain_only, true).unwrap();
+        assert_eq!(adv1.port, 8631);
+        assert!(!adv1.tls);
+        assert!(!adv1.browse_ipps_only);
+
+        // 2. Plaintext port 8631 + SSLListen port 8443: TLS port resolves to 8443 (never 8631!).
+        let mixed = vec![
+            ("127.0.0.1:8631".parse().unwrap(), false),
+            ("0.0.0.0:8443".parse().unwrap(), true),
+        ];
+        let ep2 = resolve_dnssd_endpoints(&mixed, true);
+        assert_eq!(ep2.http_port, Some(8631));
+        assert_eq!(ep2.tls_port, Some(8443));
+        let adv2 = build_dnssd_advertiser_config(&cfg, &mixed, true).unwrap();
+        assert_eq!(adv2.port, 8443);
+        assert!(adv2.tls);
+        assert!(adv2.browse_ipps_only);
+
+        // 3. BrowseIPPSOnly with plaintext-only listener -> None (never advertises _ipps on plain port).
+        cfg.cupsd.browse_ipps_only = true;
+        assert!(build_dnssd_advertiser_config(&cfg, &plain_only, true).is_none());
+        let adv_ipps = build_dnssd_advertiser_config(&cfg, &mixed, true).unwrap();
+        assert_eq!(adv_ipps.port, 8443);
+        assert!(adv_ipps.tls);
+
+        // 4. Unix-socket-only (no TCP listeners) -> None.
+        cfg.cupsd.browse_ipps_only = false;
+        assert!(build_dnssd_advertiser_config(&cfg, &[], true).is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sched06_daemon_lock_blocks_duplicate_instance_and_reclaims_stale_pid() {
+        let base = tmp_dir("sched06_lock");
+        let paths = write_test_tree(&base, "");
+        let loaded = cups_config::load(&paths);
+        assert!(loaded.ok);
+
+        // 1. Stale lockfile with dead PID is reclaimed cleanly at startup.
+        let lock_file = base.join("run").join("cupsd.lock");
+        std::fs::write(&lock_file, "99999999\n").unwrap();
+
+        let daemon1 = start_daemon(
+            loaded.config.clone(),
+            &CliArgs::default(),
+            paths.clone(),
+            DaemonRuntimeOptions {
+                echo_stderr: false,
+                drain_timeout: Duration::from_millis(200),
+                ..DaemonRuntimeOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(daemon1.lock_path(), lock_file);
+        assert!(lock_file.is_file());
+
+        // 2. Second concurrent daemon on the same StateDir/ServerRoot MUST fail with AddrInUse!
+        let dup_err = start_daemon(
+            loaded.config,
+            &CliArgs::default(),
+            paths,
+            DaemonRuntimeOptions {
+                echo_stderr: false,
+                drain_timeout: Duration::from_millis(200),
+                ..DaemonRuntimeOptions::default()
+            },
+        )
+        .await
+        .err()
+        .unwrap();
+        assert_eq!(dup_err.kind(), io::ErrorKind::AddrInUse);
+
+        // 3. Shutdown releases and removes the lockfile cleanly.
+        daemon1.shutdown().await;
+        assert!(!lock_file.exists());
+
+        // 4. Symlink lockfile is rejected without unlinking target; unreadable PID fails closed.
+        let target = base.join("keep.txt");
+        std::fs::write(&target, "keep").unwrap();
+        std::os::unix::fs::symlink(&target, &lock_file).unwrap();
+        let sym_err = DaemonLock::acquire(&base.join("run")).err().unwrap();
+        assert_eq!(sym_err.kind(), io::ErrorKind::InvalidInput);
+        assert!(target.exists());
+        std::fs::remove_file(&lock_file).unwrap();
+
+        std::fs::write(&lock_file, "not-a-pid\n").unwrap();
+        let bad_err = DaemonLock::acquire(&base.join("run")).err().unwrap();
+        assert_eq!(bad_err.kind(), io::ErrorKind::AddrInUse);
+
         let _ = std::fs::remove_dir_all(&base);
     }
 }

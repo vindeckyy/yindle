@@ -128,7 +128,7 @@ fn derive_audit_path(error_log: Option<&str>) -> Option<PathBuf> {
 /// Construct a fully configured [`cups_log::Logger`] from [`Config`].
 #[must_use]
 pub fn build_logger(cfg: &Config, format: LogFormat) -> Logger {
-    let perm = cfg.files.log_file_perm;
+    let perm = crate::scheduler::clamp_private_file_perm(cfg.files.log_file_perm);
     let max_size = cfg.cupsd.max_log_size;
     let time_format = match cfg.cupsd.log_time_format {
         LogTimeFormat::Standard => TimeFormat::Standard,
@@ -689,6 +689,70 @@ mod tests {
                 .mode()
                 & 0o777;
             assert_eq!(mode, 0o640, "{name} should be created with 0640 mode");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sched02_log_file_perm_clamps_world_accessible_bits() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tmp_dir("perm0666_clamped");
+        let mut cfg = Config {
+            cupsd: cups_config::CupsdConfig::defaults(),
+            files: cups_config::CupsFilesConfig::defaults(),
+        };
+        cfg.files.log_file_perm = 0o666;
+        cfg.cupsd.log_level = CfgLogLevel::Info;
+        cfg.cupsd.access_log_level = CfgAccessLevel::All;
+        cfg.files.error_log = Some(dir.join("error_log").to_string_lossy().into_owned());
+        cfg.files.access_log = Some(dir.join("access_log").to_string_lossy().into_owned());
+        cfg.files.page_log = Some(dir.join("page_log").to_string_lossy().into_owned());
+
+        let mgr = LogManager::new(&cfg, LogFormat::Text, false);
+        mgr.err(Level::Info, "clamped perm check");
+        mgr.access(
+            AccessCategory::Query,
+            "127.0.0.1",
+            None,
+            "GET",
+            "/",
+            (1, 1),
+            200,
+            0,
+            "-",
+            "-",
+        );
+        mgr.page("%p", "p1", None, 1, "1 1", &[]);
+        mgr.audit(&AuditEvent {
+            timestamp: None,
+            actor: "alice",
+            peer_ip: "127.0.0.1",
+            auth_method: "basic",
+            operation: "Print-Job",
+            target: "p1",
+            outcome: AuditOutcome::Success,
+            detail: "ok",
+        });
+
+        for name in ["error_log", "access_log", "page_log", "audit_log"] {
+            let mode = std::fs::symlink_metadata(dir.join(name))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777;
+            assert_eq!(
+                mode & 0o007,
+                0,
+                "{name} must never be world-accessible (got {mode:04o})"
+            );
+            assert_eq!(
+                mode & !0o660,
+                0,
+                "{name} must have no world/exec/special bits (got {mode:04o})"
+            );
+            assert_eq!(mode & 0o600, 0o600, "{name} expected owner rw");
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

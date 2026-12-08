@@ -13,7 +13,6 @@
 
 use std::io;
 use std::net::IpAddr;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -73,24 +72,128 @@ pub fn cgi_root(server_bin: &Path) -> PathBuf {
     server_bin.join("cgi-bin")
 }
 
-/// Resolve and safety-check a CGI executable strictly inside `{ServerBin}/cgi-bin`.
+/// Resolve and safety-check a CGI executable strictly inside `{ServerBin}/cgi-bin`
+/// under `policy` (rejects symlinks, group/world-writable `mode & 0o022`,
+/// setuid/setgid, and untrusted owners).
+pub fn resolve_cgi_binary_with_policy(
+    server_bin: &Path,
+    script: &str,
+    policy: &SecurityPolicy,
+) -> io::Result<PathBuf> {
+    if script.is_empty() || script.contains(['/', '\\', '\0']) || script.contains("..") {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid CGI script name",
+        ));
+    }
+    resolve_trusted_executable(&cgi_root(server_bin), script, policy)
+}
+
+/// Resolve and safety-check a CGI executable strictly inside `{ServerBin}/cgi-bin`
+/// using [`SecurityPolicy::for_current_process`].
 #[must_use]
 pub fn resolve_cgi_binary(server_bin: &Path, script: &str) -> Option<PathBuf> {
-    if script.is_empty() || script.contains(['/', '\\', '\0']) || script.contains("..") {
+    resolve_cgi_binary_with_policy(server_bin, script, &SecurityPolicy::for_current_process()).ok()
+}
+
+fn parse_host_port(authority: &str, default_port: u16) -> Option<(String, u16)> {
+    let authority = authority.trim();
+    if authority.is_empty() {
         return None;
     }
-    let root = std::fs::canonicalize(cgi_root(server_bin)).ok()?;
-    let candidate = root.join(script);
-    let canon = std::fs::canonicalize(&candidate).ok()?;
-    if !canon.starts_with(&root) {
+    if let Some(rest) = authority.strip_prefix('[') {
+        let (v6, tail) = rest.split_once(']')?;
+        if v6.is_empty() {
+            return None;
+        }
+        let port = if tail.is_empty() {
+            default_port
+        } else {
+            tail.strip_prefix(':')?
+                .parse::<u16>()
+                .ok()
+                .filter(|&p| p > 0)?
+        };
+        return Some((format!("[{}]", v6.to_ascii_lowercase()), port));
+    }
+    if let Some((host, port_str)) = authority.rsplit_once(':') {
+        if host.is_empty() || host.contains(':') {
+            return None;
+        }
+        let port = port_str.parse::<u16>().ok().filter(|&p| p > 0)?;
+        Some((host.to_ascii_lowercase(), port))
+    } else {
+        Some((authority.to_ascii_lowercase(), default_port))
+    }
+}
+
+fn parse_origin_url(raw: &str, allow_path: bool) -> Option<(&'static str, String, u16)> {
+    let (scheme_raw, rest) = raw.trim().split_once("://")?;
+    let (scheme, default_port) = if scheme_raw.eq_ignore_ascii_case("https") {
+        ("https", 443u16)
+    } else if scheme_raw.eq_ignore_ascii_case("http") {
+        ("http", 80u16)
+    } else {
+        return None;
+    };
+    if !allow_path && rest.contains(['/', '?', '#']) {
         return None;
     }
-    let meta = std::fs::metadata(&canon).ok()?;
-    let mode = meta.permissions().mode();
-    if !meta.is_file() || (mode & 0o111) == 0 || (mode & 0o002) != 0 || (mode & 0o6000) != 0 {
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
         return None;
     }
-    Some(canon)
+    parse_host_port(authority, default_port).map(|(h, p)| (scheme, h, p))
+}
+
+/// Enforce same-origin `Origin`/`Referer` (and `Sec-Fetch-Site`) validation on
+/// state-changing CGI `POST` requests carrying `Authorization` (WEB-03).
+///
+/// Also rejects any explicitly cross-origin `Origin`/`Referer` or cross-site
+/// `Sec-Fetch-Site` on CGI `POST` requests regardless of `Authorization`.
+#[must_use]
+pub fn is_same_origin_cgi_post(req: &Request, ctx: &CgiContext<'_>) -> bool {
+    if req.method != Method::Post {
+        return true;
+    }
+
+    if let Some(sfs) = req.headers.get("sec-fetch-site") {
+        let v = sfs.trim();
+        if !v.eq_ignore_ascii_case("same-origin") && !v.eq_ignore_ascii_case("none") {
+            return false;
+        }
+    }
+
+    let expected_scheme = if ctx.encrypted { "https" } else { "http" };
+    let default_port = if ctx.encrypted { 443u16 } else { 80u16 };
+    let expected = req
+        .headers
+        .get("host")
+        .and_then(|h| parse_host_port(h, default_port))
+        .or_else(|| {
+            let h = ctx.server_name.trim();
+            if h.is_empty() {
+                None
+            } else if h.contains(':') && !h.starts_with('[') {
+                Some((format!("[{}]", h.to_ascii_lowercase()), ctx.port))
+            } else {
+                Some((h.to_ascii_lowercase(), ctx.port))
+            }
+        });
+    let Some((exp_host, exp_port)) = expected else {
+        return false;
+    };
+
+    if let Some(orig) = req.headers.get("origin") {
+        return parse_origin_url(orig, false)
+            .is_some_and(|(s, h, p)| s == expected_scheme && h == exp_host && p == exp_port);
+    }
+    if let Some(ref_hdr) = req.headers.get("referer") {
+        return parse_origin_url(ref_hdr, true)
+            .is_some_and(|(s, h, p)| s == expected_scheme && h == exp_host && p == exp_port);
+    }
+
+    !req.headers.contains("authorization")
 }
 
 /// Metadata passed into CGI execution.
@@ -222,14 +325,9 @@ fn sanitize_env(val: &str) -> String {
 }
 
 /// Prepare the `(program, args)` launch tuple for a CGI binary, enforcing strict
-/// executable checks and mandatory `cups-exec` privilege drop whenever `eff_uid == 0`.
-///
-/// - When `eff_uid == 0`: verifies the CGI binary under `policy` (root-owned,
-///   non-group/world-writable in production via [`SecurityPolicy::strict`]),
-///   refuses to execute as target `uid == 0`, resolves & verifies `cups-exec`,
-///   and returns `(cups_exec, build_cups_exec_args(...))`.
-/// - When `eff_uid != 0`: validates the CGI binary inside `{ServerBin}/cgi-bin`
-///   and returns direct execution `(bin, [])`.
+/// executable checks via [`resolve_trusted_executable`] (honoring `policy` in both
+/// root and non-root branches) and mandatory `cups-exec` privilege drop whenever
+/// `eff_uid == 0`.
 pub fn build_cgi_command_for_ids(
     server_bin: &Path,
     script: &str,
@@ -237,8 +335,8 @@ pub fn build_cgi_command_for_ids(
     eff_uid: u32,
     policy: &SecurityPolicy,
 ) -> io::Result<(PathBuf, Vec<String>)> {
+    let bin = resolve_cgi_binary_with_policy(server_bin, script, policy)?;
     if eff_uid == 0 {
-        let bin = resolve_trusted_executable(&cgi_root(server_bin), script, policy)?;
         let opts = SpawnOptions::from_cups_config(cfg);
         let target_uid = opts.sandbox.uid.unwrap_or(0);
         if target_uid == 0 {
@@ -289,8 +387,6 @@ pub fn build_cgi_command_for_ids(
         return Ok((cups_exec, args));
     }
 
-    let bin = resolve_cgi_binary(server_bin, script)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "CGI binary not available"))?;
     Ok((bin, Vec::new()))
 }
 
@@ -304,17 +400,16 @@ pub async fn run_async(
     ctx: &CgiContext<'_>,
 ) -> Option<Response> {
     let (eff_uid, _) = current_euid_egid();
-    let (program, args) = match build_cgi_command_for_ids(
-        ctx.server_bin,
-        script,
-        ctx.cfg,
-        eff_uid,
-        &SecurityPolicy::strict(),
-    ) {
-        Ok(pair) => pair,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
-        Err(_) => return Some(Response::status(StatusCode::FORBIDDEN).with_security_headers()),
-    };
+    let policy = SecurityPolicy::for_euid(eff_uid);
+    let (program, args) =
+        match build_cgi_command_for_ids(ctx.server_bin, script, ctx.cfg, eff_uid, &policy) {
+            Ok(pair) => pair,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
+            Err(_) => return Some(Response::status(StatusCode::FORBIDDEN).with_security_headers()),
+        };
+    if !is_same_origin_cgi_post(req, ctx) {
+        return Some(Response::status(StatusCode::FORBIDDEN).with_security_headers());
+    }
     let env_vars = build_cgi_env(script, path_info, req, body.len(), ctx);
 
     let mut cmd = Command::new(&program);
@@ -449,6 +544,7 @@ pub async fn dispatch_async(req: &Request, body: &[u8], ctx: &CgiContext<'_>) ->
 mod tests {
     use super::*;
     use httpd::{Body, Headers, HttpVersion};
+    use std::os::unix::fs::PermissionsExt;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     fn tmp_dir(tag: &str) -> PathBuf {
@@ -619,7 +715,9 @@ mod tests {
         };
 
         // Attacker attempts whitespace argv splitting in URI + sends 150 KiB body (>64 KiB pipe buf!)
-        let req = make_req(Method::Post, "/admin/--flag%20injected%20arg");
+        // Same-origin header is required on CGI POSTs carrying Authorization (WEB-03).
+        let mut req = make_req(Method::Post, "/admin/--flag%20injected%20arg");
+        req.headers.set("Origin", "http://localhost:631");
         let large_body = vec![b'A'; 150 * 1024];
         let resp = dispatch_async(&req, &large_body, &ctx).await.unwrap();
         assert_eq!(resp.status, StatusCode::OK);
@@ -738,6 +836,236 @@ mod tests {
             args[4],
             std::fs::canonicalize(&script).unwrap().to_string_lossy()
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn web02_non_root_cgi_honors_security_policy_and_rejects_group_writable_and_symlinks() {
+        let dir = tmp_dir("web02_nonroot");
+        let cgidir = dir.join("cgi-bin");
+        std::fs::create_dir_all(&cgidir).unwrap();
+
+        let script = cgidir.join("admin.cgi");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nprintf 'Content-Type: text/plain\\r\\n\\r\\nok'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let cfg = Config {
+            cupsd: cups_config::CupsdConfig::defaults(),
+            files: cups_config::CupsFilesConfig::defaults(),
+        };
+        let (cur_uid, _) = current_euid_egid();
+
+        // 1. Non-root branch MUST honor caller-supplied `policy` (e.g. strict root-only!).
+        if cur_uid != 0 {
+            let err = build_cgi_command_for_ids(
+                &dir,
+                "admin.cgi",
+                &cfg,
+                cur_uid,
+                &SecurityPolicy::strict(),
+            )
+            .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        }
+
+        // 2. Non-root branch rejects untrusted owner UID via `policy.allowed_uids`.
+        let other_uid_policy = SecurityPolicy {
+            require_root_owner: false,
+            allowed_uids: vec![cur_uid.saturating_add(1)],
+            reject_group_or_world_writable: true,
+            reject_setuid_setgid: true,
+            reject_symlinks: true,
+            allow_extra_trusted_dirs: Vec::new(),
+        };
+        let err_owner =
+            build_cgi_command_for_ids(&dir, "admin.cgi", &cfg, cur_uid, &other_uid_policy)
+                .unwrap_err();
+        assert_eq!(err_owner.kind(), io::ErrorKind::PermissionDenied);
+
+        // 3. Group-writable (`0o775`) CGI MUST be rejected in non-root branch and `resolve_cgi_binary`.
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o775)).unwrap();
+        assert!(resolve_cgi_binary(&dir, "admin.cgi").is_none());
+        let err_gw = build_cgi_command_for_ids(
+            &dir,
+            "admin.cgi",
+            &cfg,
+            cur_uid,
+            &SecurityPolicy::for_current_process(),
+        )
+        .unwrap_err();
+        assert_eq!(err_gw.kind(), io::ErrorKind::PermissionDenied);
+
+        // `run_async` returns 403 Forbidden (not silent 404/None) for a tampered group-writable CGI!
+        let ctx = CgiContext {
+            server_bin: &dir,
+            server_root: &dir,
+            cfg: &cfg,
+            client_addr: "127.0.0.1".parse().unwrap(),
+            server_name: "localhost",
+            port: 631,
+            encrypted: false,
+            remote_user: Some("alice"),
+            auth_type: Some("Basic"),
+            timeout: Duration::from_secs(5),
+        };
+        let resp = dispatch_async(&make_req(Method::Get, "/admin"), b"", &ctx)
+            .await
+            .unwrap();
+        assert_eq!(resp.status, StatusCode::FORBIDDEN);
+
+        // 4. Symlink CGI is rejected.
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let sym = cgidir.join("jobs.cgi");
+        std::os::unix::fs::symlink(&script, &sym).unwrap();
+        assert!(resolve_cgi_binary(&dir, "jobs.cgi").is_none());
+        assert!(resolve_cgi_binary(&dir, "/bin/sh").is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[allow(clippy::too_many_lines)]
+    #[tokio::test]
+    async fn web03_cgi_post_with_authorization_enforces_same_origin_csrf_guard() {
+        let dir = tmp_dir("web03_csrf");
+        let cgidir = dir.join("cgi-bin");
+        std::fs::create_dir_all(&cgidir).unwrap();
+        let script = cgidir.join("admin.cgi");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nprintf 'Content-Type: text/plain\\r\\n\\r\\nok'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let cfg = Config {
+            cupsd: cups_config::CupsdConfig::defaults(),
+            files: cups_config::CupsFilesConfig::defaults(),
+        };
+        let plain_ctx = CgiContext {
+            server_bin: &dir,
+            server_root: &dir,
+            cfg: &cfg,
+            client_addr: "127.0.0.1".parse().unwrap(),
+            server_name: "localhost",
+            port: 631,
+            encrypted: false,
+            remote_user: Some("admin"),
+            auth_type: Some("Basic"),
+            timeout: Duration::from_secs(5),
+        };
+        let tls_ctx = CgiContext {
+            encrypted: true,
+            ..plain_ctx
+        };
+
+        // 1. POST with Authorization and NO Origin/Referer -> 403 Forbidden (fail closed).
+        let no_origin = make_req(Method::Post, "/admin");
+        let r = dispatch_async(&no_origin, b"op=add", &plain_ctx)
+            .await
+            .unwrap();
+        assert_eq!(r.status, StatusCode::FORBIDDEN);
+
+        // 2. Cross-origin Origin, `Origin: null`, wrong scheme, wrong port, userinfo, non-http -> 403.
+        for bad_origin in [
+            "http://evil.example:631",
+            "https://localhost:631",
+            "http://localhost:9999",
+            "http://localhost:631/path-not-allowed-in-origin",
+            "null",
+            "ftp://localhost:631",
+            "http://user@localhost:631",
+            "http://",
+        ] {
+            let mut req = make_req(Method::Post, "/admin");
+            req.headers.set("Origin", bad_origin);
+            assert!(
+                !is_same_origin_cgi_post(&req, &plain_ctx),
+                "expected reject for Origin={bad_origin}"
+            );
+            let resp = dispatch_async(&req, b"op=add", &plain_ctx).await.unwrap();
+            assert_eq!(resp.status, StatusCode::FORBIDDEN, "Origin={bad_origin}");
+        }
+
+        // 3. Same-origin Origin -> 200 OK.
+        let mut same_origin = make_req(Method::Post, "/admin");
+        same_origin.headers.set("Origin", "http://LOCALHOST:631");
+        let r_ok = dispatch_async(&same_origin, b"op=add", &plain_ctx)
+            .await
+            .unwrap();
+        assert_eq!(r_ok.status, StatusCode::OK);
+        assert_eq!(r_ok.body, b"ok");
+
+        // 4. Same-origin Referer (when Origin absent) -> 200 OK; cross-origin Referer -> 403.
+        let mut same_ref = make_req(Method::Post, "/admin");
+        same_ref
+            .headers
+            .set("Referer", "https://localhost:631/admin?tab=1");
+        assert!(is_same_origin_cgi_post(&same_ref, &tls_ctx));
+        assert!(!is_same_origin_cgi_post(&same_ref, &plain_ctx));
+        let mut bad_ref = make_req(Method::Post, "/admin");
+        bad_ref
+            .headers
+            .set("Referer", "https://evil.example/csrf.html");
+        assert!(!is_same_origin_cgi_post(&bad_ref, &tls_ctx));
+
+        // 5. `Sec-Fetch-Site: cross-site` rejected even if Origin matches; `same-origin` allowed.
+        let mut bad_sfs = make_req(Method::Post, "/admin");
+        bad_sfs.headers.set("Origin", "http://localhost:631");
+        bad_sfs.headers.set("Sec-Fetch-Site", "cross-site");
+        assert!(!is_same_origin_cgi_post(&bad_sfs, &plain_ctx));
+        bad_sfs.headers.set("Sec-Fetch-Site", "same-origin");
+        assert!(is_same_origin_cgi_post(&bad_sfs, &plain_ctx));
+
+        // 6. IPv6 Host + default port normalization + fallback to server_name when Host absent.
+        let mut v6 = make_req(Method::Post, "/admin");
+        v6.headers.set("Host", "[::1]:631");
+        v6.headers.set("Origin", "http://[::1]:631");
+        assert!(is_same_origin_cgi_post(&v6, &plain_ctx));
+
+        let mut v6_default = make_req(Method::Post, "/admin");
+        v6_default.headers.set("Host", "[::1]");
+        v6_default.headers.set("Origin", "https://[::1]:443");
+        assert!(is_same_origin_cgi_post(&v6_default, &tls_ctx));
+
+        let mut no_host = Request {
+            method: Method::Post,
+            method_token: "POST".into(),
+            uri: "/admin".into(),
+            version: HttpVersion::V10,
+            headers: Headers::new(),
+            body: Body::Empty,
+            keep_alive: false,
+            wants_tls_upgrade: false,
+        };
+        // No Authorization and no Origin/Referer -> allowed; adding cross-origin Origin -> rejected.
+        assert!(is_same_origin_cgi_post(&no_host, &plain_ctx));
+        no_host.headers.set("Origin", "http://evil.example");
+        assert!(!is_same_origin_cgi_post(&no_host, &plain_ctx));
+
+        // Fallback to IPv6 `server_name` when Host header absent; empty server_name fails closed.
+        let mut no_host_v6 = no_host;
+        no_host_v6.headers.set("Origin", "http://[::1]:631");
+        let v6_ctx = CgiContext {
+            server_name: "::1",
+            ..plain_ctx
+        };
+        assert!(is_same_origin_cgi_post(&no_host_v6, &v6_ctx));
+        let empty_ctx = CgiContext {
+            server_name: "",
+            ..plain_ctx
+        };
+        assert!(!is_same_origin_cgi_post(&no_host_v6, &empty_ctx));
+
+        // GET is not state-changing and always passes.
+        assert!(is_same_origin_cgi_post(
+            &make_req(Method::Get, "/admin"),
+            &plain_ctx
+        ));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

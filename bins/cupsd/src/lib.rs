@@ -32,6 +32,20 @@ use cli::{
     version_line, Command,
 };
 
+fn read_listen_fdnames_for_self() -> Vec<String> {
+    let pid_ok = std::env::var("LISTEN_PID")
+        .ok()
+        .and_then(|p| p.parse::<u32>().ok())
+        .is_some_and(|p| p == std::process::id());
+    if !pid_ok {
+        return Vec::new();
+    }
+    std::env::var("LISTEN_FDNAMES")
+        .ok()
+        .map(|s| s.split(':').map(ToString::to_string).collect())
+        .unwrap_or_default()
+}
+
 /// Execute `cupsd` from an iterator of CLI arguments (excluding `argv[0]`).
 /// (No `#[must_use]` here: the returned `ExitCode` is already `#[must_use]`.)
 pub fn run_cli<I>(args: I) -> ExitCode
@@ -103,8 +117,17 @@ where
             }
 
             // Adopt systemd socket-activated fds while still single-threaded
-            // (`sd_listen_fds` clears `LISTEN_*` from the environment).
-            let activated = sys::sd_listen_fds();
+            // (`sd_listen_fds` clears `LISTEN_*` from the environment, so capture
+            // `LISTEN_FDNAMES` first for CT-06 per-fd TLS provenance).
+            let fd_names = read_listen_fdnames_for_self();
+            let activated: Vec<server::ActivatedFd> = sys::sd_listen_fds()
+                .into_iter()
+                .enumerate()
+                .map(|(i, fd)| server::ActivatedFd {
+                    fd,
+                    name: fd_names.get(i).cloned().filter(|s| !s.is_empty()),
+                })
+                .collect();
             let rt = match tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()
@@ -115,7 +138,7 @@ where
                     return ExitCode::from(1);
                 }
             };
-            rt.block_on(lifecycle::run_daemon_with_signals(
+            rt.block_on(lifecycle::run_daemon_with_named_signals(
                 outcome.config,
                 a,
                 paths,
