@@ -1191,21 +1191,25 @@ fn redact_token(tok: &str) -> String {
     if inner.is_empty() {
         return tok.to_string();
     }
-    let redacted = redact_uri(inner);
+    let redacted =
+        if let Some(bracketed) = inner.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            format!("[{}]", redact_token(bracketed))
+        } else if let Some((k, v)) = inner.split_once('=') {
+            // Preserve `key=URI`, `key="URI"`, `key='//...'`, `key=[URI]` prefixes without
+            // interfering with query-string `=` or `user:p=ss@host` (which have `/`, `?`, `#`, `:`).
+            if !k.is_empty() && !k.contains(['/', '?', '#', ':']) {
+                format!("{k}={}", redact_token(v))
+            } else {
+                redact_uri(inner)
+            }
+        } else {
+            redact_uri(inner)
+        };
     let mut out = String::with_capacity(lead + redacted.len() + trail);
     out.push_str(&tok[..lead]);
     out.push_str(&redacted);
     out.push_str(&rest[inner_end..]);
     out
-}
-
-fn is_valid_uri_scheme(scheme: &str) -> bool {
-    let mut bytes = scheme.bytes();
-    let Some(first) = bytes.next() else {
-        return false;
-    };
-    first.is_ascii_alphabetic()
-        && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
 }
 
 fn is_valid_host_port(hp: &str) -> bool {
@@ -1278,9 +1282,11 @@ fn redact_authority_and_tail(rest: &str) -> String {
 }
 
 fn redact_uri(uri: &str) -> String {
-    if let Some((scheme, rest)) = uri.split_once("://") {
-        if is_valid_uri_scheme(scheme) {
-            return format!("{scheme}://{}", redact_authority_and_tail(rest));
+    // Handle both standard `scheme://...` and prefixed `bad:scheme://...` forms
+    // so credentials after `://` are always redacted regardless of leading prefix.
+    if let Some((prefix, rest)) = uri.split_once("://") {
+        if !prefix.is_empty() {
+            return format!("{prefix}://{}", redact_authority_and_tail(rest));
         }
     }
     if let Some(rest) = uri.strip_prefix("//") {
@@ -2225,8 +2231,45 @@ mod tests {
             assert!(out.contains("ipp://<redacted>"));
             assert!(out.contains("///local/path"));
         }
+    }
 
-        // 3. Direct helper edge cases (percent-encoded key, invalid host/scheme, non-sensitive params).
+    #[test]
+    fn web01_audit_redacts_prefixed_bracketed_and_edge_case_uris() {
+        let fixed = time::OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap();
+
+        // Prefixed/embedded forms (`key=URI`, `key="URI"`, `prefix:URI`, `[URI]`, `key=//...`) in both Text & JSON.
+        let ev3 = AuditEvent {
+            timestamp: Some(fixed),
+            actor: "alice",
+            peer_ip: "127.0.0.1",
+            auth_method: "basic",
+            operation: "Set-Printer-Attributes",
+            target: "device-uri=ipp://alice:s3cr3t@host.local/ipp",
+            outcome: AuditOutcome::Denied,
+            detail: "uri=\"https://bob:hunter2@host.local/p?token=tok9\" bad:ipp://carol:pw42@host.local/p [ipp://dave:priv99@[::1]:631/p] target=//eve:schemelesspw@host.local/ipp",
+        };
+        for out in [audit_event_text(&ev3), audit_event_json(&ev3)] {
+            for secret in [
+                "s3cr3t",
+                "hunter2",
+                "tok9",
+                "pw42",
+                "priv99",
+                "schemelesspw",
+                "carol",
+                "dave",
+                "eve",
+            ] {
+                assert!(!out.contains(secret), "secret {secret:?} leaked in {out}");
+            }
+            assert!(out.contains("ipp://***@host.local/ipp"));
+            assert!(out.contains("https://***@host.local/p"));
+            assert!(out.contains("bad:ipp://***@host.local/p"));
+            assert!(out.contains("[ipp://***@[::1]:631/p]"));
+            assert!(out.contains("//***@host.local/ipp"));
+        }
+
+        // 4. Direct helper edge cases (percent-encoded key, invalid host, non-sensitive params).
         assert_eq!(
             redact_uri("ipp://host/p?%70%61%73%73%77%6f%72%64=abc&%ZZ=1&flag&mode=fast"),
             "ipp://host/p?%70%61%73%73%77%6f%72%64=***&%ZZ=1&flag&mode=fast"
@@ -2252,8 +2295,6 @@ mod tests {
             redact_uri("ipp://[::1]/p#token=abc"),
             "ipp://[::1]/p#token=***"
         );
-        assert!(!is_valid_uri_scheme(""));
-        assert!(!is_valid_uri_scheme("1bad"));
         assert!(!is_valid_host_port("[badv6"));
         assert!(!is_valid_host_port("[not-v6]"));
         assert!(!is_valid_host_port("a:b:c"));

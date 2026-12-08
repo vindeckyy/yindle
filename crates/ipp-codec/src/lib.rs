@@ -1864,6 +1864,19 @@ mod tests {
             .push(op_attr("b", tags::INTEGER, vec![Value::Integer(2)]));
         assert!(encode(&dup_op).is_err());
 
+        // Separator inside operation-attributes group would emit a second 0x01 delimiter.
+        let mut sep_op = IppMessage::new(ops::status::OK);
+        sep_op.push(
+            tags::OPERATION,
+            op_attr("a", tags::INTEGER, vec![Value::Integer(1)]),
+        );
+        sep_op.push(tags::OPERATION, Attribute::separator());
+        sep_op.push(
+            tags::OPERATION,
+            op_attr("b", tags::INTEGER, vec![Value::Integer(2)]),
+        );
+        assert!(encode(&sep_op).is_err());
+
         // 5. Framing tags rejected as attribute value tags.
         for bad_tag in [tags::ZERO, tags::END, tags::END_COLLECTION, tags::OPERATION] {
             let mut m = IppMessage::new(ops::status::OK);

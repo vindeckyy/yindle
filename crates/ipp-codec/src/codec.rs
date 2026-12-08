@@ -168,6 +168,13 @@ fn encode_group(group: &Group, out: &mut Vec<u8>) -> Result<bool, CodecError> {
     let mut started = false;
     for attr in &group.attributes {
         if attr.is_separator() {
+            // IPP-03: operation-attributes-tag (0x01) may appear at most once;
+            // re-emitting it via a separator produces wire bytes decode() rejects.
+            if group.tag == tags::OPERATION {
+                return Err(CodecError::Encode(
+                    "separator attribute not allowed in operation-attributes group".into(),
+                ));
+            }
             out.push(group.tag);
             started = true;
             continue;
