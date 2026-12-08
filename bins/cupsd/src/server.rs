@@ -1149,8 +1149,26 @@ pub async fn bind_listeners_with_named_activated(
     log: &LogManager,
     activated: Vec<ActivatedFd>,
 ) -> io::Result<Vec<BoundListener>> {
+    Ok(
+        bind_listeners_with_named_activated_counted(cfg, has_tls, mtls_required, log, activated)
+            .await?
+            .0,
+    )
+}
+
+/// Like [`bind_listeners_with_named_activated`], also returning the exact count
+/// of adopted systemd-activated listeners (excluding any skipped unsupported fds)
+/// so callers know which prefix of the returned `Vec` came from socket activation.
+pub async fn bind_listeners_with_named_activated_counted(
+    cfg: &Config,
+    has_tls: bool,
+    mtls_required: bool,
+    log: &LogManager,
+    activated: Vec<ActivatedFd>,
+) -> io::Result<(Vec<BoundListener>, usize)> {
     validate_mtls_listeners(cfg, mtls_required)?;
     let mut out = Vec::new();
+    let mut adopted_count = 0usize;
     let mut covered_tcp: HashSet<SocketAddr> = HashSet::new();
     let mut covered_unix: HashSet<PathBuf> = HashSet::new();
 
@@ -1173,6 +1191,7 @@ pub async fn bind_listeners_with_named_activated(
                 BoundListener::Unix { path: None, .. } => {}
             }
             out.push(bl);
+            adopted_count += 1;
         }
     }
 
@@ -1248,7 +1267,7 @@ pub async fn bind_listeners_with_named_activated(
             "no listeners could be bound",
         ));
     }
-    Ok(out)
+    Ok((out, adopted_count))
 }
 
 fn canonical_socket_addr(addr: SocketAddr) -> SocketAddr {

@@ -484,6 +484,9 @@ pub fn format_utc_date(unix_secs: i64) -> String {
 
 fn parse_asn1_time(tag: u8, bytes: &[u8]) -> Option<i64> {
     let raw = std::str::from_utf8(bytes).ok()?.strip_suffix('Z')?;
+    if !raw.is_ascii() {
+        return None;
+    }
     let (year, rest): (i64, &str) = match tag {
         // UTCTime: YYMMDDHHMMSSZ (RFC 5280 §4.1.2.5.1)
         0x17 => {
@@ -1114,6 +1117,9 @@ mod tests {
         assert!(parse_asn1_time(0x18, b"badZ").is_none());
         assert!(parse_asn1_time(0x02, b"20260101000000Z").is_none());
         assert!(parse_asn1_time(0x17, b"261301000000Z").is_none());
+        // Multi-byte UTF-8 payloads with 12/14 byte lengths must return None without panicking.
+        assert!(parse_asn1_time(0x17, "ééééééZ".as_bytes()).is_none());
+        assert!(parse_asn1_time(0x18, "éééééééZ".as_bytes()).is_none());
 
         let _ = std::fs::remove_dir_all(&base);
     }

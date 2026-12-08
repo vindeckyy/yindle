@@ -29,8 +29,8 @@ use crate::logging::{init_tracing, LogManager};
 use crate::metrics::Metrics;
 use crate::scheduler::{Scheduler, SchedulerOptions};
 use crate::server::{
-    accept_tcp_loop_dynamic, accept_unix_loop, bind_listeners_with_named_activated, bind_unix,
-    build_clients_semaphore, build_server_config, build_tls_config_for_reload,
+    accept_tcp_loop_dynamic, accept_unix_loop, bind_listeners_with_named_activated_counted,
+    bind_unix, build_clients_semaphore, build_server_config, build_tls_config_for_reload,
     default_authenticator, init_tls_with_info, local_hostname, mtls_required_from_env,
     validate_mtls_listeners, ActivatedFd, AuthConcurrencyLimiter, AuthThrottle, BoundListener,
     DaemonState,
@@ -984,9 +984,9 @@ pub async fn start_daemon_with_named_activated(
 
     // Bind systemd activated fds + configured listeners FIRST so DNS-SD receives
     // actual bound ports and per-listener TLS state (DN-03).
-    let activated_len = activated.len();
-    let bound =
-        bind_listeners_with_named_activated(&cfg, has_tls, mtls_required, &log, activated).await?;
+    let (bound, adopted_count) =
+        bind_listeners_with_named_activated_counted(&cfg, has_tls, mtls_required, &log, activated)
+            .await?;
 
     let active_tcp_snapshot: Vec<(SocketAddr, bool)> = bound
         .iter()
@@ -1076,7 +1076,7 @@ pub async fn start_daemon_with_named_activated(
         .collect();
 
     for (idx, ln) in bound.into_iter().enumerate() {
-        let is_activated = idx < activated_len;
+        let is_activated = idx < adopted_count;
         match ln {
             BoundListener::Tcp {
                 listener,
@@ -2263,6 +2263,43 @@ mod tests {
         std::fs::write(&lock_file, "not-a-pid\n").unwrap();
         let bad_err = DaemonLock::acquire(&base.join("run")).err().unwrap();
         assert_eq!(bad_err.kind(), io::ErrorKind::AddrInUse);
+
+        // 5. Skipped unsupported activated fd (`/dev/null`) must NOT mislabel a
+        //    subsequent config-bound listener as activated (SIGHUP keeps ephemeral
+        //    TCP listener and removes/unlinks removed config Unix socket).
+        let _ = std::fs::remove_file(&lock_file);
+        let base2 = tmp_dir("skipped_act_fd");
+        let paths2 = write_test_tree(&base2, "");
+        let loaded2 = cups_config::load(&paths2);
+        assert!(loaded2.ok);
+        let devnull = std::fs::File::open("/dev/null").unwrap();
+        let daemon2 = start_daemon_with_activated(
+            loaded2.config,
+            &CliArgs::default(),
+            paths2.clone(),
+            DaemonRuntimeOptions {
+                echo_stderr: false,
+                drain_timeout: Duration::from_millis(200),
+                ..DaemonRuntimeOptions::default()
+            },
+            vec![OwnedFd::from(devnull)],
+        )
+        .await
+        .unwrap();
+        let orig_tcp = daemon2.active_tcp_listeners();
+        let orig_sock = daemon2.bound_unix_paths()[0].clone();
+        assert!(orig_sock.exists());
+        // Reload keeping `Listen 127.0.0.1:0` and dropping the Unix socket.
+        std::fs::write(
+            &paths2.cupsd_conf,
+            "LogLevel info\nListen 127.0.0.1:0\nBrowsing No\n<Location />\n  Order allow,deny\n  Allow from 127.0.0.1\n</Location>\n",
+        )
+        .unwrap();
+        daemon2.reload().unwrap();
+        assert_eq!(daemon2.active_tcp_listeners(), orig_tcp);
+        assert!(!orig_sock.exists());
+        daemon2.shutdown().await;
+        let _ = std::fs::remove_dir_all(&base2);
 
         let _ = std::fs::remove_dir_all(&base);
     }
