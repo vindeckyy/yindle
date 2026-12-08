@@ -287,6 +287,7 @@ dependencies = [
  "rcgen",
  "rustls",
  "tokio-rustls",
+ "zeroize",
 ]
 
 [[package]]
@@ -755,6 +756,7 @@ dependencies = [
  "time",
  "x509-parser",
  "yasna",
+ "zeroize",
 ]
 
 [[package]]
