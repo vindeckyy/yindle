@@ -12,9 +12,11 @@ use cups_config::{Config, CupsFilesConfig, CupsdConfig, Sandboxing};
 use mime_db::Conv;
 use pipeline::{
     apply_current_process_sandbox, apply_sandbox_with_ops, backend_for_uri, build_cups_exec_args,
-    build_landlock_rules, current_euid_egid, format_job_options, kill_pid, kill_process_group,
+    build_landlock_rules, current_euid_egid, format_job_options, is_allowed_backend_device_path,
+    is_clean_abs_rule_path, is_network_backend_scheme, kill_pid, kill_process_group,
     parse_kv_pairs, parse_page_event, parse_ppd_filters, parse_proc_status_ids,
-    parse_state_changes, parse_status_line, resolve_trusted_executable, sandbox_profile_name,
+    parse_state_changes, parse_status_line, resolve_backend_device_paths,
+    resolve_trusted_executable, sandbox_profile_name, sandbox_profile_name_for_stage,
     sanitize_env_value, sanitize_extra_env, try_backend_for_uri, validate_program_name,
     validate_stage_privilege_drop, validate_uri_scheme, verify_executable_metadata, BackChannel,
     BackendExit, FilterExit, JobDocument, JobSpec, KillSignal, LandlockContext, LogSeverity,
@@ -22,7 +24,7 @@ use pipeline::{
     SecurityPolicy, SideChannel, SideChannelCommand, SideChannelMessage, SideChannelStatus,
     SignalSender, SpawnOptions, StatBuf, StateChange, StatusEvent, CUPS_BC_FD, CUPS_SC_FD,
 };
-use sys::{LandlockRule, LandlockStatus, Rlimits};
+use sys::{LandlockRule, LandlockStatus, NetworkPolicy, Rlimits, SeccompStatus};
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -1022,7 +1024,10 @@ struct MockOps {
     fail_drop: bool,
     dropped: Option<(u32, u32)>,
     nnp: bool,
+    ll_status: LandlockStatus,
     ll_rules: usize,
+    ll_net: Option<NetworkPolicy>,
+    seccomp_called: bool,
 }
 
 impl SandboxOps for MockOps {
@@ -1052,16 +1057,25 @@ impl SandboxOps for MockOps {
         self.nnp = true;
         Ok(())
     }
-    fn apply_landlock(&mut self, rules: &[LandlockRule]) -> io::Result<LandlockStatus> {
+    fn apply_landlock_with_net(
+        &mut self,
+        rules: &[LandlockRule],
+        net: NetworkPolicy,
+    ) -> io::Result<LandlockStatus> {
         self.ll_rules = rules.len();
-        Ok(LandlockStatus::Enforced { abi: 3 })
+        self.ll_net = Some(net);
+        Ok(self.ll_status)
+    }
+    fn apply_network_seccomp(&mut self) -> io::Result<SeccompStatus> {
+        self.seccomp_called = true;
+        Ok(SeccompStatus::Enforced)
     }
 }
 
 #[test]
 #[allow(clippy::too_many_lines)]
 fn sandbox_rules_ops_exit_codes_and_ppd_options() {
-    // Landlock rule builder across all modes
+    // Landlock rule builder across all modes (SBX-02, SBX-05, SBX-06)
     let ctx = LandlockContext {
         server_bin: Some(PathBuf::from("/usr/lib/cups")),
         data_dir: Some(PathBuf::from("/usr/share/cups")),
@@ -1073,6 +1087,9 @@ fn sandbox_rules_ops_exit_codes_and_ppd_options() {
         extra_read_paths: vec![PathBuf::from("/opt/fonts")],
         extra_write_paths: vec![PathBuf::from("/var/tmp/cups-extra")],
         allow_device_write: true,
+        device_uri: Some("serial:/dev/ttyUSB0?baud=115200".into()),
+        device_paths: vec![PathBuf::from("/dev/lp0"), PathBuf::from("/dev/mem")],
+        allow_network: false,
     };
     assert_eq!(
         build_landlock_rules(Sandboxing::Off, false, &ctx),
@@ -1080,11 +1097,102 @@ fn sandbox_rules_ops_exit_codes_and_ppd_options() {
     );
     let strict_filter = build_landlock_rules(Sandboxing::Strict, false, &ctx);
     assert!(!strict_filter.iter().any(|r| r.path == Path::new("/dev")));
+    assert!(!strict_filter
+        .iter()
+        .any(|r| r.path == Path::new("/dev/ttyUSB0")));
     assert!(!strict_filter.iter().any(|r| r.path == Path::new("/etc")));
+    // SBX-05: Strict must NOT grant blanket `/etc/cups`, only `ppd/` and `interfaces/`.
+    assert!(!strict_filter
+        .iter()
+        .any(|r| r.path == Path::new("/etc/cups")));
+    assert!(strict_filter
+        .iter()
+        .any(|r| r.path == Path::new("/etc/cups/ppd")));
+
     let strict_backend = build_landlock_rules(Sandboxing::Strict, true, &ctx);
-    assert!(strict_backend.iter().any(|r| r.path == Path::new("/dev")));
+    // SBX-02: NEVER blanket `/dev` or `/dev/mem`; ONLY narrow allowlisted nodes.
+    assert!(!strict_backend.iter().any(|r| r.path == Path::new("/dev")));
+    assert!(!strict_backend
+        .iter()
+        .any(|r| r.path == Path::new("/dev/mem")));
+    assert!(strict_backend
+        .iter()
+        .any(|r| r.path == Path::new("/dev/ttyUSB0")));
+    assert!(strict_backend
+        .iter()
+        .any(|r| r.path == Path::new("/dev/lp0")));
+
+    // SBX-05: Relaxed must NOT grant blanket `/etc` or `/var/lib`.
     let relaxed = build_landlock_rules(Sandboxing::Relaxed, false, &ctx);
-    assert!(relaxed.iter().any(|r| r.path == Path::new("/etc")));
+    assert!(!relaxed.iter().any(|r| r.path == Path::new("/etc")));
+    assert!(!relaxed.iter().any(|r| r.path == Path::new("/var/lib")));
+    assert!(relaxed
+        .iter()
+        .any(|r| r.path == Path::new("/etc/ghostscript")));
+    assert!(relaxed
+        .iter()
+        .any(|r| r.path == Path::new("/var/lib/ghostscript")));
+
+    // SBX-06: paths containing `.` or `..` are rejected/omitted.
+    assert!(!is_clean_abs_rule_path(Path::new("/tmp/../etc")));
+    assert!(!is_clean_abs_rule_path(Path::new("/tmp/./etc")));
+    assert!(is_clean_abs_rule_path(Path::new("/tmp/safe")));
+    let bad_ctx = LandlockContext {
+        temp_dir: Some(PathBuf::from("/tmp/../etc")),
+        extra_read_paths: vec![PathBuf::from("/var/./secret")],
+        ..LandlockContext::default()
+    };
+    let bad_rules = build_landlock_rules(Sandboxing::Strict, false, &bad_ctx);
+    assert!(!bad_rules.iter().any(|r| r.path == Path::new("/tmp/../etc")));
+    assert!(!bad_rules
+        .iter()
+        .any(|r| r.path == Path::new("/var/./secret")));
+    assert!(bad_rules.iter().any(|r| r.path == Path::new("/tmp")));
+
+    // SBX-02: resolve_backend_device_paths & is_allowed_backend_device_path
+    assert!(is_allowed_backend_device_path(Path::new("/dev/ttyS0")));
+    assert!(is_allowed_backend_device_path(Path::new("/dev/usb")));
+    assert!(!is_allowed_backend_device_path(Path::new("/dev")));
+    assert!(!is_allowed_backend_device_path(Path::new("/dev/mem")));
+    assert!(!is_allowed_backend_device_path(Path::new("/dev/kmsg")));
+    assert!(!is_allowed_backend_device_path(Path::new("/dev/sda")));
+    assert_eq!(
+        resolve_backend_device_paths("parallel:///dev/parport0"),
+        vec![PathBuf::from("/dev/parport0")]
+    );
+    assert_eq!(
+        resolve_backend_device_paths("usb:///dev/usb/lp1"),
+        vec![PathBuf::from("/dev/usb/lp1")]
+    );
+    assert_eq!(
+        resolve_backend_device_paths("usb://Brother/HL-L2350DW"),
+        vec![PathBuf::from("/dev/usb"), PathBuf::from("/dev/bus/usb")]
+    );
+    assert_eq!(
+        resolve_backend_device_paths("serial:/dev/mem"),
+        Vec::<PathBuf>::new()
+    );
+    assert_eq!(
+        resolve_backend_device_paths("ipp://printer.local/ipp/print"),
+        Vec::<PathBuf>::new()
+    );
+    let usb_ctx = LandlockContext {
+        device_uri: Some("usb://HP/LaserJet".into()),
+        ..LandlockContext::default()
+    };
+    let usb_rules = build_landlock_rules(Sandboxing::Strict, true, &usb_ctx);
+    assert!(usb_rules.iter().any(|r| r.path == Path::new("/dev/usb")));
+    assert!(!usb_rules.iter().any(|r| r.path == Path::new("/dev")));
+
+    // SBX-01: network backend scheme detection & stage profile names
+    assert!(is_network_backend_scheme("ipp"));
+    assert!(is_network_backend_scheme("ipps"));
+    assert!(is_network_backend_scheme("socket"));
+    assert!(is_network_backend_scheme("lpd"));
+    assert!(is_network_backend_scheme("dnssd"));
+    assert!(!is_network_backend_scheme("usb"));
+    assert!(!is_network_backend_scheme("serial"));
+    assert!(!is_network_backend_scheme("file"));
 
     assert_eq!(sandbox_profile_name(Sandboxing::Off, false), "none");
     assert_eq!(sandbox_profile_name(Sandboxing::Relaxed, false), "relaxed");
@@ -1096,6 +1204,19 @@ fn sandbox_rules_ops_exit_codes_and_ppd_options() {
     assert_eq!(
         sandbox_profile_name(Sandboxing::Strict, true),
         "strict-backend"
+    );
+    assert_eq!(
+        sandbox_profile_name_for_stage(Sandboxing::Strict, true, true),
+        "strict-net-backend"
+    );
+    assert_eq!(
+        sandbox_profile_name_for_stage(Sandboxing::Relaxed, true, true),
+        "relaxed-net-backend"
+    );
+    // Filters NEVER get a network profile even if allow_network=true is passed.
+    assert_eq!(
+        sandbox_profile_name_for_stage(Sandboxing::Strict, false, true),
+        "strict"
     );
 
     let exec_args = build_cups_exec_args(
@@ -1121,7 +1242,7 @@ fn sandbox_rules_ops_exit_codes_and_ppd_options() {
         ]
     );
 
-    // SandboxConfig + SpawnOptions from cups_config::Config
+    // SandboxConfig + SpawnOptions from cups_config::Config (incl. SBX-03 Group 0 handling)
     let mut cfg = Config {
         cupsd: CupsdConfig::defaults(),
         files: CupsFilesConfig::defaults(),
@@ -1131,10 +1252,39 @@ fn sandbox_rules_ops_exit_codes_and_ppd_options() {
     let scfg = SandboxConfig::from_cups_config(&cfg);
     assert_eq!(scfg.mode, Sandboxing::Relaxed);
     assert_eq!(scfg.nice, 10);
+    assert!(!scfg.allow_device_write);
     let sopts = SpawnOptions::from_cups_config(&cfg);
     assert_eq!(sopts.sandbox.mode, Sandboxing::Relaxed);
 
-    // Mock SandboxOps covering root privdrop, unprivileged degradation, nice EACCES, Off mode
+    // SBX-03: non-root User with `Group 0` does NOT collapse gid to `None`!
+    cfg.files.user = 65_534;
+    cfg.files.group = 0;
+    let scfg_grp0 = SandboxConfig::from_cups_config(&cfg);
+    assert_eq!(scfg_grp0.uid, Some(65_534));
+    assert!(
+        scfg_grp0.gid.is_some(),
+        "non-root uid with Group 0 must resolve primary gid or preserve Some(0), never None"
+    );
+    // Unresolvable non-root UID with `Group 0` yields `Some(0)` -> fails closed!
+    cfg.files.user = 999_991;
+    cfg.files.group = 0;
+    let scfg_unres = SandboxConfig::from_cups_config(&cfg);
+    assert_eq!(scfg_unres.uid, Some(999_991));
+    assert_eq!(scfg_unres.gid, Some(0));
+    assert!(validate_stage_privilege_drop(0, false, &scfg_unres, true).is_err());
+
+    // SBX-05: Shipped data/cups-files.conf.default defaults to Sandboxing Strict!
+    let shipped =
+        fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/cups-files.conf.default"))
+            .expect("read data/cups-files.conf.default");
+    let (shipped_cfg, _, _) = cups_config::parse_cups_files_conf(
+        shipped.as_slice(),
+        "cups-files.conf.default",
+        "/etc/cups",
+    );
+    assert_eq!(shipped_cfg.sandboxing, Sandboxing::Strict);
+
+    // Mock SandboxOps covering root privdrop, network confinement, SBX-03 gid 0, SBX-08 Landlock unsupported
     let mut sb_cfg = SandboxConfig {
         mode: Sandboxing::Strict,
         uid: Some(7),
@@ -1144,25 +1294,60 @@ fn sandbox_rules_ops_exit_codes_and_ppd_options() {
         ..SandboxConfig::default()
     };
 
-    // Root mode -> drops privileges cleanly.
+    // Root mode -> drops privileges cleanly, enforces Landlock DenyAll + network seccomp.
     let mut ops_root = MockOps {
         ids: (0, 0),
         nice_err: None,
         fail_drop: false,
         dropped: None,
         nnp: false,
+        ll_status: LandlockStatus::Enforced { abi: 5 },
         ll_rules: 0,
+        ll_net: None,
+        seccomp_called: false,
     };
     let rep = apply_sandbox_with_ops(&sb_cfg, false, &ctx, &mut ops_root).expect("root sandbox");
     assert!(rep.privdrop_applied);
     assert!(!rep.privdrop_skipped_unprivileged);
     assert!(rep.no_new_privs_applied);
     assert!(rep.rlimits_applied);
+    assert!(!rep.landlock_degraded);
     assert_eq!(
         rep.landlock_status,
-        Some(LandlockStatus::Enforced { abi: 3 })
+        Some(LandlockStatus::Enforced { abi: 5 })
     );
+    assert_eq!(ops_root.ll_net, Some(NetworkPolicy::DenyAll));
+    assert!(ops_root.seccomp_called);
+    assert_eq!(rep.seccomp_net_status, Some(SeccompStatus::Enforced));
     assert_eq!(ops_root.dropped, Some((7, 7)));
+
+    // SBX-01: Network backend with allow_network=true -> AllowAll and no net seccomp.
+    let mut net_ctx = ctx.clone();
+    net_ctx.allow_network = true;
+    ops_root.seccomp_called = false;
+    ops_root.ll_net = None;
+    let rep_net =
+        apply_sandbox_with_ops(&sb_cfg, true, &net_ctx, &mut ops_root).expect("net backend");
+    assert_eq!(ops_root.ll_net, Some(NetworkPolicy::AllowAll));
+    assert!(!ops_root.seccomp_called);
+    assert_eq!(rep_net.seccomp_net_status, None);
+
+    // SBX-03: Root mode with non-root uid and gid None or Some(0) fails closed!
+    let mut gid0_cfg = sb_cfg.clone();
+    gid0_cfg.gid = Some(0);
+    assert!(apply_sandbox_with_ops(&gid0_cfg, false, &ctx, &mut ops_root).is_err());
+    gid0_cfg.gid = None;
+    assert!(apply_sandbox_with_ops(&gid0_cfg, false, &ctx, &mut ops_root).is_err());
+
+    // SBX-08: Root mode + Strict + Landlock Unsupported fails closed!
+    ops_root.ll_status = LandlockStatus::Unsupported;
+    assert_eq!(
+        apply_sandbox_with_ops(&sb_cfg, false, &ctx, &mut ops_root)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::Unsupported
+    );
+    ops_root.ll_status = LandlockStatus::Enforced { abi: 5 };
 
     // Root mode failing privdrop -> fails closed.
     ops_root.fail_drop = true;
@@ -1175,7 +1360,10 @@ fn sandbox_rules_ops_exit_codes_and_ppd_options() {
         fail_drop: false,
         dropped: None,
         nnp: false,
+        ll_status: LandlockStatus::Enforced { abi: 5 },
         ll_rules: 0,
+        ll_net: None,
+        seccomp_called: false,
     };
     let rep_u = apply_sandbox_with_ops(&sb_cfg, true, &ctx, &mut ops_user).expect("user sandbox");
     assert!(!rep_u.nice_applied);
@@ -1184,21 +1372,41 @@ fn sandbox_rules_ops_exit_codes_and_ppd_options() {
     assert!(rep_u.no_new_privs_applied);
     assert!(ops_user.nnp);
 
+    // SBX-08: Unprivileged Strict with Landlock Unsupported degrades with `landlock_degraded=true`
+    // unless `require_landlock=true` (in which case it fails closed!).
+    ops_user.ll_status = LandlockStatus::Unsupported;
+    ops_user.nice_err = None;
+    let rep_deg = apply_sandbox_with_ops(&sb_cfg, false, &ctx, &mut ops_user).expect("degraded");
+    assert!(rep_deg.landlock_degraded);
+    assert_eq!(rep_deg.landlock_status, Some(LandlockStatus::Unsupported));
+    let mut req_ll_cfg = sb_cfg.clone();
+    req_ll_cfg.require_landlock = true;
+    assert_eq!(
+        apply_sandbox_with_ops(&req_ll_cfg, false, &ctx, &mut ops_user)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::Unsupported
+    );
+    ops_user.ll_status = LandlockStatus::Enforced { abi: 5 };
+
     // Non-EACCES nice error propagates.
     ops_user.nice_err = Some(io::ErrorKind::InvalidInput);
     assert!(apply_sandbox_with_ops(&sb_cfg, false, &ctx, &mut ops_user).is_err());
 
-    // Sandboxing::Off + rlimits: None skips NNP/Landlock/rlimits.
+    // Sandboxing::Off + rlimits: None skips NNP/Landlock/seccomp/rlimits.
     sb_cfg.mode = Sandboxing::Off;
     sb_cfg.rlimits = None;
     sb_cfg.uid = Some(1000);
     sb_cfg.gid = Some(1000);
     ops_user.nice_err = None;
+    ops_user.seccomp_called = false;
     let rep_off = apply_sandbox_with_ops(&sb_cfg, false, &ctx, &mut ops_user).expect("off");
     assert!(!rep_off.rlimits_applied);
     assert!(!rep_off.privdrop_skipped_unprivileged);
     assert!(!rep_off.no_new_privs_applied);
     assert_eq!(rep_off.landlock_status, None);
+    assert_eq!(rep_off.seccomp_net_status, None);
+    assert!(!ops_user.seccomp_called);
 
     // Default temp_dir fallback in build_landlock_rules
     let default_ctx = LandlockContext::default();

@@ -19,13 +19,16 @@ pub(crate) fn set_cloexec(fd: RawFd) -> bool {
 
 /// Adopt `count` consecutive descriptors starting at `base_fd`, setting
 /// `FD_CLOEXEC` on each valid fd before wrapping it in `OwnedFd`.
+///
+/// Stops immediately on the first invalid descriptor (`FD-01`) so a hole in
+/// `3..3+N` can never cause adoption of an unrelated file descriptor beyond it.
 pub(crate) fn adopt_listen_fds(base_fd: RawFd, count: i32) -> Vec<OwnedFd> {
     let clamped = count.clamp(0, 4096);
     let mut out = Vec::with_capacity(usize::try_from(clamped).unwrap_or(0));
     for i in 0..clamped {
         let fd = base_fd + i;
         if !set_cloexec(fd) {
-            continue;
+            break;
         }
         // SAFETY: `fd` is verified open via `fcntl(F_GETFD)` above and owned
         // exclusively by this activation handoff.

@@ -31,9 +31,10 @@ AccessLog /var/log/cups/access_log
 ErrorLog /var/log/cups/error_log
 PageLog /var/log/cups/page_log
 
-# Sandboxing style for filters/backends (strict is only honored where the
-# platform supports it; relaxed is the upstream default).
-Sandboxing relaxed
+# Sandboxing style for filters/backends (strict confines filesystem and network
+# access by default; use relaxed only for legacy third-party filters that need
+# broader read paths).
+Sandboxing strict
 
 # Upstream ships FileDevice No: file:// URIs are convenient for testing but
 # let a queue write any file the scheduler can reach. Enable deliberately.

@@ -1,20 +1,27 @@
 //! Runtime-loaded PAM authentication via `dlopen("libpam.so.0")`.
 //!
-//! No compile-time dependency on `libpam-dev` is required. When `libpam.so.0`
-//! (or `libpam.so`) is absent, calls cleanly return `PamOutcome::Unavailable`
-//! so callers can decide whether to fall back to local shadow verification or
-//! fail closed.
+//! No compile-time dependency on `libpam-dev` is required. Distinguishes a
+//! genuinely absent PAM library (`ENOENT` -> [`PamOutcome::Unavailable`], cached
+//! for a short TTL to avoid serializing requests) from any transient or hard
+//! `dlopen`/`dlsym` failure ([`PamOutcome::LoadFailed`], never cached and always
+//! fail-closed so callers never silently downgrade to `/etc/shadow`).
 
 use std::ffi::{CStr, CString};
+use std::io;
 use std::ptr;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock, RwLock};
+use std::time::{Duration, Instant};
 
-use crate::nss::{zeroize_bytes, ZeroizingCString};
+use crate::nss::{clear_errno, is_valid_username, zeroize_bytes, zeroize_vec, ZeroizingCString};
 
 // Linux-PAM constants (`<security/_pam_types.h>`).
 const PAM_SUCCESS: libc::c_int = 0;
 const PAM_BUF_ERR: libc::c_int = 5;
+const PAM_AUTH_ERR: libc::c_int = 7;
 const PAM_CONV_ERR: libc::c_int = 19;
+
+/// `PAM_USER` item selector for `pam_get_item(3)`.
+pub(crate) const PAM_USER_ITEM: libc::c_int = 2;
 
 pub(crate) const PAM_PROMPT_ECHO_OFF: libc::c_int = 1;
 pub(crate) const PAM_PROMPT_ECHO_ON: libc::c_int = 2;
@@ -23,6 +30,10 @@ pub(crate) const PAM_TEXT_INFO: libc::c_int = 4;
 
 const PAM_SILENT: libc::c_int = 0x8000;
 const PAM_DISALLOW_NULL_AUTHTOK: libc::c_int = 0x0001;
+
+/// TTL for caching a verified `ENOENT` (library absent) negative PAM probe
+/// (PAM-LOAD-01). Transient `LoadFailed` errors are NEVER cached.
+const PAM_ABSENT_TTL: Duration = Duration::from_secs(30);
 
 /// Opaque PAM handle.
 #[repr(C)]
@@ -70,6 +81,12 @@ type PamAuthenticateFn =
 
 type PamAcctMgmtFn = unsafe extern "C" fn(pamh: *mut PamHandle, flags: libc::c_int) -> libc::c_int;
 
+type PamGetItemFn = unsafe extern "C" fn(
+    pamh: *const PamHandle,
+    item_type: libc::c_int,
+    item: *mut *const libc::c_void,
+) -> libc::c_int;
+
 type PamEndFn = unsafe extern "C" fn(pamh: *mut PamHandle, pam_status: libc::c_int) -> libc::c_int;
 
 #[derive(Clone, Copy)]
@@ -77,90 +94,225 @@ pub(crate) struct PamApi {
     pub(crate) start: PamStartFn,
     pub(crate) authenticate: PamAuthenticateFn,
     pub(crate) acct_mgmt: PamAcctMgmtFn,
+    pub(crate) get_item: PamGetItemFn,
     pub(crate) end: PamEndFn,
 }
 
-/// Cached successful PAM dynamic resolution. Failures are intentionally NOT
-/// cached so transient `dlopen` errors (e.g. fd pressure or package upgrades)
-/// recover on the next authentication attempt instead of permanently downgrading
-/// `PamOrShadow` to `/etc/shadow`.
-static PAM_API: OnceLock<PamApi> = OnceLock::new();
-static PAM_LOAD_LOCK: Mutex<()> = Mutex::new(());
+/// Reason why dynamic PAM loading did not return a [`PamApi`] (AUTH-02).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PamLoadError {
+    /// Every candidate shared library (`libpam.so.0`, `libpam.so`) was genuinely
+    /// absent on disk (`ENOENT`).
+    Absent,
+    /// A PAM library was present or `dlopen`/`dlsym` failed for a non-`ENOENT`
+    /// reason (e.g. `EMFILE`, `ENOMEM`, `EACCES`, corrupt ELF, missing transitive
+    /// dependency, or missing symbol). Callers MUST fail closed.
+    LoadFailed,
+}
 
-pub(crate) fn load_pam_from(candidates: &[&CStr]) -> Option<PamApi> {
+/// Classify a failed `dlopen(lib_name)` as genuinely absent (`true`) vs a
+/// transient/hard load failure (`false`) (AUTH-02).
+pub(crate) fn is_dlopen_absent(
+    lib_name: &str,
+    saved_errno: Option<i32>,
+    dlerr: Option<&str>,
+) -> bool {
+    if let Some(code) = saved_errno {
+        if code != 0 && code != libc::ENOENT {
+            return false;
+        }
+    }
+    if let Some(msg) = dlerr {
+        let lower = msg.to_ascii_lowercase();
+        let lib_lower = lib_name.to_ascii_lowercase();
+        let names_target = lower.starts_with(&format!("{lib_lower}:"))
+            || lower.contains(&format!(" {lib_lower}:"));
+        let is_not_found = lower.contains("no such file or directory");
+        return names_target && is_not_found;
+    }
+    saved_errno == Some(libc::ENOENT)
+}
+
+/// Cache for dynamic PAM resolution:
+/// - Positive `PamApi` loads are cached permanently in `OnceLock` (lock-free fast path).
+/// - Verified `PamLoadError::Absent` (`ENOENT`) results are cached for a short TTL
+///   (`PAM_ABSENT_TTL`) so repeated requests do not serialize on failed `dlopen`s
+///   (PAM-LOAD-01).
+/// - `PamLoadError::LoadFailed` is NEVER cached so transient errors (`EMFILE`,
+///   package upgrades) recover immediately on the next request while failing closed.
+pub(crate) struct PamApiCache {
+    loaded: OnceLock<PamApi>,
+    absent_until: RwLock<Option<Instant>>,
+    load_lock: Mutex<()>,
+}
+
+impl PamApiCache {
+    pub(crate) const fn new() -> Self {
+        Self {
+            loaded: OnceLock::new(),
+            absent_until: RwLock::new(None),
+            load_lock: Mutex::new(()),
+        }
+    }
+
+    pub(crate) fn load_with<F>(
+        &self,
+        now: Instant,
+        absent_ttl: Duration,
+        loader: F,
+    ) -> Result<PamApi, PamLoadError>
+    where
+        F: FnOnce() -> Result<PamApi, PamLoadError>,
+    {
+        if let Some(&api) = self.loaded.get() {
+            return Ok(api);
+        }
+        {
+            let guard = self
+                .absent_until
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.is_some_and(|deadline| now < deadline) {
+                return Err(PamLoadError::Absent);
+            }
+        }
+        let _serialize = self
+            .load_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(&api) = self.loaded.get() {
+            return Ok(api);
+        }
+        {
+            let guard = self
+                .absent_until
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.is_some_and(|deadline| now < deadline) {
+                return Err(PamLoadError::Absent);
+            }
+        }
+        match loader() {
+            Ok(api) => {
+                let _ = self.loaded.set(api);
+                let mut guard = self
+                    .absent_until
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                *guard = None;
+                Ok(self.loaded.get().copied().unwrap_or(api))
+            }
+            Err(PamLoadError::Absent) => {
+                let mut guard = self
+                    .absent_until
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                *guard = now.checked_add(absent_ttl);
+                Err(PamLoadError::Absent)
+            }
+            Err(PamLoadError::LoadFailed) => {
+                // Intentionally NOT cached so transient failures recover immediately.
+                Err(PamLoadError::LoadFailed)
+            }
+        }
+    }
+}
+
+static PAM_CACHE: PamApiCache = PamApiCache::new();
+
+pub(crate) fn load_pam_from(candidates: &[&CStr]) -> Result<PamApi, PamLoadError> {
     for lib in candidates {
+        let lib_str = lib.to_str().unwrap_or("");
         // SAFETY: `lib` and symbol names are valid NUL-terminated C strings.
-        // On success, the library handle is intentionally kept loaded for the
-        // process lifetime so function pointers remain valid across threads.
+        // Callers hold `PAM_CACHE.load_lock` when invoking this dynamically so
+        // `dlerror()` is serialized. On success, the library handle is
+        // intentionally retained for process lifetime.
         unsafe {
+            // Clear stale errno and dlerror before probing `dlopen`.
+            clear_errno();
+            let _ = libc::dlerror();
+
             let handle = libc::dlopen(lib.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL);
             if handle.is_null() {
-                continue;
+                let saved_errno = io::Error::last_os_error().raw_os_error();
+                let dlerr_ptr = libc::dlerror();
+                let dlerr = if dlerr_ptr.is_null() {
+                    None
+                } else {
+                    Some(CStr::from_ptr(dlerr_ptr).to_string_lossy().into_owned())
+                };
+                if is_dlopen_absent(lib_str, saved_errno, dlerr.as_deref()) {
+                    continue;
+                }
+                return Err(PamLoadError::LoadFailed);
             }
             let p_start = libc::dlsym(handle, c"pam_start".as_ptr());
             let p_auth = libc::dlsym(handle, c"pam_authenticate".as_ptr());
             let p_acct = libc::dlsym(handle, c"pam_acct_mgmt".as_ptr());
+            let p_get_item = libc::dlsym(handle, c"pam_get_item".as_ptr());
             let p_end = libc::dlsym(handle, c"pam_end".as_ptr());
-            if !p_start.is_null() && !p_auth.is_null() && !p_acct.is_null() && !p_end.is_null() {
-                return Some(PamApi {
+            if !p_start.is_null()
+                && !p_auth.is_null()
+                && !p_acct.is_null()
+                && !p_get_item.is_null()
+                && !p_end.is_null()
+            {
+                return Ok(PamApi {
                     start: std::mem::transmute::<*mut libc::c_void, PamStartFn>(p_start),
                     authenticate: std::mem::transmute::<*mut libc::c_void, PamAuthenticateFn>(
                         p_auth,
                     ),
                     acct_mgmt: std::mem::transmute::<*mut libc::c_void, PamAcctMgmtFn>(p_acct),
+                    get_item: std::mem::transmute::<*mut libc::c_void, PamGetItemFn>(p_get_item),
                     end: std::mem::transmute::<*mut libc::c_void, PamEndFn>(p_end),
                 });
             }
             libc::dlclose(handle);
+            // Library existed and opened, but lacked required PAM symbols -> hard failure.
+            return Err(PamLoadError::LoadFailed);
         }
     }
-    None
+    Err(PamLoadError::Absent)
 }
 
-pub(crate) fn load_pam_cached_with<F>(cache: &OnceLock<PamApi>, loader: F) -> Option<PamApi>
-where
-    F: FnOnce() -> Option<PamApi>,
-{
-    if let Some(&api) = cache.get() {
-        return Some(api);
-    }
-    let api = loader()?;
-    let _ = cache.set(api);
-    cache.get().copied().or(Some(api))
-}
-
-fn load_pam_api() -> Option<PamApi> {
-    if let Some(&api) = PAM_API.get() {
-        return Some(api);
-    }
-    let _guard = PAM_LOAD_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    load_pam_cached_with(&PAM_API, || load_pam_from(&[c"libpam.so.0", c"libpam.so"]))
+fn load_pam_api() -> Result<PamApi, PamLoadError> {
+    PAM_CACHE.load_with(Instant::now(), PAM_ABSENT_TTL, || {
+        load_pam_from(&[c"libpam.so.0", c"libpam.so"])
+    })
 }
 
 /// Outcome of a PAM authentication attempt.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PamOutcome {
     /// Both `pam_authenticate` and `pam_acct_mgmt` returned `PAM_SUCCESS`.
-    Authenticated,
+    /// Carries the canonical username re-read via `pam_get_item(PAM_USER)`
+    /// after authentication (PAM-ID-01).
+    Authenticated(String),
     /// PAM was available and rejected authentication or account validity
     /// with the given PAM return code.
     Denied(i32),
-    /// `libpam.so.0` could not be loaded on this system.
+    /// `libpam.so.0` / `libpam.so` is genuinely absent (`ENOENT`) on this system.
     Unavailable,
+    /// `libpam` failed to load due to a non-`ENOENT` error (e.g. `EMFILE`,
+    /// `EACCES`, corrupt binary, missing dependency, or missing symbol).
+    /// Callers MUST fail closed and MUST NOT fall back to `/etc/shadow` (AUTH-02).
+    LoadFailed,
 }
 
 /// Returns `true` if `libpam.so.0` (or `libpam.so`) is dynamically loadable.
 #[must_use]
 pub fn pam_available() -> bool {
-    load_pam_api().is_some()
+    load_pam_api().is_ok()
 }
 
 /// Application data passed into the PAM conversation callback.
 pub(crate) struct ConvData {
     user: Vec<u8>,
     pass: Vec<u8>,
+    /// Tracks whether the password has already been supplied to a
+    /// `PAM_PROMPT_ECHO_OFF` prompt (PAM-CONV-01). Subsequent echo-off prompts
+    /// (such as OTP/2FA/PIN) are rejected with `PAM_CONV_ERR`.
+    password_supplied: bool,
 }
 
 impl ConvData {
@@ -168,19 +320,20 @@ impl ConvData {
         Self {
             user: user.to_bytes_with_nul().to_vec(),
             pass: pass.to_bytes_with_nul().to_vec(),
+            password_supplied: false,
         }
     }
 }
 
 impl Drop for ConvData {
     fn drop(&mut self) {
-        zeroize_bytes(&mut self.pass);
-        zeroize_bytes(&mut self.user);
+        zeroize_vec(&mut self.pass);
+        zeroize_vec(&mut self.user);
     }
 }
 
 /// Allocate a NUL-terminated copy using C `malloc` because Linux-PAM frees
-/// every non-null `pam_response.resp` with C `free(3)`.
+/// every non-null `pam_response.resp` with C `free(3)` (via `_pam_drop_reply`).
 unsafe fn c_dup_bytes(bytes_with_nul: &[u8]) -> *mut libc::c_char {
     // SAFETY: caller ensures `bytes_with_nul` ends with NUL; `libc::malloc`
     // returns either NULL or a valid allocation of `bytes_with_nul.len()` bytes.
@@ -200,7 +353,62 @@ unsafe fn c_dup_bytes(bytes_with_nul: &[u8]) -> *mut libc::c_char {
     ptr.cast::<libc::c_char>()
 }
 
+/// RAII owner for a `calloc`-allocated `PamResponse` array while `pam_conv_cb`
+/// is populating it (PAM-MEM-01).
+///
+/// Ownership and memory-scrubbing contract (`pam_conv(3)` / Linux-PAM):
+/// - If any error occurs before returning `PAM_SUCCESS`, dropping this guard
+///   volatile-zeroizes every populated `resp` C string and frees both the
+///   strings and the `PamResponse` array via [`free_responses`].
+/// - On `PAM_SUCCESS`, [`Self::into_raw`] transfers exclusive ownership of the
+///   array and all `resp` allocations to libpam. Per the Linux-PAM ABI, the
+///   calling module / `_pam_drop_reply()` overwrites and `free(3)`s every reply
+///   buffer before `pam_authenticate` returns; the application MUST NOT retain
+///   or scrub `*resp` after returning `PAM_SUCCESS` (doing so would cause
+///   use-after-free or double-free).
+/// - To minimize plaintext lifetime on our side, `ConvData::pass` is scrubbed
+///   immediately once handed out to the single permitted `PAM_PROMPT_ECHO_OFF`
+///   prompt.
+struct PamResponseGuard {
+    arr: *mut PamResponse,
+    populated: usize,
+}
+
+impl PamResponseGuard {
+    unsafe fn new(arr: *mut PamResponse) -> Self {
+        Self { arr, populated: 0 }
+    }
+
+    fn into_raw(mut self) -> *mut PamResponse {
+        let ptr = self.arr;
+        self.arr = ptr::null_mut();
+        self.populated = 0;
+        ptr
+    }
+}
+
+impl Drop for PamResponseGuard {
+    fn drop(&mut self) {
+        if !self.arr.is_null() {
+            // SAFETY: `self.arr` is still owned by us (error path) and has
+            // `self.populated` initialized response slots.
+            unsafe {
+                free_responses(self.arr, self.populated);
+            }
+        }
+    }
+}
+
 /// PAM conversation callback feeding username/password non-interactively.
+///
+/// Security invariants:
+/// - Supplies the password ONLY to the first `PAM_PROMPT_ECHO_OFF` prompt and
+///   immediately scrubs our local `ConvData::pass` copy; any subsequent
+///   `PAM_PROMPT_ECHO_OFF` prompt (e.g. OTP/2FA/PIN) fails closed with
+///   `PAM_CONV_ERR` so the password is never leaked (PAM-CONV-01).
+/// - All error paths scrub and free partially constructed responses via
+///   [`PamResponseGuard`]; on `PAM_SUCCESS`, ownership transfers to libpam
+///   which scrubs and frees via `_pam_drop_reply()` (PAM-MEM-01).
 pub(crate) unsafe extern "C" fn pam_conv_cb(
     num_msg: libc::c_int,
     msg: *mut *const PamMessage,
@@ -218,68 +426,75 @@ pub(crate) unsafe extern "C" fn pam_conv_cb(
         return PAM_CONV_ERR;
     }
 
-    // SAFETY: `appdata_ptr` points to a live `ConvData` for the duration of
-    // `pam_authenticate`/`pam_acct_mgmt`.
-    let data = unsafe { &*appdata_ptr.cast::<ConvData>() };
+    // SAFETY: `appdata_ptr` points to a live, caller-owned `ConvData` for the
+    // synchronous duration of `pam_authenticate`/`pam_acct_mgmt`.
+    let data = unsafe { &mut *appdata_ptr.cast::<ConvData>() };
 
     // SAFETY: `calloc` allocates `count` zeroed `PamResponse` entries using the
-    // C allocator as required by the Linux-PAM ABI (`pam_end`/module calls `free`).
+    // C allocator as required by the Linux-PAM ABI (`_pam_drop_reply` calls `free`).
     let out =
         unsafe { libc::calloc(count, std::mem::size_of::<PamResponse>()) }.cast::<PamResponse>();
     if out.is_null() {
         return PAM_BUF_ERR;
     }
+    // SAFETY: `out` is non-null and freshly allocated with `calloc`.
+    let mut guard = unsafe { PamResponseGuard::new(out) };
 
     for i in 0..count {
         // SAFETY: `msg` points to an array of `count` `*const PamMessage` pointers.
         let m_ptr = unsafe { *msg.add(i) };
         if m_ptr.is_null() {
-            // SAFETY: freeing `out` and any previously allocated responses.
-            unsafe { free_responses(out, i) };
             return PAM_CONV_ERR;
         }
         // SAFETY: `m_ptr` was checked non-null and provided by PAM.
         let style = unsafe { (*m_ptr).msg_style };
-        // SAFETY: `out` has `count` elements, `i < count`.
-        let slot = unsafe { &mut *out.add(i) };
+        // SAFETY: `guard.arr` has `count` elements, `i < count`.
+        let slot = unsafe { &mut *guard.arr.add(i) };
         match style {
             PAM_PROMPT_ECHO_OFF => {
+                if data.password_supplied {
+                    // Reject secondary echo-off prompts (e.g. OTP/2FA/PIN) so the
+                    // account password is never sent to a second prompt (PAM-CONV-01).
+                    return PAM_CONV_ERR;
+                }
                 // SAFETY: `data.pass` is NUL-terminated.
                 let dup = unsafe { c_dup_bytes(&data.pass) };
                 if dup.is_null() {
-                    // SAFETY: freeing `out` and any previously allocated responses.
-                    unsafe { free_responses(out, i) };
                     return PAM_BUF_ERR;
                 }
+                data.password_supplied = true;
+                // Scrub local password copy immediately after handing off the single reply.
+                zeroize_vec(&mut data.pass);
                 slot.resp = dup;
                 slot.resp_retcode = 0;
+                guard.populated = i + 1;
             }
             PAM_PROMPT_ECHO_ON => {
                 // SAFETY: `data.user` is NUL-terminated.
                 let dup = unsafe { c_dup_bytes(&data.user) };
                 if dup.is_null() {
-                    // SAFETY: freeing `out` and any previously allocated responses.
-                    unsafe { free_responses(out, i) };
                     return PAM_BUF_ERR;
                 }
                 slot.resp = dup;
                 slot.resp_retcode = 0;
+                guard.populated = i + 1;
             }
             PAM_ERROR_MSG | PAM_TEXT_INFO => {
                 slot.resp = ptr::null_mut();
                 slot.resp_retcode = 0;
+                guard.populated = i + 1;
             }
             _ => {
-                // SAFETY: freeing `out` and any previously allocated responses.
-                unsafe { free_responses(out, i) };
                 return PAM_CONV_ERR;
             }
         }
     }
 
+    // Transfer exclusive ownership of `out` and its `resp` strings to libpam.
+    let raw = guard.into_raw();
     // SAFETY: `resp` was verified non-null by the check above.
     unsafe {
-        *resp = out;
+        *resp = raw;
     }
     PAM_SUCCESS
 }
@@ -325,18 +540,25 @@ impl Drop for PamGuard {
 
 /// Authenticate `(user, pass)` against PAM `service` (typically `"cups"`).
 ///
-/// Runs `pam_start` -> `pam_authenticate(PAM_SILENT | PAM_DISALLOW_NULL_AUTHTOK)`
-/// -> `pam_acct_mgmt(PAM_SILENT | PAM_DISALLOW_NULL_AUTHTOK)` -> `pam_end`.
+/// Validates `user` syntax (`[A-Za-z0-9._-]`, <= 256 bytes, no leading `+`/`-`,
+/// no ASCII control chars), runs `pam_start` -> `pam_authenticate` ->
+/// `pam_acct_mgmt` -> `pam_get_item(PAM_USER)` -> `pam_end`, and returns the
+/// canonical `PAM_USER` inside [`PamOutcome::Authenticated`].
 #[must_use]
 pub fn pam_authenticate(service: &str, user: &str, pass: &str) -> PamOutcome {
-    let Some(api) = load_pam_api() else {
-        return PamOutcome::Unavailable;
-    };
-    run_pam_with_api(api, service, user, pass)
+    match load_pam_api() {
+        Ok(api) => run_pam_with_api(api, service, user, pass),
+        Err(PamLoadError::Absent) => PamOutcome::Unavailable,
+        Err(PamLoadError::LoadFailed) => PamOutcome::LoadFailed,
+    }
 }
 
 pub(crate) fn run_pam_with_api(api: PamApi, service: &str, user: &str, pass: &str) -> PamOutcome {
-    if service.is_empty() || user.is_empty() || pass.is_empty() {
+    if service.is_empty()
+        || service.chars().any(char::is_control)
+        || !is_valid_username(user)
+        || pass.is_empty()
+    {
         return PamOutcome::Denied(PAM_CONV_ERR);
     }
     let (Ok(c_service), Some(c_user), Some(c_pass)) = (
@@ -348,6 +570,9 @@ pub(crate) fn run_pam_with_api(api: PamApi, service: &str, user: &str, pass: &st
     };
 
     let mut conv_data = ConvData::new(c_user.as_c_str(), c_pass.as_c_str());
+    // Scrub and drop the intermediate `ZeroizingCString` password copy immediately.
+    drop(c_pass);
+
     let conv = PamConv {
         conv: Some(pam_conv_cb),
         appdata_ptr: (&raw mut conv_data).cast::<libc::c_void>(),
@@ -390,7 +615,31 @@ pub(crate) fn run_pam_with_api(api: PamApi, service: &str, user: &str, pass: &st
         return PamOutcome::Denied(acct_rc);
     }
 
-    PamOutcome::Authenticated
+    // PAM-ID-01: re-read canonical `PAM_USER` after authentication & account
+    // management (before `pam_end` frees PAM-owned items) so directory-mapped
+    // accounts authorize under the canonical identity, never the raw client string.
+    let mut item_ptr: *const libc::c_void = ptr::null();
+    // SAFETY: `guard.handle` is a valid active PAM handle; `item_ptr` is a valid out-pointer.
+    let item_rc = unsafe { (api.get_item)(guard.handle, PAM_USER_ITEM, &raw mut item_ptr) };
+    if item_rc != PAM_SUCCESS {
+        guard.last_status = item_rc;
+        return PamOutcome::Denied(item_rc);
+    }
+    if item_ptr.is_null() {
+        return PamOutcome::Denied(PAM_AUTH_ERR);
+    }
+    // SAFETY: `pam_get_item(PAM_USER)` returned `PAM_SUCCESS` with a non-null
+    // NUL-terminated C string owned by the active PAM handle. Copy to owned
+    // `String` before `guard` drops and invokes `pam_end`.
+    let Ok(canonical_user) = unsafe { CStr::from_ptr(item_ptr.cast::<libc::c_char>()) }.to_str()
+    else {
+        return PamOutcome::Denied(PAM_AUTH_ERR);
+    };
+    if !is_valid_username(canonical_user) {
+        return PamOutcome::Denied(PAM_AUTH_ERR);
+    }
+
+    PamOutcome::Authenticated(canonical_user.to_owned())
 }
 
 /// Convenience wrapper calling [`pam_authenticate`] for the `"cups"` PAM service.

@@ -48,8 +48,10 @@ pub use exit::{
 };
 pub use sandbox::{
     apply_current_process_sandbox, apply_sandbox_with_ops, build_cups_exec_args,
-    build_landlock_rules, sandbox_profile_name, LandlockContext, OsSandboxOps, SandboxConfig,
-    SandboxOps, SandboxReport, DEFAULT_FILTER_UMASK,
+    build_landlock_rules, is_allowed_backend_device_path, is_clean_abs_rule_path,
+    is_network_backend_scheme, resolve_backend_device_paths, sandbox_profile_name,
+    sandbox_profile_name_for_stage, LandlockContext, OsSandboxOps, SandboxConfig, SandboxOps,
+    SandboxReport, DEFAULT_FILTER_UMASK,
 };
 pub use security::{
     current_euid_egid, parse_proc_status_ids, resolve_trusted_executable, sanitize_env_value,
@@ -681,12 +683,15 @@ impl JobSpec {
         // Backend: receives `argv(true)` ONLY when no filters ran (`input_is_file == true`).
         let backend_args = self.argv(spawned.input_is_file);
         let backend_env = self.build_stage_env(&self.src_type, &self.dst_type, true, opts);
+        let allow_backend_net =
+            opts.sandbox.allow_network || is_network_backend_scheme(&expected_backend);
         let mut bc = build_stage_command(
             &bprog,
             &self.printer,
             &backend_args,
             &backend_env,
             true,
+            allow_backend_net,
             opts,
             cups_exec.as_deref(),
         )?;
@@ -802,6 +807,7 @@ impl JobSpec {
                 &self.printer,
                 &stage_args,
                 &env,
+                false,
                 false,
                 opts,
                 cups_exec,
@@ -944,6 +950,14 @@ pub fn validate_stage_privilege_drop(
             "refusing to execute sandboxed filter as uid 0 (root)",
         ));
     }
+    // SBX-03: Never run a non-root UID with root GID 0 (or missing GID that
+    // would inherit cupsd's egid 0).
+    if sandbox.uid.is_some_and(|u| u != 0) && sandbox.gid.unwrap_or(0) == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "refusing to execute non-root stage with gid 0 (root group)",
+        ));
+    }
     let wants_drop = sandbox.uid.is_some_and(|u| u != 0) || sandbox.gid.is_some_and(|g| g != 0);
     if !has_cups_exec && (sandbox.mode != cups_config::Sandboxing::Off || wants_drop) {
         return Err(io::Error::new(
@@ -992,18 +1006,29 @@ fn resolve_cups_exec(opts: &SpawnOptions, filter_dir: &Path) -> io::Result<Optio
     Ok(Some(verified))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_stage_command(
     program: &Path,
     argv0: &str,
     stage_args: &[String],
     env: &HashMap<String, String>,
     is_backend: bool,
+    allow_network: bool,
     opts: &SpawnOptions,
     cups_exec: Option<&Path>,
 ) -> io::Result<Command> {
     let (eff_user, eff_group) = current_euid_egid();
     build_stage_command_for_ids(
-        program, argv0, stage_args, env, is_backend, opts, cups_exec, eff_user, eff_group,
+        program,
+        argv0,
+        stage_args,
+        env,
+        is_backend,
+        allow_network,
+        opts,
+        cups_exec,
+        eff_user,
+        eff_group,
     )
 }
 
@@ -1014,6 +1039,7 @@ fn build_stage_command_for_ids(
     stage_args: &[String],
     env: &HashMap<String, String>,
     is_backend: bool,
+    allow_network: bool,
     opts: &SpawnOptions,
     cups_exec: Option<&Path>,
     eff_user: u32,
@@ -1022,16 +1048,21 @@ fn build_stage_command_for_ids(
     validate_stage_privilege_drop(eff_user, is_backend, &opts.sandbox, cups_exec.is_some())?;
 
     let (run_user, run_group) = if eff_user == 0 {
-        (
-            opts.sandbox.uid.unwrap_or(eff_user),
-            opts.sandbox.gid.unwrap_or(eff_group),
-        )
+        let u = opts.sandbox.uid.unwrap_or(eff_user);
+        let g = if u != 0 {
+            // SBX-03: non-root uid MUST use a validated non-zero gid (already
+            // enforced by `validate_stage_privilege_drop`).
+            opts.sandbox.gid.unwrap_or(0)
+        } else {
+            opts.sandbox.gid.unwrap_or(eff_group)
+        };
+        (u, g)
     } else {
         (eff_user, eff_group)
     };
 
     if let Some(exec_bin) = cups_exec {
-        let profile = sandbox_profile_name(opts.sandbox.mode, is_backend);
+        let profile = sandbox_profile_name_for_stage(opts.sandbox.mode, is_backend, allow_network);
         let exec_args = build_cups_exec_args(
             profile,
             run_user,

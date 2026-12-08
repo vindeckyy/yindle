@@ -123,10 +123,26 @@ pub fn local_interfaces() -> Vec<LocalInterface> {
     out
 }
 
+/// Validate a `SO_PEERCRED` `getsockopt` result, requiring both `rc == 0`
+/// and a full `size_of::<libc::ucred>()` payload so a short read can never
+/// fall back to zeroed `uid == 0` (PEER-01).
+pub(crate) const fn parse_peer_cred_result(
+    rc: libc::c_int,
+    len: libc::socklen_t,
+    uc: libc::ucred,
+) -> Option<(i32, u32, u32)> {
+    if rc == 0 && (len as usize) == std::mem::size_of::<libc::ucred>() {
+        Some((uc.pid, uc.uid, uc.gid))
+    } else {
+        None
+    }
+}
+
 /// `SO_PEERCRED` on an `AF_UNIX` stream socket — the `(pid, uid, gid)` of
 /// the connected peer, the `cupsdAuthorize`/`PeerCred` path that lets local
 /// clients authenticate as their real user without a password.
-/// Returns `None` when the socket is not `AF_UNIX` or `getsockopt` fails.
+/// Returns `None` when the socket is not `AF_UNIX`, `getsockopt` fails, or
+/// the kernel returns a truncated `ucred` payload.
 #[must_use]
 pub fn peer_cred(fd: RawFd) -> Option<(i32, u32, u32)> {
     // SAFETY: `ucred` is a plain POD; all-zero is a valid bit pattern.
@@ -143,11 +159,7 @@ pub fn peer_cred(fd: RawFd) -> Option<(i32, u32, u32)> {
             &raw mut len,
         )
     };
-    if rc == 0 {
-        Some((uc.pid, uc.uid, uc.gid))
-    } else {
-        None
-    }
+    parse_peer_cred_result(rc, len, uc)
 }
 
 /// `getsockname(2)` `sa_family` for an fd — `AF_UNIX` vs `AF_INET`/`AF_INET6`.

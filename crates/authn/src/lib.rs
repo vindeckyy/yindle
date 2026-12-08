@@ -2,13 +2,21 @@
 //! verification with hardened shadow fallback, and extensible Bearer/OAuth
 //! token verification (`scheduler/auth.c`).
 //!
-//! - `Basic` credentials decode `Authorization: Basic base64(user:pass)` and
-//!   verify via PAM (`libpam.so.0`, default service `"cups"`) when available,
-//!   falling back to reentrant shadow verification (`sys::check_password`)
-//!   only when PAM is unavailable on the host.
+//! - `Basic` credentials decode `Authorization: Basic base64(user:pass)`,
+//!   strictly validate username syntax (`[A-Za-z0-9._-]`, <= 256 bytes, no
+//!   leading `+`/`-`, no C0/C1 control characters), and verify via PAM
+//!   (`libpam.so.0`, default service `"cups"`) when available.
+//! - Shadow fallback (`PamOrShadow`) runs ONLY when PAM is genuinely absent
+//!   (`PamOutcome::Unavailable`), logs every fallback, and NEVER runs on
+//!   `PamOutcome::Denied` or `PamOutcome::LoadFailed`.
+//! - After PAM authentication, the canonical `PAM_USER` identity is used for
+//!   round-trip UID-verified group resolution (`sys::resolve_user_by_name`);
+//!   shadow authentication uses UID-consistent `sys::check_password_with_identity`.
 //! - `Bearer` tokens delegate to a caller-supplied [`TokenVerifier`] (for
 //!   enterprise `OAuth2`/OIDC integration).
-//! - [`Credentials`] redacts its `secret` field in `Debug` output.
+//! - [`Credentials`] redacts its `secret` field in `Debug` output, scrubs
+//!   `secret` on drop, and intentionally does not derive `PartialEq`/`Eq`
+//!   (avoiding non-constant-time secret comparisons).
 
 use base64::Engine;
 use std::fmt;
@@ -47,8 +55,9 @@ impl Drop for ZeroizeGuard {
 
 /// Decoded HTTP `Authorization` credentials.
 ///
-/// Scrubs `secret` in memory when dropped.
-#[derive(Clone, PartialEq, Eq)]
+/// Scrubs `secret` in memory when dropped and intentionally omits `PartialEq`/`Eq`
+/// so secret values cannot accidentally be compared non-constant-time (CS-06).
+#[derive(Clone)]
 pub struct Credentials {
     /// Auth scheme: `Basic`, `Bearer`, `Negotiate`, …
     pub scheme: String,
@@ -79,8 +88,10 @@ impl fmt::Debug for Credentials {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AuthBackend {
     /// Try PAM (`service`, e.g. `"cups"`) first; fall back to local shadow
-    /// verification ONLY when `libpam.so.0` is unavailable (`PamOutcome::Unavailable`).
-    /// An explicit PAM denial (`PamOutcome::Denied`) never falls back to shadow.
+    /// verification ONLY when `libpam` is genuinely absent (`PamOutcome::Unavailable`),
+    /// logging every fallback. Explicit PAM denials (`PamOutcome::Denied`) and
+    /// transient/hard load failures (`PamOutcome::LoadFailed`) fail closed and
+    /// NEVER fall back to shadow (AUTH-02).
     PamOrShadow {
         /// PAM service name (usually `"cups"`).
         service: String,
@@ -90,7 +101,7 @@ pub enum AuthBackend {
         /// PAM service name (usually `"cups"`).
         service: String,
     },
-    /// Verify directly against `/etc/shadow` via `sys::check_password`.
+    /// Verify directly against `/etc/shadow` via `sys::check_password_with_identity`.
     ShadowOnly,
 }
 
@@ -118,6 +129,23 @@ pub trait TokenVerifier: Send + Sync {
     fn verify_bearer(&self, token: &str) -> Option<VerifiedIdentity>;
 }
 
+/// Callback invoked whenever `AuthBackend::PamOrShadow` falls back to
+/// `/etc/shadow` because `libpam` is genuinely absent (`ENOENT`) (AUTH-02).
+pub type ShadowFallbackLogger = dyn Fn(&str, &str) + Send + Sync;
+
+/// Default shadow-fallback logger emitting a warning to `stderr` (never logs
+/// any password or secret).
+fn log_shadow_fallback_default(service: &str, user: &str) {
+    let clean_svc: String = service
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(64)
+        .collect();
+    eprintln!(
+        "WARN authn: PAM library absent for service '{clean_svc}'; falling back to /etc/shadow for user '{user}'"
+    );
+}
+
 /// Expected HTTP authentication scheme policy enforced before credential verification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuthSchemePolicy {
@@ -137,6 +165,7 @@ pub enum AuthSchemePolicy {
 pub struct Authenticator {
     backend: AuthBackend,
     token_verifier: Option<Arc<dyn TokenVerifier>>,
+    fallback_logger: Option<Arc<ShadowFallbackLogger>>,
 }
 
 impl fmt::Debug for Authenticator {
@@ -144,6 +173,7 @@ impl fmt::Debug for Authenticator {
         f.debug_struct("Authenticator")
             .field("backend", &self.backend)
             .field("has_token_verifier", &self.token_verifier.is_some())
+            .field("has_fallback_logger", &self.fallback_logger.is_some())
             .finish()
     }
 }
@@ -161,6 +191,7 @@ impl Authenticator {
         Self {
             backend,
             token_verifier: None,
+            fallback_logger: None,
         }
     }
 
@@ -168,6 +199,15 @@ impl Authenticator {
     #[must_use]
     pub fn with_token_verifier(mut self, verifier: Arc<dyn TokenVerifier>) -> Self {
         self.token_verifier = Some(verifier);
+        self
+    }
+
+    /// Attach a custom logger invoked on every `/etc/shadow` fallback in
+    /// [`AuthBackend::PamOrShadow`] mode (AUTH-02). When omitted, a warning is
+    /// logged to `stderr`.
+    #[must_use]
+    pub fn with_shadow_fallback_logger(mut self, logger: Arc<ShadowFallbackLogger>) -> Self {
+        self.fallback_logger = Some(logger);
         self
     }
 
@@ -186,7 +226,15 @@ impl Authenticator {
     /// Verify `creds` and return `(username, groups)` on success.
     #[must_use]
     pub fn authenticate(&self, creds: &Credentials) -> Option<(String, Vec<String>)> {
-        authenticate_with(creds, &self.backend, self.token_verifier.as_deref())
+        self.authenticate_for(creds, AuthSchemePolicy::Auto)
+    }
+
+    fn invoke_shadow_fallback_logger(&self, service: &str, user: &str) {
+        if let Some(ref logger) = self.fallback_logger {
+            logger(service, user);
+        } else {
+            log_shadow_fallback_default(service, user);
+        }
     }
 
     /// Verify `creds` while strictly enforcing `policy`, returning `(username, groups)`
@@ -197,19 +245,45 @@ impl Authenticator {
         creds: &Credentials,
         policy: AuthSchemePolicy,
     ) -> Option<(String, Vec<String>)> {
-        authenticate_with_policy(creds, &self.backend, self.token_verifier.as_deref(), policy)
+        let scheme_allowed = match policy {
+            AuthSchemePolicy::BasicOnly => creds.scheme.eq_ignore_ascii_case("basic"),
+            AuthSchemePolicy::BearerOnly => creds.scheme.eq_ignore_ascii_case("bearer"),
+            AuthSchemePolicy::Auto => {
+                creds.scheme.eq_ignore_ascii_case("basic")
+                    || (self.token_verifier.is_some()
+                        && creds.scheme.eq_ignore_ascii_case("bearer"))
+            }
+            AuthSchemePolicy::RejectAll => false,
+        };
+        if !scheme_allowed {
+            return None;
+        }
+        if creds.scheme.eq_ignore_ascii_case("basic") {
+            authenticate_basic_with_ops(
+                &creds.user,
+                &creds.secret,
+                &self.backend,
+                sys::pam_authenticate,
+                sys::check_password_with_identity,
+                sys::resolve_user_by_name,
+                |svc, u| self.invoke_shadow_fallback_logger(svc, u),
+            )
+        } else {
+            authenticate_with(creds, &self.backend, self.token_verifier.as_deref())
+        }
     }
 }
 
 /// Parse an HTTP `Authorization` header value.
+///
+/// For `Basic` headers, validates the decoded username against
+/// [`sys::is_valid_username`] (`[A-Za-z0-9._-]`, <= 256 bytes, no leading
+/// `+`/`-`, no C0/C1 control characters including CR/LF/NUL) (NSS-02 / PAM-USER-01).
 #[must_use]
 pub fn parse(header: &str) -> Option<Credentials> {
     let trimmed = header.trim();
     let (scheme, rest) = trimmed.split_once(|c: char| c.is_ascii_whitespace())?;
     let param = rest.trim();
-    if scheme.is_empty() || param.is_empty() {
-        return None;
-    }
     if scheme.eq_ignore_ascii_case("basic") {
         let dec = ZeroizeGuard(
             base64::engine::general_purpose::STANDARD
@@ -218,7 +292,7 @@ pub fn parse(header: &str) -> Option<Credentials> {
         );
         let s = std::str::from_utf8(&dec.0).ok()?;
         let (u, p) = s.split_once(':')?;
-        if u.contains('\0') || p.contains('\0') {
+        if !sys::is_valid_username(u) || p.contains('\0') {
             return None;
         }
         Some(Credentials {
@@ -237,7 +311,7 @@ pub fn parse(header: &str) -> Option<Credentials> {
 }
 
 /// Verify `Basic` `(user, password)` against `backend`, returning
-/// `(username, unix_groups)` on success.
+/// `(canonical_username, unix_groups)` on success.
 #[must_use]
 pub fn authenticate_basic(
     user: &str,
@@ -249,45 +323,58 @@ pub fn authenticate_basic(
         password,
         backend,
         sys::pam_authenticate,
-        sys::check_password,
-        sys::groups_of,
+        sys::check_password_with_identity,
+        sys::resolve_user_by_name,
+        log_shadow_fallback_default,
     )
 }
 
-fn authenticate_basic_with_ops<FPam, FShadow, FGroups>(
+fn authenticate_basic_with_ops<FPam, FShadow, FResolve, FLogFallback>(
     user: &str,
     password: &str,
     backend: &AuthBackend,
     pam_fn: FPam,
     shadow_fn: FShadow,
-    groups_fn: FGroups,
+    resolve_fn: FResolve,
+    on_shadow_fallback: FLogFallback,
 ) -> Option<(String, Vec<String>)>
 where
     FPam: Fn(&str, &str, &str) -> sys::PamOutcome,
-    FShadow: Fn(&str, &str) -> bool,
-    FGroups: Fn(&str) -> Vec<String>,
+    FShadow: Fn(&str, &str) -> Option<sys::ResolvedUser>,
+    FResolve: Fn(&str) -> Option<sys::ResolvedUser>,
+    FLogFallback: Fn(&str, &str),
 {
-    if user.is_empty() || password.is_empty() || user.contains('\0') || password.contains('\0') {
+    if !sys::is_valid_username(user) || password.is_empty() || password.contains('\0') {
         return None;
     }
-    let ok = match backend {
+    let resolved = match backend {
         AuthBackend::PamOrShadow { service } => match pam_fn(service, user, password) {
-            sys::PamOutcome::Authenticated => true,
-            sys::PamOutcome::Denied(_) => false,
-            sys::PamOutcome::Unavailable => shadow_fn(user, password),
+            sys::PamOutcome::Authenticated(canonical) => {
+                if !sys::is_valid_username(&canonical) {
+                    return None;
+                }
+                resolve_fn(&canonical)?
+            }
+            sys::PamOutcome::Denied(_) | sys::PamOutcome::LoadFailed => return None,
+            sys::PamOutcome::Unavailable => {
+                on_shadow_fallback(service, user);
+                shadow_fn(user, password)?
+            }
         },
-        AuthBackend::PamOnly { service } => {
-            matches!(
-                pam_fn(service, user, password),
-                sys::PamOutcome::Authenticated
-            )
-        }
-        AuthBackend::ShadowOnly => shadow_fn(user, password),
+        AuthBackend::PamOnly { service } => match pam_fn(service, user, password) {
+            sys::PamOutcome::Authenticated(canonical) => {
+                if !sys::is_valid_username(&canonical) {
+                    return None;
+                }
+                resolve_fn(&canonical)?
+            }
+            sys::PamOutcome::Denied(_)
+            | sys::PamOutcome::Unavailable
+            | sys::PamOutcome::LoadFailed => return None,
+        },
+        AuthBackend::ShadowOnly => shadow_fn(user, password)?,
     };
-    if !ok {
-        return None;
-    }
-    Some((user.to_string(), groups_fn(user)))
+    Some((resolved.name, resolved.groups))
 }
 
 /// Verify `creds` using `backend` (for `Basic`) and optional `token_verifier`
@@ -339,7 +426,7 @@ pub fn authenticate_with_policy(
 }
 
 /// Verify credentials using the default backend (`PAM` `"cups"` with safe
-/// shadow fallback when PAM is unavailable) and return `(username, groups)`.
+/// shadow fallback when PAM is genuinely absent) and return `(username, groups)`.
 #[must_use]
 pub fn authenticate(creds: &Credentials) -> Option<(String, Vec<String>)> {
     authenticate_with(creds, &AuthBackend::default(), None)
@@ -388,6 +475,7 @@ pub fn bearer_challenge(realm: &str, scope: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
 
     struct StaticBearerVerifier {
         expected_token: String,
@@ -404,6 +492,16 @@ mod tests {
         }
     }
 
+    #[allow(clippy::unnecessary_wraps)]
+    fn mock_resolved(u: &str) -> Option<sys::ResolvedUser> {
+        Some(sys::ResolvedUser {
+            name: u.to_string(),
+            uid: 1000,
+            gid: 1000,
+            groups: vec![u.to_string(), "lpadmin".to_string()],
+        })
+    }
+
     #[test]
     fn credentials_debug_redacts_secret() {
         let creds = Credentials {
@@ -416,6 +514,10 @@ mod tests {
         assert!(dbg.contains("Basic"));
         assert!(dbg.contains("[REDACTED]"));
         assert!(!dbg.contains("super-secret-password-999"));
+        // Verify Clone still works without derived PartialEq/Eq (CS-06).
+        let cloned = creds.clone();
+        assert_eq!(cloned.scheme, "Basic");
+        assert_eq!(cloned.user, "alice");
     }
 
     #[test]
@@ -427,10 +529,10 @@ mod tests {
         assert_eq!(creds.user, "alice");
         assert_eq!(creds.secret, "s3cr3t");
 
-        // Case-insensitive scheme + colon inside password
-        let b64_colon = base64::engine::general_purpose::STANDARD.encode("bob:p@ss:w0rd");
+        // Case-insensitive scheme + colon inside password + allowed username chars `._-`
+        let b64_colon = base64::engine::general_purpose::STANDARD.encode("bob.smith_1-a:p@ss:w0rd");
         let creds2 = parse(&format!("  bAsIc   {b64_colon}  ")).unwrap();
-        assert_eq!(creds2.user, "bob");
+        assert_eq!(creds2.user, "bob.smith_1-a");
         assert_eq!(creds2.secret, "p@ss:w0rd");
 
         // Bearer and Negotiate
@@ -443,7 +545,7 @@ mod tests {
         assert_eq!(neg.scheme, "Negotiate");
         assert_eq!(neg.secret, "YIIF...");
 
-        // Malformed inputs
+        // Malformed inputs & NSS-02 / PAM-USER-01 invalid usernames
         assert!(parse("").is_none());
         assert!(parse("Basic").is_none());
         assert!(parse("Basic   ").is_none());
@@ -454,6 +556,28 @@ mod tests {
         assert!(parse(&format!("Basic {with_nul}")).is_none());
         let bad_utf8 = base64::engine::general_purpose::STANDARD.encode([0xff, 0xfe, b':', b'a']);
         assert!(parse(&format!("Basic {bad_utf8}")).is_none());
+
+        for bad_user in [
+            "",
+            "+root",
+            "-root",
+            "alice\r\nbob",
+            "alice\nbob",
+            "alice\x00bob",
+            "alice\x1fbob",
+            "alice\x7fbob",
+            "alice\u{0085}bob",
+            "alice bob",
+            "alice/bob",
+            &"a".repeat(257),
+        ] {
+            let encoded =
+                base64::engine::general_purpose::STANDARD.encode(format!("{bad_user}:pw"));
+            assert!(
+                parse(&format!("Basic {encoded}")).is_none(),
+                "expected Basic username {bad_user:?} to be rejected"
+            );
+        }
     }
 
     #[test]
@@ -471,10 +595,35 @@ mod tests {
     }
 
     #[test]
-    fn basic_auth_backend_dispatch_and_no_shadow_fallback_on_pam_deny() {
-        let groups_ok = |u: &str| vec![u.to_string(), "lpadmin".to_string()];
+    #[allow(clippy::too_many_lines)]
+    fn basic_auth_backend_dispatch_pam_identity_and_fail_closed_on_load_failed() {
+        use std::cell::Cell;
 
-        // 1. PamOrShadow: PAM Authenticated -> succeeds without calling shadow
+        let fallback_log: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+        let record_fallback = |svc: &str, u: &str| {
+            fallback_log
+                .lock()
+                .unwrap()
+                .push((svc.to_string(), u.to_string()));
+        };
+        let shadow_calls = Cell::new(0usize);
+        let pam_calls = Cell::new(0usize);
+        let resolve_calls = Cell::new(0usize);
+        let spy_shadow = |u: &str, p: &str| {
+            shadow_calls.set(shadow_calls.get() + 1);
+            (p == "pw").then(|| mock_resolved(u)).flatten()
+        };
+        let spy_pam_unavail = |_: &str, _: &str, _: &str| {
+            pam_calls.set(pam_calls.get() + 1);
+            sys::PamOutcome::Unavailable
+        };
+        let spy_resolve = |u: &str| {
+            resolve_calls.set(resolve_calls.get() + 1);
+            mock_resolved(u)
+        };
+
+        // 1. PamOrShadow: PAM Authenticated -> uses canonical PAM_USER (PAM-ID-01)
+        //    for BOTH group lookup and returned identity, never calls shadow.
         let res = authenticate_basic_with_ops(
             "alice",
             "pw",
@@ -483,99 +632,210 @@ mod tests {
                 assert_eq!(svc, "cups");
                 assert_eq!(u, "alice");
                 assert_eq!(p, "pw");
-                sys::PamOutcome::Authenticated
+                sys::PamOutcome::Authenticated("alice_corp".into())
             },
-            |_, _| panic!("shadow must not run when PAM succeeds"),
-            groups_ok,
+            spy_shadow,
+            |canonical| {
+                assert_eq!(canonical, "alice_corp");
+                spy_resolve(canonical)
+            },
+            record_fallback,
         );
         assert_eq!(
             res,
-            Some(("alice".into(), vec!["alice".into(), "lpadmin".into()]))
+            Some((
+                "alice_corp".into(),
+                vec!["alice_corp".into(), "lpadmin".into()]
+            ))
         );
+        assert_eq!(shadow_calls.get(), 0);
+        assert_eq!(resolve_calls.get(), 1);
+        assert!(fallback_log.lock().unwrap().is_empty());
 
-        // 2. PamOrShadow: PAM Denied -> MUST NOT fall back to shadow
+        // 1b. PAM returns invalid canonical username -> rejected fail-closed.
+        let res_bad_canon = authenticate_basic_with_ops(
+            "alice",
+            "pw",
+            &AuthBackend::default(),
+            |_, _, _| sys::PamOutcome::Authenticated("bad\nuser".into()),
+            spy_shadow,
+            spy_resolve,
+            record_fallback,
+        );
+        assert!(res_bad_canon.is_none());
+        assert_eq!(shadow_calls.get(), 0);
+        assert_eq!(resolve_calls.get(), 1);
+
+        // 1c. PAM succeeds, but NSS resolve fails (e.g. UID mismatch / missing) -> None.
+        let res_unresolvable = authenticate_basic_with_ops(
+            "alice",
+            "pw",
+            &AuthBackend::default(),
+            |_, _, _| sys::PamOutcome::Authenticated("alice".into()),
+            spy_shadow,
+            |_| None,
+            record_fallback,
+        );
+        assert!(res_unresolvable.is_none());
+        assert_eq!(shadow_calls.get(), 0);
+
+        // 2. PamOrShadow: PAM Denied -> MUST NOT fall back to shadow.
         let res = authenticate_basic_with_ops(
             "alice",
             "wrong",
             &AuthBackend::default(),
             |_, _, _| sys::PamOutcome::Denied(7),
-            |_, _| panic!("shadow must NOT run after explicit PAM denial"),
-            groups_ok,
+            spy_shadow,
+            spy_resolve,
+            record_fallback,
         );
         assert!(res.is_none());
+        assert_eq!(shadow_calls.get(), 0);
+        assert!(fallback_log.lock().unwrap().is_empty());
 
-        // 3. PamOrShadow: PAM Unavailable -> falls back to shadow
+        // 2b. AUTH-02: PamOrShadow + PAM LoadFailed -> MUST fail closed, NO shadow fallback!
+        let res_lf = authenticate_basic_with_ops(
+            "alice",
+            "pw",
+            &AuthBackend::default(),
+            |_, _, _| sys::PamOutcome::LoadFailed,
+            spy_shadow,
+            spy_resolve,
+            record_fallback,
+        );
+        assert!(res_lf.is_none());
+        assert_eq!(shadow_calls.get(), 0);
+        assert!(fallback_log.lock().unwrap().is_empty());
+
+        // 3. PamOrShadow: PAM Unavailable (genuine ENOENT) -> logs fallback and uses shadow.
         let res = authenticate_basic_with_ops(
             "alice",
             "pw",
             &AuthBackend::default(),
-            |_, _, _| sys::PamOutcome::Unavailable,
-            |u, p| u == "alice" && p == "pw",
-            groups_ok,
+            spy_pam_unavail,
+            spy_shadow,
+            spy_resolve,
+            record_fallback,
         );
         assert_eq!(
             res,
             Some(("alice".into(), vec!["alice".into(), "lpadmin".into()]))
         );
+        assert_eq!(shadow_calls.get(), 1);
+        assert_eq!(
+            *fallback_log.lock().unwrap(),
+            vec![("cups".to_string(), "alice".to_string())]
+        );
+
         let res_bad = authenticate_basic_with_ops(
             "alice",
             "bad",
             &AuthBackend::default(),
-            |_, _, _| sys::PamOutcome::Unavailable,
-            |_, _| false,
-            groups_ok,
+            spy_pam_unavail,
+            spy_shadow,
+            spy_resolve,
+            record_fallback,
         );
         assert!(res_bad.is_none());
+        assert_eq!(shadow_calls.get(), 2);
+        assert_eq!(fallback_log.lock().unwrap().len(), 2);
 
-        // 4. PamOnly: never falls back even when Unavailable
-        let res_pam_only = authenticate_basic_with_ops(
+        // 4. PamOnly: succeeds with canonical user, rejects invalid canonical, never falls back
+        //    on Unavailable / LoadFailed / Denied.
+        let pam_only = AuthBackend::PamOnly {
+            service: "cups-enterprise".into(),
+        };
+        assert_eq!(
+            authenticate_basic_with_ops(
+                "alice",
+                "pw",
+                &pam_only,
+                |svc, _, _| {
+                    assert_eq!(svc, "cups-enterprise");
+                    sys::PamOutcome::Authenticated("alice_mapped".into())
+                },
+                spy_shadow,
+                spy_resolve,
+                record_fallback,
+            ),
+            Some((
+                "alice_mapped".into(),
+                vec!["alice_mapped".into(), "lpadmin".into()]
+            ))
+        );
+        assert!(authenticate_basic_with_ops(
             "alice",
             "pw",
-            &AuthBackend::PamOnly {
-                service: "cups-enterprise".into(),
-            },
-            |svc, _, _| {
-                assert_eq!(svc, "cups-enterprise");
-                sys::PamOutcome::Unavailable
-            },
-            |_, _| panic!("shadow must not run in PamOnly mode"),
-            groups_ok,
-        );
-        assert!(res_pam_only.is_none());
+            &pam_only,
+            |_, _, _| sys::PamOutcome::Authenticated("+evil".into()),
+            spy_shadow,
+            spy_resolve,
+            record_fallback,
+        )
+        .is_none());
+        for outcome in [
+            sys::PamOutcome::Unavailable,
+            sys::PamOutcome::LoadFailed,
+            sys::PamOutcome::Denied(7),
+        ] {
+            assert!(authenticate_basic_with_ops(
+                "alice",
+                "pw",
+                &pam_only,
+                |_, _, _| outcome.clone(),
+                spy_shadow,
+                spy_resolve,
+                record_fallback,
+            )
+            .is_none());
+        }
+        assert_eq!(shadow_calls.get(), 2);
 
         // 5. ShadowOnly: bypasses PAM
+        let pam_before = pam_calls.get();
         let res_shadow = authenticate_basic_with_ops(
             "bob",
             "pw",
             &AuthBackend::ShadowOnly,
-            |_, _, _| panic!("PAM must not run in ShadowOnly mode"),
-            |u, p| u == "bob" && p == "pw",
-            groups_ok,
+            spy_pam_unavail,
+            spy_shadow,
+            spy_resolve,
+            record_fallback,
         );
         assert_eq!(
             res_shadow,
             Some(("bob".into(), vec!["bob".into(), "lpadmin".into()]))
         );
+        assert_eq!(pam_calls.get(), pam_before);
 
-        // 6. Empty / NUL inputs rejected
-        assert!(authenticate_basic_with_ops(
-            "",
-            "pw",
-            &AuthBackend::ShadowOnly,
-            |_, _, _| sys::PamOutcome::Authenticated,
-            |_, _| true,
-            groups_ok,
-        )
-        .is_none());
-        assert!(authenticate_basic_with_ops(
-            "alice",
-            "",
-            &AuthBackend::ShadowOnly,
-            |_, _, _| sys::PamOutcome::Authenticated,
-            |_, _| true,
-            groups_ok,
-        )
-        .is_none());
+        // 6. Empty / NUL / invalid username inputs rejected before PAM/shadow
+        let shadow_before = shadow_calls.get();
+        for (u, p) in [
+            ("", "pw"),
+            ("alice", ""),
+            ("alice", "bad\0pw"),
+            ("+root", "pw"),
+            ("-root", "pw"),
+            ("alice\r\n", "pw"),
+        ] {
+            assert!(authenticate_basic_with_ops(
+                u,
+                p,
+                &AuthBackend::ShadowOnly,
+                spy_pam_unavail,
+                spy_shadow,
+                spy_resolve,
+                record_fallback,
+            )
+            .is_none());
+        }
+        assert_eq!(pam_calls.get(), pam_before);
+        assert_eq!(shadow_calls.get(), shadow_before);
+
+        // 7. Exercise default & custom fallback loggers directly.
+        log_shadow_fallback_default("cups\r\n", "alice");
+        let default_auth = Authenticator::default();
+        default_auth.invoke_shadow_fallback_logger("cups", "alice");
     }
 
     #[test]
@@ -588,9 +848,23 @@ mod tests {
             },
         });
 
-        let auth = Authenticator::default().with_token_verifier(verifier);
+        let seen_fb = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let seen_fb_clone = Arc::clone(&seen_fb);
+        let auth = Authenticator::default()
+            .with_token_verifier(verifier)
+            .with_shadow_fallback_logger(Arc::new(move |svc, u| {
+                seen_fb_clone
+                    .lock()
+                    .unwrap()
+                    .push((svc.to_string(), u.to_string()));
+            }));
         assert_eq!(auth.backend(), &AuthBackend::default());
         assert!(format!("{auth:?}").contains("has_token_verifier: true"));
+        auth.invoke_shadow_fallback_logger("cups", "alice");
+        assert_eq!(
+            *seen_fb.lock().unwrap(),
+            vec![("cups".to_string(), "alice".to_string())]
+        );
 
         let good_bearer = parse("Bearer valid-jwt-123").unwrap();
         assert_eq!(
@@ -626,13 +900,14 @@ mod tests {
         let neg = parse("Negotiate abc").unwrap();
         assert!(auth.authenticate(&neg).is_none());
 
-        // Top-level `authenticate` on nonexistent local user fails cleanly
+        // Top-level `authenticate` and `Authenticator::authenticate` on nonexistent local user fail cleanly
         let bad_basic = Credentials {
             scheme: "Basic".into(),
             user: "definitely-not-a-user-xyz".into(),
             secret: "wrong".into(),
         };
         assert!(authenticate(&bad_basic).is_none());
+        assert!(auth.authenticate(&bad_basic).is_none());
         assert!(authenticate(&good_bearer).is_none());
     }
 
@@ -667,11 +942,25 @@ mod tests {
         assert!(auth
             .authenticate_for(&neg_creds, AuthSchemePolicy::BearerOnly)
             .is_none());
+        assert!(authenticate_with_policy(
+            &good_bearer,
+            &AuthBackend::ShadowOnly,
+            None,
+            AuthSchemePolicy::BearerOnly
+        )
+        .is_none());
 
         // BasicOnly rejects even a valid Bearer token!
         assert!(auth
             .authenticate_for(&good_bearer, AuthSchemePolicy::BasicOnly)
             .is_none());
+        assert!(authenticate_with_policy(
+            &good_bearer,
+            &AuthBackend::ShadowOnly,
+            None,
+            AuthSchemePolicy::BasicOnly
+        )
+        .is_none());
 
         // RejectAll rejects every scheme.
         assert!(auth
@@ -680,6 +969,13 @@ mod tests {
         assert!(auth
             .authenticate_for(&basic_creds, AuthSchemePolicy::RejectAll)
             .is_none());
+        assert!(authenticate_with_policy(
+            &basic_creds,
+            &AuthBackend::ShadowOnly,
+            None,
+            AuthSchemePolicy::RejectAll
+        )
+        .is_none());
 
         // Auto accepts Bearer only when a verifier is attached.
         assert!(auth.has_token_verifier());
@@ -690,6 +986,29 @@ mod tests {
         assert!(auth_no_bearer
             .authenticate_for(&good_bearer, AuthSchemePolicy::Auto)
             .is_none());
+        assert!(authenticate_with_policy(
+            &basic_creds,
+            &AuthBackend::ShadowOnly,
+            None,
+            AuthSchemePolicy::Auto
+        )
+        .is_none());
+        let verifier2 = StaticBearerVerifier {
+            expected_token: "valid-jwt-123".into(),
+            identity: VerifiedIdentity {
+                user: "svc-printer".into(),
+                groups: vec!["lpadmin".into()],
+            },
+        };
+        assert_eq!(
+            authenticate_with_policy(
+                &good_bearer,
+                &AuthBackend::ShadowOnly,
+                Some(&verifier2),
+                AuthSchemePolicy::Auto
+            ),
+            Some(("svc-printer".into(), vec!["lpadmin".into()]))
+        );
 
         // Zeroization helpers scrub buffers cleanly.
         let mut raw = Vec::with_capacity(32);

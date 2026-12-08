@@ -4,9 +4,9 @@
 use std::collections::HashMap;
 use std::io::{self, Read};
 use std::os::unix::fs::MetadataExt;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
-use sys::{landlock_access, LandlockRule, Rlimits};
+use sys::{landlock_access, path_has_dot_components, LandlockRule, Rlimits};
 
 /// Default file creation umask enforced by `cups-exec` (`077`).
 pub const DEFAULT_UMASK: u32 = 0o077;
@@ -17,17 +17,21 @@ const MAX_PROFILE_BYTES: u64 = 64 * 1024;
 /// Parsed sandbox profile mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProfileMode {
-    /// No Landlock or `NO_NEW_PRIVS` enforcement (`none` / `off`).
+    /// No Landlock, seccomp, or `NO_NEW_PRIVS` enforcement (`none` / `off`).
     Off,
-    /// Relaxed Landlock enforcement (`relaxed` / `relaxed-backend`).
+    /// Relaxed Landlock enforcement (`relaxed` / `relaxed-backend` / `relaxed-net-backend`).
     Relaxed {
-        /// `true` for backend processes (allows device writes under `/dev`).
+        /// `true` for backend processes.
         is_backend: bool,
+        /// `true` only when a network backend explicitly opts into network sockets (SBX-01).
+        allow_network: bool,
     },
-    /// Strict Landlock enforcement (`strict` / `strict-backend`).
+    /// Strict Landlock enforcement (`strict` / `strict-backend` / `strict-net-backend`).
     Strict {
-        /// `true` for backend processes (allows device writes under `/dev`).
+        /// `true` for backend processes.
         is_backend: bool,
+        /// `true` only when a network backend explicitly opts into network sockets (SBX-01).
+        allow_network: bool,
     },
 }
 
@@ -37,14 +41,37 @@ impl ProfileMode {
     pub const fn is_backend(self) -> bool {
         match self {
             Self::Off => false,
-            Self::Relaxed { is_backend } | Self::Strict { is_backend } => is_backend,
+            Self::Relaxed { is_backend, .. } | Self::Strict { is_backend, .. } => is_backend,
         }
     }
 
-    /// Returns `true` if sandboxing (`NO_NEW_PRIVS` + Landlock) is active.
+    /// Returns `true` if this profile explicitly allows network sockets (only
+    /// possible for opted-in backend profiles; filters are always confined, SBX-01).
+    #[must_use]
+    pub const fn allows_network(self) -> bool {
+        match self {
+            Self::Off => true,
+            Self::Relaxed {
+                is_backend,
+                allow_network,
+            }
+            | Self::Strict {
+                is_backend,
+                allow_network,
+            } => is_backend && allow_network,
+        }
+    }
+
+    /// Returns `true` if sandboxing (`NO_NEW_PRIVS` + Landlock + network confinement) is active.
     #[must_use]
     pub const fn is_enabled(self) -> bool {
         !matches!(self, Self::Off)
+    }
+
+    /// Returns `true` if this profile uses strict enforcement.
+    #[must_use]
+    pub const fn is_strict(self) -> bool {
+        matches!(self, Self::Strict { .. })
     }
 }
 
@@ -63,6 +90,8 @@ pub struct ProfileSpec {
     pub allow_write: Vec<PathBuf>,
     /// Extra read-exec Landlock paths.
     pub allow_exec: Vec<PathBuf>,
+    /// Fail closed if kernel Landlock LSM is unavailable under strict mode (SBX-08).
+    pub require_landlock: bool,
 }
 
 impl ProfileSpec {
@@ -76,6 +105,7 @@ impl ProfileSpec {
             allow_read: Vec::new(),
             allow_write: Vec::new(),
             allow_exec: Vec::new(),
+            require_landlock: false,
         }
     }
 }
@@ -107,7 +137,7 @@ pub struct SandboxPlan {
     pub mode: ProfileMode,
     /// Target UID (`None` = keep current).
     pub uid: Option<u32>,
-    /// Target GID (`None` = keep current).
+    /// Target GID (`None` = keep current / resolve primary GID when root drops).
     pub gid: Option<u32>,
     /// Clamped niceness (`0..=19`).
     pub nice: i32,
@@ -117,6 +147,8 @@ pub struct SandboxPlan {
     pub rlimits: Rlimits,
     /// Linux Landlock ruleset (empty when `mode == ProfileMode::Off`).
     pub landlock_rules: Vec<LandlockRule>,
+    /// Fail closed when Landlock LSM is unavailable under strict mode (SBX-08).
+    pub require_landlock: bool,
     /// Executable path.
     pub program: PathBuf,
     /// `argv[0]`.
@@ -154,6 +186,37 @@ pub fn current_euid_egid() -> (u32, u32) {
     std::fs::metadata("/proc/self").map_or((u32::MAX, u32::MAX), |m| (m.uid(), m.gid()))
 }
 
+fn parse_named_mode(token: &str) -> Option<ProfileMode> {
+    match token.to_ascii_lowercase().as_str() {
+        "none" | "off" => Some(ProfileMode::Off),
+        "strict" | "strict-filter" => Some(ProfileMode::Strict {
+            is_backend: false,
+            allow_network: false,
+        }),
+        "strict-backend" => Some(ProfileMode::Strict {
+            is_backend: true,
+            allow_network: false,
+        }),
+        "strict-net-backend" => Some(ProfileMode::Strict {
+            is_backend: true,
+            allow_network: true,
+        }),
+        "relaxed" | "relaxed-filter" => Some(ProfileMode::Relaxed {
+            is_backend: false,
+            allow_network: false,
+        }),
+        "relaxed-backend" => Some(ProfileMode::Relaxed {
+            is_backend: true,
+            allow_network: false,
+        }),
+        "relaxed-net-backend" => Some(ProfileMode::Relaxed {
+            is_backend: true,
+            allow_network: true,
+        }),
+        _ => None,
+    }
+}
+
 /// Parse a named profile or load a profile file from disk.
 pub fn parse_profile(token: &str) -> io::Result<ProfileSpec> {
     if token.is_empty() || token.contains('\0') {
@@ -163,40 +226,13 @@ pub fn parse_profile(token: &str) -> io::Result<ProfileSpec> {
         ));
     }
 
-    match token.to_ascii_lowercase().as_str() {
-        "none" | "off" => return Ok(ProfileSpec::for_mode(ProfileMode::Off)),
-        "strict" | "strict-filter" => {
-            return Ok(ProfileSpec::for_mode(ProfileMode::Strict {
-                is_backend: false,
-            }));
-        }
-        "strict-backend" => {
-            return Ok(ProfileSpec::for_mode(ProfileMode::Strict {
-                is_backend: true,
-            }));
-        }
-        "relaxed" | "relaxed-filter" => {
-            return Ok(ProfileSpec::for_mode(ProfileMode::Relaxed {
-                is_backend: false,
-            }));
-        }
-        "relaxed-backend" => {
-            return Ok(ProfileSpec::for_mode(ProfileMode::Relaxed {
-                is_backend: true,
-            }));
-        }
-        _ => {}
+    if let Some(mode) = parse_named_mode(token) {
+        return Ok(ProfileSpec::for_mode(mode));
     }
 
     if token.starts_with('/') {
-        let path = Path::new(token);
-        if path.components().any(|c| matches!(c, Component::ParentDir)) {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "sandbox profile path contains '..'",
-            ));
-        }
-        let file = sys::open_readonly_nofollow(path)?;
+        let path = validate_abs_rule_path(token)?;
+        let file = sys::open_readonly_nofollow(&path)?;
         let mut text = String::new();
         file.take(MAX_PROFILE_BYTES).read_to_string(&mut text)?;
         return parse_profile_text(&text);
@@ -210,13 +246,17 @@ pub fn parse_profile(token: &str) -> io::Result<ProfileSpec> {
 
 /// Parse key-value directives from a sandbox profile file.
 ///
-/// Supports `mode=strict|relaxed|off|strict-backend|relaxed-backend`,
-/// `allow-read=/path`, `allow-write=/path`, `allow-exec=/path`, `umask=077`,
-/// `rlimit-cpu=N`, `rlimit-as=N`, `rlimit-fsize=N`, `rlimit-nofile=N`,
-/// `rlimit-core=N`. Comments (`#`, `;`) and legacy Seatbelt S-expressions (`(`)
-/// are ignored cleanly with `Strict` as the safe default.
+/// Supports `mode=strict|relaxed|off|strict-backend|strict-net-backend|relaxed-backend|relaxed-net-backend`,
+/// `allow-read=/path`, `allow-write=/path`, `allow-exec=/path`, `allow-network=true|false`,
+/// `require-landlock=true|false`, `umask=077`, `rlimit-cpu=N`, `rlimit-as=N`,
+/// `rlimit-fsize=N`, `rlimit-nofile=N`, `rlimit-nproc=N`, `rlimit-core=N`.
+/// Comments (`#`, `;`) and legacy Seatbelt S-expressions (`(`) are ignored cleanly
+/// with `Strict` as the safe default.
 pub fn parse_profile_text(text: &str) -> io::Result<ProfileSpec> {
-    let mut spec = ProfileSpec::for_mode(ProfileMode::Strict { is_backend: false });
+    let mut spec = ProfileSpec::for_mode(ProfileMode::Strict {
+        is_backend: false,
+        allow_network: false,
+    });
     for raw in text.lines() {
         let line = raw.trim();
         if line.is_empty()
@@ -239,23 +279,50 @@ pub fn parse_profile_text(text: &str) -> io::Result<ProfileSpec> {
     Ok(spec)
 }
 
+fn parse_bool_field(key: &str, val: &str) -> io::Result<bool> {
+    match val.to_ascii_lowercase().as_str() {
+        "true" | "yes" | "1" => Ok(true),
+        "false" | "no" | "0" => Ok(false),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid boolean value for {key}: '{val}'"),
+        )),
+    }
+}
+
 fn apply_profile_directive(spec: &mut ProfileSpec, key: &str, val: &str) -> io::Result<()> {
     match key {
         "mode" => {
-            spec.mode = match val.to_ascii_lowercase().as_str() {
-                "none" | "off" => ProfileMode::Off,
-                "strict" | "strict-filter" => ProfileMode::Strict { is_backend: false },
-                "strict-backend" => ProfileMode::Strict { is_backend: true },
-                "relaxed" | "relaxed-filter" => ProfileMode::Relaxed { is_backend: false },
-                "relaxed-backend" => ProfileMode::Relaxed { is_backend: true },
-                _ => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        format!("invalid profile mode '{val}'"),
-                    ));
-                }
-            };
+            spec.mode = parse_named_mode(val).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("invalid profile mode '{val}'"),
+                )
+            })?;
         }
+        "allow-network" => {
+            let allow = parse_bool_field(key, val)?;
+            match &mut spec.mode {
+                ProfileMode::Strict {
+                    is_backend,
+                    allow_network,
+                }
+                | ProfileMode::Relaxed {
+                    is_backend,
+                    allow_network,
+                } => {
+                    if allow && !*is_backend {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "allow-network=true is permitted only for backend profiles",
+                        ));
+                    }
+                    *allow_network = allow;
+                }
+                ProfileMode::Off => {}
+            }
+        }
+        "require-landlock" => spec.require_landlock = parse_bool_field(key, val)?,
         "umask" => {
             let trimmed = val.strip_prefix("0o").unwrap_or(val);
             spec.umask = u32::from_str_radix(trimmed, 8).map_err(|_| {
@@ -272,6 +339,7 @@ fn apply_profile_directive(spec: &mut ProfileSpec, key: &str, val: &str) -> io::
         "rlimit-as" => spec.rlimits.address_space_bytes = Some(parse_u64_field(key, val)?),
         "rlimit-fsize" => spec.rlimits.file_size_bytes = Some(parse_u64_field(key, val)?),
         "rlimit-nofile" => spec.rlimits.nofile = Some(parse_u64_field(key, val)?),
+        "rlimit-nproc" => spec.rlimits.nproc = Some(parse_u64_field(key, val)?),
         "rlimit-core" => spec.rlimits.core_bytes = Some(parse_u64_field(key, val)?),
         _ => {
             return Err(io::Error::new(
@@ -292,18 +360,23 @@ fn parse_u64_field(key: &str, val: &str) -> io::Result<u64> {
     })
 }
 
-fn validate_abs_rule_path(val: &str) -> io::Result<PathBuf> {
-    if !val.starts_with('/') || val.contains('\0') {
+/// Validate a Landlock rule path: must be absolute, free of NUL/control bytes,
+/// and contain no `.` (`CurDir`) or `..` (`ParentDir`) components (SBX-06).
+pub fn validate_abs_rule_path(val: &str) -> io::Result<PathBuf> {
+    if val.is_empty()
+        || !val.starts_with('/')
+        || val.bytes().any(|b| b == 0 || b < 0x20 || b == 0x7f)
+    {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!("profile path must be absolute: '{val}'"),
+            format!("rule path must be a clean absolute path: '{val}'"),
         ));
     }
     let p = PathBuf::from(val);
-    if p.components().any(|c| matches!(c, Component::ParentDir)) {
+    if path_has_dot_components(&p) {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            format!("profile path contains '..': '{val}'"),
+            format!("rule path must not contain '.' or '..': '{val}'"),
         ));
     }
     Ok(p)
@@ -321,7 +394,7 @@ fn parse_optional_id(raw: &str, label: &str) -> io::Result<Option<u32>> {
     })
 }
 
-/// Validate target executable path syntax (absolute, no NUL, no control chars, no `..`).
+/// Validate target executable path syntax (absolute, no NUL, no control chars, no `.`/`..`).
 pub fn validate_program_path_syntax(raw: &str) -> io::Result<PathBuf> {
     if raw.is_empty()
         || !raw.starts_with('/')
@@ -333,30 +406,17 @@ pub fn validate_program_path_syntax(raw: &str) -> io::Result<PathBuf> {
         ));
     }
     let path = PathBuf::from(raw);
-    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+    if path_has_dot_components(&path) {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            format!("program path traversal ('..') rejected: '{raw}'"),
+            format!("program path traversal ('.' or '..') rejected: '{raw}'"),
         ));
     }
     Ok(path)
 }
 
-/// Verify on-disk safety of the target executable (not a symlink, regular file,
-/// executable, non-group/world-writable, non-setuid/setgid, trusted owner).
-pub fn validate_program_on_disk(path: &Path, eff_user: u32) -> io::Result<()> {
-    let sym = std::fs::symlink_metadata(path)?;
-    if sym.file_type().is_symlink() {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!("refusing to execute symlink: {}", path.display()),
-        ));
-    }
-    let meta = std::fs::metadata(path)?;
-    validate_program_metadata(path, meta.is_file(), meta.mode(), meta.uid(), eff_user)
-}
-
-/// Pure metadata check for target executable (testable without root).
+/// Pure metadata check for target executable (testable without root, applied to
+/// `fstat(2)` metadata captured atomically from an `O_PATH | O_NOFOLLOW` fd).
 pub fn validate_program_metadata(
     path: &Path,
     is_file: bool,
@@ -521,20 +581,107 @@ fn parse_flag_args(argv: &[String]) -> io::Result<ExecRequest> {
     })
 }
 
+/// Derive narrowed printer device path(s) from `DEVICE_URI` for local hardware
+/// backends (`serial:`, `parallel:`, `usb:`). Never grants blanket `/dev` or
+/// non-printer devices (`/dev/mem`, `/dev/kmsg`, `/dev/sd*`, etc.) (SBX-02).
+#[must_use]
+pub fn resolve_backend_device_paths(device_uri: &str) -> Vec<PathBuf> {
+    if device_uri.bytes().any(|b| b == 0 || b < 0x20 || b == 0x7f) {
+        return Vec::new();
+    }
+    let Some((raw_scheme, raw_rest)) = device_uri.split_once(':') else {
+        return Vec::new();
+    };
+    let scheme = raw_scheme.to_ascii_lowercase();
+    let without_query = raw_rest.split(['?', '#']).next().unwrap_or("");
+
+    let valid_dev_suffix = |rest: &str, allow_alpha: bool| -> bool {
+        !rest.is_empty()
+            && rest
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (allow_alpha && b.is_ascii_alphabetic()))
+    };
+
+    let extract_clean_dev = |rest: &str| -> Option<String> {
+        let path_str = if let Some(after) = rest.strip_prefix("///") {
+            format!("/{after}")
+        } else if rest.starts_with('/') && !rest.starts_with("//") {
+            rest.to_string()
+        } else {
+            return None;
+        };
+        let p = Path::new(&path_str);
+        if path_has_dot_components(p) {
+            return None;
+        }
+        Some(path_str)
+    };
+
+    match scheme.as_str() {
+        "serial" => {
+            if let Some(s) = extract_clean_dev(without_query) {
+                for prefix in ["/dev/ttyS", "/dev/ttyUSB", "/dev/ttyACM", "/dev/ttyAMA"] {
+                    if let Some(rest) = s.strip_prefix(prefix) {
+                        if valid_dev_suffix(rest, true) {
+                            return vec![PathBuf::from(s)];
+                        }
+                    }
+                }
+            }
+            Vec::new()
+        }
+        "parallel" => {
+            if let Some(s) = extract_clean_dev(without_query) {
+                for prefix in ["/dev/lp", "/dev/parport/", "/dev/parport"] {
+                    if let Some(rest) = s.strip_prefix(prefix) {
+                        if valid_dev_suffix(rest, false) {
+                            return vec![PathBuf::from(s)];
+                        }
+                    }
+                }
+            }
+            Vec::new()
+        }
+        "usb" => {
+            if let Some(s) = extract_clean_dev(without_query) {
+                for prefix in ["/dev/usb/lp", "/dev/usblp"] {
+                    if let Some(rest) = s.strip_prefix(prefix) {
+                        if valid_dev_suffix(rest, false) {
+                            return vec![PathBuf::from(s)];
+                        }
+                    }
+                }
+                return Vec::new();
+            }
+            if without_query.starts_with("//") && !without_query.starts_with("///") {
+                return vec![PathBuf::from("/dev/usb"), PathBuf::from("/dev/bus/usb")];
+            }
+            Vec::new()
+        }
+        _ => Vec::new(),
+    }
+}
+
 /// Build the full [`SandboxPlan`] (including Linux Landlock rules) from a parsed
 /// [`ExecRequest`] and environment snapshot.
-#[must_use]
+///
+/// Rejects any Landlock rule path containing `.` or `..` components (SBX-06).
 pub fn build_plan<S: std::hash::BuildHasher>(
     req: ExecRequest,
     env: &HashMap<String, String, S>,
-) -> SandboxPlan {
+) -> io::Result<SandboxPlan> {
     let landlock_rules = if req.profile.mode.is_enabled() {
-        build_landlock_rules(&req, env)
+        build_landlock_rules(&req, env)?
     } else {
         Vec::new()
     };
 
-    SandboxPlan {
+    let require_landlock = req.profile.require_landlock
+        || env
+            .get("YINDLE_REQUIRE_LANDLOCK")
+            .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+
+    Ok(SandboxPlan {
         mode: req.profile.mode,
         uid: req.uid,
         gid: req.gid,
@@ -542,23 +689,37 @@ pub fn build_plan<S: std::hash::BuildHasher>(
         umask: req.profile.umask,
         rlimits: req.profile.rlimits,
         landlock_rules,
+        require_landlock,
         program: req.program,
         argv0: req.argv0,
         args: req.args,
-    }
+    })
 }
 
 fn build_landlock_rules<S: std::hash::BuildHasher>(
     req: &ExecRequest,
     env: &HashMap<String, String, S>,
-) -> Vec<LandlockRule> {
+) -> io::Result<Vec<LandlockRule>> {
     let mut rules = Vec::new();
     let is_backend = req.profile.mode.is_backend();
     let is_relaxed = matches!(req.profile.mode, ProfileMode::Relaxed { .. });
 
     push_system_rules(&mut rules, is_relaxed);
-    push_cups_and_profile_rules(&mut rules, req, env, is_backend, is_relaxed);
-    rules
+    push_cups_and_profile_rules(&mut rules, req, env, is_backend, is_relaxed)?;
+
+    // Defense-in-depth (SBX-06): verify every rule path has no `.` / `..`.
+    for rule in &rules {
+        if path_has_dot_components(&rule.path) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "landlock rule path contains '.' or '..': {}",
+                    rule.path.display()
+                ),
+            ));
+        }
+    }
+    Ok(rules)
 }
 
 fn push_system_rules(rules: &mut Vec<LandlockRule>, is_relaxed: bool) {
@@ -602,13 +763,37 @@ fn push_system_rules(rules: &mut Vec<LandlockRule>, is_relaxed: bool) {
         access: landlock_access::READ_FILE | landlock_access::WRITE_FILE,
     });
 
+    // SBX-05: Narrow `relaxed` rules — never grant blanket `/etc` or `/var/lib`.
     if is_relaxed {
-        for p in ["/etc", "/opt", "/var/lib"] {
+        for p in [
+            "/etc/papersize",
+            "/etc/ghostscript",
+            "/etc/foomatic",
+            "/etc/ImageMagick-6",
+            "/etc/ImageMagick-7",
+            "/etc/sane.d",
+            "/etc/xdg",
+            "/opt",
+            "/var/lib/ghostscript",
+            "/var/lib/color",
+            "/var/lib/colord",
+            "/var/lib/cups",
+        ] {
             rules.push(LandlockRule {
                 path: PathBuf::from(p),
                 access: landlock_access::READ_ONLY,
             });
         }
+    }
+}
+
+fn validate_optional_env_path<S: std::hash::BuildHasher>(
+    env: &HashMap<String, String, S>,
+    key: &str,
+) -> io::Result<Option<PathBuf>> {
+    match env.get(key) {
+        Some(val) if !val.is_empty() => validate_abs_rule_path(val).map(Some),
+        _ => Ok(None),
     }
 }
 
@@ -618,58 +803,70 @@ fn push_cups_and_profile_rules<S: std::hash::BuildHasher>(
     env: &HashMap<String, String, S>,
     is_backend: bool,
     is_relaxed: bool,
-) {
+) -> io::Result<()> {
     // Grant execute/read access to the target executable itself.
     rules.push(LandlockRule {
         path: req.program.clone(),
         access: landlock_access::READ_EXEC,
     });
 
-    if let Some(sb) = env.get("CUPS_SERVERBIN").filter(|s| s.starts_with('/')) {
+    if let Some(sb) = validate_optional_env_path(env, "CUPS_SERVERBIN")? {
         rules.push(LandlockRule {
-            path: PathBuf::from(sb),
+            path: sb,
             access: landlock_access::READ_EXEC,
         });
     }
-    for key in ["CUPS_DATADIR", "CUPS_SERVERROOT"] {
-        if let Some(dir) = env.get(key).filter(|s| s.starts_with('/')) {
-            rules.push(LandlockRule {
-                path: PathBuf::from(dir),
-                access: landlock_access::READ_ONLY,
-            });
-        }
-    }
-    if let Some(ppd) = env.get("PPD").filter(|s| s.starts_with('/')) {
+    if let Some(dir) = validate_optional_env_path(env, "CUPS_DATADIR")? {
         rules.push(LandlockRule {
-            path: PathBuf::from(ppd),
+            path: dir,
+            access: landlock_access::READ_ONLY,
+        });
+    }
+    // SBX-05: Expose only safe `ppd/` and `interfaces/` subdirs of `CUPS_SERVERROOT`,
+    // never `printers.conf` / `ssl/` / `cupsd.conf`.
+    if let Some(root) = validate_optional_env_path(env, "CUPS_SERVERROOT")? {
+        rules.push(LandlockRule {
+            path: root.join("ppd"),
+            access: landlock_access::READ_ONLY,
+        });
+        rules.push(LandlockRule {
+            path: root.join("interfaces"),
+            access: landlock_access::READ_ONLY,
+        });
+    }
+    if let Some(ppd) = validate_optional_env_path(env, "PPD")? {
+        rules.push(LandlockRule {
+            path: ppd,
             access: landlock_access::READ_FILE,
         });
     }
 
     // If the final CUPS filter argument is an absolute file path (argv[6] spool file),
-    // grant read-only access to it.
+    // validate it has no `.`/`..` and grant read-only access to it (SBX-06).
     if req.args.len() >= 6 {
         let candidate = &req.args[5];
         if candidate.starts_with('/') {
+            let p = validate_abs_rule_path(candidate)?;
             rules.push(LandlockRule {
-                path: PathBuf::from(candidate),
+                path: p,
                 access: landlock_access::READ_FILE,
             });
         }
     }
 
-    let tmp_dir = env
-        .get("TMPDIR")
-        .filter(|s| s.starts_with('/'))
-        .map_or_else(|| PathBuf::from("/tmp"), PathBuf::from);
+    // SBX-06: Reject traversal/dot components in `TMPDIR` (never allow `TMPDIR=/tmp/../etc`).
+    let tmp_dir = match validate_optional_env_path(env, "TMPDIR")? {
+        Some(p) => p,
+        None => PathBuf::from("/tmp"),
+    };
     rules.push(LandlockRule {
         path: tmp_dir,
         access: landlock_access::READ_WRITE,
     });
 
-    if let Some(cache) = env.get("CUPS_CACHEDIR").filter(|s| s.starts_with('/')) {
+    if let Some(cache) = validate_optional_env_path(env, "CUPS_CACHEDIR")? {
         rules.push(LandlockRule {
-            path: PathBuf::from(cache),
+            path: cache,
             access: if is_backend || is_relaxed {
                 landlock_access::READ_WRITE
             } else {
@@ -678,13 +875,21 @@ fn push_cups_and_profile_rules<S: std::hash::BuildHasher>(
         });
     }
 
+    // SBX-02: Narrow backend `/dev` write/ioctl rules to the resolved target
+    // printer device node(s) from `DEVICE_URI` — NEVER blanket `/dev`.
     if is_backend {
-        rules.push(LandlockRule {
-            path: PathBuf::from("/dev"),
-            access: landlock_access::READ_FILE
-                | landlock_access::WRITE_FILE
-                | landlock_access::IOCTL_DEV,
-        });
+        if let Some(uri) = env.get("DEVICE_URI") {
+            for dev in resolve_backend_device_paths(uri) {
+                let is_usb_dir = dev == Path::new("/dev/usb") || dev == Path::new("/dev/bus/usb");
+                let mut access = landlock_access::READ_FILE
+                    | landlock_access::WRITE_FILE
+                    | landlock_access::IOCTL_DEV;
+                if is_usb_dir {
+                    access |= landlock_access::READ_DIR;
+                }
+                rules.push(LandlockRule { path: dev, access });
+            }
+        }
     }
 
     for p in &req.profile.allow_read {
@@ -705,10 +910,11 @@ fn push_cups_and_profile_rules<S: std::hash::BuildHasher>(
             access: landlock_access::READ_EXEC,
         });
     }
+    Ok(())
 }
 
 /// Filter dangerous dynamic-linker / shell-injection variables from an environment
-/// map before `execv` (defense-in-depth when `cups-exec` is invoked directly).
+/// map before `execveat` (defense-in-depth when `cups-exec` is invoked directly).
 #[must_use]
 pub fn scrub_exec_env<S: std::hash::BuildHasher>(
     env: &HashMap<String, String, S>,

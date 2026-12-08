@@ -1,13 +1,15 @@
 //! Hardened filesystem helpers: symlink-safe `O_NOFOLLOW | O_CLOEXEC` opens,
-//! atomic secure file writes with explicit permissions (`0600`/`0640`), and
-//! character-device opens (`O_NOCTTY`).
+//! directory-anchored `openat` and `openat2(RESOLVE_NO_SYMLINKS)` traversal,
+//! atomic secure file writes (`0600`/`0640`), non-replacing renames
+//! (`RENAME_NOREPLACE`), advisory file locking (`flock`), OS CSPRNG
+//! (`getrandom`), and character-device opens (`O_NOCTTY`).
 
 use std::ffi::CString;
 use std::fs::File;
-use std::io::{self, Write};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::io::{self, Read, Write};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -203,4 +205,327 @@ pub fn open_char_device_noctty(path: &Path, write: bool) -> io::Result<File> {
         ));
     }
     Ok(File::from(owned))
+}
+
+/// Acquire a non-blocking exclusive advisory lock (`flock(LOCK_EX | LOCK_NB)`)
+/// on `file`, retrying on `EINTR`.
+///
+/// Returns:
+/// - `Ok(true)` if the exclusive lock was acquired.
+/// - `Ok(false)` if another open file description already holds the lock (`EWOULDBLOCK`).
+/// - `Err(err)` on any other OS error (e.g. `EBADF`).
+pub fn try_lock_exclusive(file: &File) -> io::Result<bool> {
+    try_lock_exclusive_fd(file.as_raw_fd())
+}
+
+pub(crate) fn try_lock_exclusive_fd(fd: libc::c_int) -> io::Result<bool> {
+    loop {
+        // SAFETY: `flock(2)` operates on the descriptor `fd` with plain integer flags.
+        let rc = unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) };
+        if rc == 0 {
+            return Ok(true);
+        }
+        let err = io::Error::last_os_error();
+        match err.raw_os_error() {
+            Some(libc::EINTR) => {}
+            Some(libc::EWOULDBLOCK) => return Ok(false),
+            _ => return Err(err),
+        }
+    }
+}
+
+/// Open an existing directory without following a trailing symlink
+/// (`O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`).
+///
+/// Fails with `ELOOP` if `path` is a symlink and `ENOTDIR` if it is not a directory.
+pub fn open_dir_nofollow(path: impl AsRef<Path>) -> io::Result<OwnedFd> {
+    let c_path = path_to_cstring(path.as_ref())?;
+    let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    // SAFETY: `c_path` is a valid NUL-terminated path string.
+    let raw = unsafe { libc::open(c_path.as_ptr(), flags) };
+    if raw < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `raw` is a newly opened valid directory file descriptor.
+    Ok(unsafe { OwnedFd::from_raw_fd(raw) })
+}
+
+/// Open a single direct child entry `name` relative to directory descriptor `dir`
+/// with `O_NOFOLLOW | O_CLOEXEC` always enforced alongside `flags`.
+///
+/// Rejects absolute paths, path separators (`/`), `.`, `..`, empty names, and
+/// interior NULs so no intermediate symlink or directory escape is possible.
+pub fn openat_nofollow(
+    dir: impl AsFd,
+    name: impl AsRef<Path>,
+    flags: i32,
+    mode: u32,
+) -> io::Result<File> {
+    let name_path = name.as_ref();
+    let bytes = name_path.as_os_str().as_bytes();
+    if bytes.is_empty() || bytes == b"." || bytes == b".." || bytes.contains(&b'/') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "openat_nofollow requires a single filename component",
+        ));
+    }
+    let c_name = path_to_cstring(name_path)?;
+    let effective_flags = flags | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    // SAFETY: `dir` is a live open descriptor, `c_name` is a valid NUL-terminated C string.
+    let raw = unsafe {
+        libc::openat(
+            dir.as_fd().as_raw_fd(),
+            c_name.as_ptr(),
+            effective_flags,
+            mode as libc::c_uint,
+        )
+    };
+    if raw < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `raw` is a newly opened valid file descriptor.
+    let owned = unsafe { OwnedFd::from_raw_fd(raw) };
+    Ok(File::from(owned))
+}
+
+#[cfg(target_os = "linux")]
+const RESOLVE_NO_SYMLINKS: u64 = 0x04;
+
+#[cfg(target_os = "linux")]
+#[repr(C)]
+struct OpenHow {
+    flags: u64,
+    mode: u64,
+    resolve: u64,
+}
+
+/// Open `path` with `flags | O_CLOEXEC`, refusing to traverse symlinks anywhere
+/// along the path (every intermediate directory AND the final component).
+///
+/// Uses Linux `openat2(2)` with `RESOLVE_NO_SYMLINKS`, falling back to
+/// component-wise `openat(..., O_NOFOLLOW | O_CLOEXEC)` traversal if `openat2`
+/// is unavailable (`ENOSYS`) or blocked by a seccomp filter (`EPERM`).
+///
+/// Does not support `O_CREAT` / `O_TMPFILE` (no mode argument); returns
+/// `InvalidInput` if either flag is passed.
+pub fn open_no_symlinks(path: impl AsRef<Path>, flags: i32) -> io::Result<File> {
+    let path = path.as_ref();
+    let disallow_create = {
+        #[cfg(target_os = "linux")]
+        {
+            (flags & (libc::O_CREAT | libc::O_TMPFILE)) != 0
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            (flags & libc::O_CREAT) != 0
+        }
+    };
+    if disallow_create {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "open_no_symlinks does not accept O_CREAT or O_TMPFILE",
+        ));
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let c_path = path_to_cstring(path)?;
+        let eff_flags = flags | libc::O_CLOEXEC;
+        let how = OpenHow {
+            flags: u64::from(eff_flags.cast_unsigned()),
+            mode: 0,
+            resolve: RESOLVE_NO_SYMLINKS,
+        };
+        // SAFETY: `AT_FDCWD`, `c_path`, and `how` match the Linux `openat2(2)` ABI.
+        let raw = unsafe {
+            libc::syscall(
+                libc::SYS_openat2,
+                libc::AT_FDCWD,
+                c_path.as_ptr(),
+                &raw const how,
+                std::mem::size_of::<OpenHow>(),
+            )
+        };
+        if raw >= 0 {
+            let fd_num =
+                i32::try_from(raw).map_err(|_| io::Error::other("invalid fd from openat2"))?;
+            // SAFETY: `fd_num` is a newly opened valid file descriptor.
+            return Ok(File::from(unsafe { OwnedFd::from_raw_fd(fd_num) }));
+        }
+        let err = io::Error::last_os_error();
+        if !matches!(err.raw_os_error(), Some(libc::ENOSYS | libc::EPERM)) {
+            return Err(err);
+        }
+    }
+
+    open_no_symlinks_fallback(path, flags)
+}
+
+/// Component-wise `openat(..., O_NOFOLLOW | O_CLOEXEC)` traversal ensuring no
+/// intermediate directory or final component is a symlink.
+pub(crate) fn open_no_symlinks_fallback(path: &Path, flags: i32) -> io::Result<File> {
+    let raw_bytes = path.as_os_str().as_bytes();
+    if raw_bytes.is_empty() || raw_bytes.contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "empty or NUL path",
+        ));
+    }
+
+    let mut is_abs = false;
+    let mut segments: Vec<CString> = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::RootDir => is_abs = true,
+            Component::CurDir => {}
+            Component::Normal(seg) => {
+                segments.push(CString::new(seg.as_bytes()).map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL")
+                })?);
+            }
+            Component::ParentDir | Component::Prefix(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "path traversal ('..') is not allowed in open_no_symlinks",
+                ));
+            }
+        }
+    }
+
+    let anchor = if is_abs { c"/" } else { c"." };
+    // SAFETY: `anchor` is a static NUL-terminated string.
+    let root_raw = unsafe {
+        libc::open(
+            anchor.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if root_raw < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `root_raw` is a newly opened directory descriptor.
+    let mut dir_fd = unsafe { OwnedFd::from_raw_fd(root_raw) };
+
+    let Some((last, parents)) = segments.split_last() else {
+        // Path was `/` or `.` — return directory fd only for read-only opens.
+        if (flags & libc::O_ACCMODE) != libc::O_RDONLY {
+            return Err(io::Error::from_raw_os_error(libc::EISDIR));
+        }
+        return Ok(File::from(dir_fd));
+    };
+
+    for seg in parents {
+        let dir_flags = libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        // SAFETY: `dir_fd` is a valid directory fd and `seg` is a NUL-terminated component.
+        let next_raw = unsafe { libc::openat(dir_fd.as_raw_fd(), seg.as_ptr(), dir_flags, 0) };
+        if next_raw < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `next_raw` is a newly opened valid descriptor.
+        dir_fd = unsafe { OwnedFd::from_raw_fd(next_raw) };
+    }
+
+    let leaf_flags = flags | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    // SAFETY: `dir_fd` is a valid directory fd and `last` is a NUL-terminated component.
+    let leaf_raw = unsafe { libc::openat(dir_fd.as_raw_fd(), last.as_ptr(), leaf_flags, 0) };
+    if leaf_raw < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `leaf_raw` is a newly opened valid descriptor.
+    Ok(File::from(unsafe { OwnedFd::from_raw_fd(leaf_raw) }))
+}
+
+#[cfg(target_os = "linux")]
+const RENAME_NOREPLACE_FLAG: libc::c_uint = 1;
+
+/// Atomically rename `old` to `new`, failing with `AlreadyExists` (`EEXIST`)
+/// if `new` already exists (never clobbering an existing file).
+///
+/// Uses Linux `renameat2(RENAME_NOREPLACE)`, falling back to atomic
+/// `hard_link(old, new)` + `remove_file(old)` if the kernel or filesystem does
+/// not support `renameat2` (`ENOSYS` / `EINVAL` / `EOPNOTSUPP`).
+pub fn rename_noreplace(old: impl AsRef<Path>, new: impl AsRef<Path>) -> io::Result<()> {
+    let old = old.as_ref();
+    let new = new.as_ref();
+    #[cfg(target_os = "linux")]
+    {
+        let c_old = path_to_cstring(old)?;
+        let c_new = path_to_cstring(new)?;
+        // SAFETY: `AT_FDCWD`, `c_old`, `c_new`, and `RENAME_NOREPLACE_FLAG` match `renameat2(2)`.
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_renameat2,
+                libc::AT_FDCWD,
+                c_old.as_ptr(),
+                libc::AT_FDCWD,
+                c_new.as_ptr(),
+                RENAME_NOREPLACE_FLAG,
+            )
+        };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if !matches!(
+            err.raw_os_error(),
+            Some(libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP)
+        ) {
+            return Err(err);
+        }
+    }
+    rename_noreplace_link_fallback(old, new)
+}
+
+pub(crate) fn rename_noreplace_link_fallback(old: &Path, new: &Path) -> io::Result<()> {
+    std::fs::hard_link(old, new)?;
+    std::fs::remove_file(old)
+}
+
+/// Fill `buf` with cryptographically secure random bytes from the OS CSPRNG
+/// (`getrandom(2)` on Linux, retrying `EINTR` and falling back to `/dev/urandom`
+/// only on `ENOSYS`). Fails closed if OS randomness is unavailable.
+pub fn fill_random(buf: &mut [u8]) -> io::Result<()> {
+    if buf.is_empty() {
+        return Ok(());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let mut offset = 0;
+        while offset < buf.len() {
+            let chunk = &mut buf[offset..];
+            // SAFETY: `chunk` is a valid writable byte slice for `chunk.len()` bytes.
+            let rc = unsafe {
+                libc::syscall(
+                    libc::SYS_getrandom,
+                    chunk.as_mut_ptr().cast::<libc::c_void>(),
+                    chunk.len(),
+                    0u32,
+                )
+            };
+            if rc > 0 {
+                let n = usize::try_from(rc).map_err(|_| io::Error::other("getrandom overflow"))?;
+                offset += n.min(chunk.len());
+                continue;
+            }
+            if rc == 0 {
+                return Err(io::Error::other("getrandom returned 0 bytes"));
+            }
+            let err = io::Error::last_os_error();
+            match err.raw_os_error() {
+                Some(libc::EINTR) => {}
+                Some(libc::ENOSYS) => return fill_random_urandom(&mut buf[offset..]),
+                _ => return Err(err),
+            }
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        fill_random_urandom(buf)
+    }
+}
+
+pub(crate) fn fill_random_urandom(buf: &mut [u8]) -> io::Result<()> {
+    let mut f = open_no_symlinks(Path::new("/dev/urandom"), libc::O_RDONLY)?;
+    f.read_exact(buf)
 }

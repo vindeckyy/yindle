@@ -4,42 +4,63 @@
 //!   `cups-exec <sandbox-profile> <uid> <gid> <nice> <path> [argv0 args...]`
 //!
 //! Applies process hardening in order:
-//! 1. Validates CLI arguments, profile, and executable path safety.
-//! 2. `set_nice` (clamped `0..=19`) and `set_umask(0o077)`.
-//! 3. `set_rlimits` (`Rlimits::filter_default()` or profile overrides).
-//! 4. `drop_privileges` (strictly enforced when running as root; fails closed
-//!    if a non-root process requests a different uid/gid).
-//! 5. `set_no_new_privs` (`PR_SET_NO_NEW_PRIVS`).
-//! 6. Linux Landlock (`apply_landlock` for `strict`/`relaxed` profiles).
-//! 7. `execv` with sanitized environment and requested `argv0`.
+//! 1. Validates CLI arguments, profile, and clean Landlock rule paths (SBX-06).
+//! 2. Pins the target executable with `O_PATH | O_NOFOLLOW | O_CLOEXEC` and
+//!    verifies its `fstat(2)` metadata atomically (eliminating exec TOCTOU, SBX-04).
+//! 3. `set_nice` (clamped `0..=19`) and `set_umask(0o077)`.
+//! 4. `set_rlimits` (`Rlimits::filter_default()` including `RLIMIT_NPROC = 64`, SBX-07).
+//! 5. `drop_privileges` (strictly enforced when running as root; refuses `gid 0`
+//!    for non-root `uid` and resolves primary GID instead of inheriting root's
+//!    `egid 0` per SBX-03; fails closed if a non-root process requests a
+//!    different uid/gid).
+//! 6. `set_no_new_privs` (`PR_SET_NO_NEW_PRIVS`).
+//! 7. Linux Landlock filesystem + TCP network confinement (`apply_landlock_with_net`,
+//!    SBX-01, SBX-02, SBX-05, SBX-08) and seccomp-BPF socket filter for
+//!    non-network stages (`apply_network_seccomp`, SBX-01).
+//! 8. `execveat(fd, "", argv, envp, AT_EMPTY_PATH)` on the pinned descriptor
+//!    with sanitized environment and requested `argv0` (SBX-04).
 
 mod plan;
 
 use std::collections::HashMap;
 use std::io::{self, Write};
-use std::os::unix::process::CommandExt;
 use std::path::Path;
-use std::process::{Command, ExitCode};
+use std::process::ExitCode;
 
 use plan::{
-    build_plan, current_euid_egid, parse_args, scrub_exec_env, validate_program_on_disk,
+    build_plan, current_euid_egid, parse_args, scrub_exec_env, validate_program_metadata,
     SandboxPlan,
 };
-use sys::{LandlockRule, LandlockStatus, Rlimits};
+use sys::{
+    require_landlock_enforced, ExecutableFd, LandlockRule, LandlockStatus, NetworkPolicy, Rlimits,
+    SeccompStatus,
+};
 
-/// Abstraction over OS sandboxing and `exec` syscalls for deterministic testing.
+/// Abstraction over OS sandboxing and `execveat` syscalls for deterministic testing.
 trait ExecOps {
+    type TargetHandle;
+
     fn current_euid_egid(&self) -> (u32, u32);
-    fn validate_target(&self, path: &Path, eff_user: u32) -> io::Result<()>;
+    fn resolve_primary_gid(&self, uid: u32) -> Option<u32>;
+    fn open_and_validate_target(
+        &self,
+        path: &Path,
+        eff_user: u32,
+    ) -> io::Result<Self::TargetHandle>;
     fn set_nice(&mut self, nice: i32) -> io::Result<()>;
     fn set_umask(&mut self, mask: u32) -> u32;
     fn set_rlimits(&mut self, limits: &Rlimits) -> io::Result<()>;
     fn drop_privileges(&mut self, uid: u32, gid: u32) -> io::Result<()>;
     fn set_no_new_privs(&mut self) -> io::Result<()>;
-    fn apply_landlock(&mut self, rules: &[LandlockRule]) -> io::Result<LandlockStatus>;
-    fn exec_program(
+    fn apply_landlock_with_net(
         &mut self,
-        program: &Path,
+        rules: &[LandlockRule],
+        net: NetworkPolicy,
+    ) -> io::Result<LandlockStatus>;
+    fn apply_network_seccomp(&mut self) -> io::Result<SeccompStatus>;
+    fn exec_target(
+        &mut self,
+        target: Self::TargetHandle,
         argv0: &str,
         args: &[String],
         env: &HashMap<String, String>,
@@ -49,12 +70,30 @@ trait ExecOps {
 struct OsExecOps;
 
 impl ExecOps for OsExecOps {
+    type TargetHandle = ExecutableFd;
+
     fn current_euid_egid(&self) -> (u32, u32) {
         current_euid_egid()
     }
 
-    fn validate_target(&self, path: &Path, eff_user: u32) -> io::Result<()> {
-        validate_program_on_disk(path, eff_user)
+    fn resolve_primary_gid(&self, uid: u32) -> Option<u32> {
+        sys::name_of_uid(uid)
+            .and_then(|name| sys::user_primary_gid(&name))
+            .filter(|&g| g != 0)
+    }
+
+    fn open_and_validate_target(&self, path: &Path, eff_user: u32) -> io::Result<ExecutableFd> {
+        // SBX-04: Open once with `O_PATH | O_NOFOLLOW | O_CLOEXEC` and validate
+        // the `fstat` metadata from that exact descriptor (no path TOCTOU).
+        let exec_fd = sys::open_exec_nofollow(path)?;
+        validate_program_metadata(
+            exec_fd.path(),
+            exec_fd.is_file(),
+            exec_fd.mode(),
+            exec_fd.uid(),
+            eff_user,
+        )?;
+        Ok(exec_fd)
     }
 
     fn set_nice(&mut self, nice: i32) -> io::Result<()> {
@@ -77,35 +116,38 @@ impl ExecOps for OsExecOps {
         sys::set_no_new_privs()
     }
 
-    fn apply_landlock(&mut self, rules: &[LandlockRule]) -> io::Result<LandlockStatus> {
-        sys::apply_landlock(rules)
+    fn apply_landlock_with_net(
+        &mut self,
+        rules: &[LandlockRule],
+        net: NetworkPolicy,
+    ) -> io::Result<LandlockStatus> {
+        sys::apply_landlock_with_net(rules, net)
     }
 
-    fn exec_program(
+    fn apply_network_seccomp(&mut self) -> io::Result<SeccompStatus> {
+        sys::apply_network_seccomp()
+    }
+
+    fn exec_target(
         &mut self,
-        program: &Path,
+        target: ExecutableFd,
         argv0: &str,
         args: &[String],
         env: &HashMap<String, String>,
     ) -> io::Result<()> {
-        let err = Command::new(program)
-            .arg0(argv0)
-            .args(args)
-            .env_clear()
-            .envs(env)
-            .exec();
-        Err(err)
+        sys::execveat_fd(&target, argv0, args, env)
     }
 }
 
 /// Execute a validated [`SandboxPlan`] through `ops`.
-fn execute_plan<O: ExecOps>(
+fn execute_plan<O: ExecOps, W: Write>(
     plan: &SandboxPlan,
     env: &HashMap<String, String>,
     ops: &mut O,
+    err_out: &mut W,
 ) -> io::Result<()> {
     let (eff_user, eff_group) = ops.current_euid_egid();
-    ops.validate_target(&plan.program, eff_user)?;
+    let target = ops.open_and_validate_target(&plan.program, eff_user)?;
 
     match ops.set_nice(plan.nice) {
         Ok(()) => {}
@@ -119,7 +161,6 @@ fn execute_plan<O: ExecOps>(
     let mut no_new_privs_done = false;
     if eff_user == 0 {
         let drop_user = plan.uid.unwrap_or(0);
-        let drop_group = plan.gid.unwrap_or(eff_group);
         if drop_user == 0 {
             if !plan.mode.is_backend() {
                 return Err(io::Error::new(
@@ -128,6 +169,26 @@ fn execute_plan<O: ExecOps>(
                 ));
             }
         } else {
+            // SBX-03: Never allow a non-root UID to run with root GID 0 (either
+            // explicitly requested or inherited from cupsd's egid 0). Resolve the
+            // target user's primary non-zero GID when GID was omitted, else fail closed.
+            let drop_group = match plan.gid {
+                Some(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "refusing to drop non-root uid to gid 0 (root group)",
+                    ));
+                }
+                Some(g) => g,
+                None => ops.resolve_primary_gid(drop_user).ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!(
+                            "cannot resolve non-zero primary gid for uid {drop_user}; refusing to inherit gid {eff_group}"
+                        ),
+                    )
+                })?,
+            };
             ops.drop_privileges(drop_user, drop_group)?;
             no_new_privs_done = true;
         }
@@ -154,11 +215,31 @@ fn execute_plan<O: ExecOps>(
         if !no_new_privs_done {
             ops.set_no_new_privs()?;
         }
-        let _ = ops.apply_landlock(&plan.landlock_rules)?;
+        let net_policy = if plan.mode.allows_network() {
+            NetworkPolicy::AllowAll
+        } else {
+            NetworkPolicy::DenyAll
+        };
+        let status = ops.apply_landlock_with_net(&plan.landlock_rules, net_policy)?;
+        if status == LandlockStatus::Unsupported {
+            // SBX-08: Fail closed when strict enforcement is required (root or
+            // explicit `require-landlock`), and explicitly report degradation
+            // otherwise instead of silently discarding the status.
+            if plan.mode.is_strict() && (plan.require_landlock || eff_user == 0) {
+                require_landlock_enforced(status)?;
+            }
+            let _ = writeln!(
+                err_out,
+                "cups-exec: warning: Landlock LSM unavailable on this kernel; degraded to NO_NEW_PRIVS + rlimits"
+            );
+        }
+        if !plan.mode.allows_network() {
+            let _ = ops.apply_network_seccomp()?;
+        }
     }
 
     let clean_env = scrub_exec_env(env);
-    ops.exec_program(&plan.program, &plan.argv0, &plan.args, &clean_env)
+    ops.exec_target(target, &plan.argv0, &plan.args, &clean_env)
 }
 
 /// Top-level testable CLI runner returning a UNIX exit code.
@@ -175,8 +256,14 @@ fn run_with_ops<O: ExecOps, W: Write>(
             return 1;
         }
     };
-    let plan = build_plan(req, env);
-    match execute_plan(&plan, env, ops) {
+    let plan = match build_plan(req, env) {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = writeln!(err_out, "cups-exec: {e}");
+            return 1;
+        }
+    };
+    match execute_plan(&plan, env, ops, err_out) {
         Ok(()) => 0,
         Err(e) => {
             let _ = writeln!(err_out, "cups-exec: {e}");
@@ -197,8 +284,9 @@ fn main() -> ExitCode {
 mod tests {
     use super::*;
     use plan::{
-        parse_proc_status_ids, parse_profile, parse_profile_text, validate_program_metadata,
-        validate_program_path_syntax, ProfileMode, DEFAULT_UMASK,
+        parse_proc_status_ids, parse_profile, parse_profile_text, resolve_backend_device_paths,
+        validate_abs_rule_path, validate_program_metadata, validate_program_path_syntax,
+        ProfileMode, DEFAULT_UMASK,
     };
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
@@ -220,13 +308,17 @@ mod tests {
 
     struct MockExecOps {
         ids: (u32, u32),
+        resolved_primary_gid: Option<u32>,
         target_ok: bool,
         nice_err: Option<io::ErrorKind>,
         umask_set: Option<u32>,
         rlimits_set: Option<Rlimits>,
         dropped: Option<(u32, u32)>,
         nnp_called: bool,
+        landlock_status: LandlockStatus,
         landlock_rules: Option<usize>,
+        landlock_net: Option<NetworkPolicy>,
+        seccomp_called: bool,
         exec_called: Option<RecordedExec>,
     }
 
@@ -234,25 +326,34 @@ mod tests {
         fn new(uid: u32, gid: u32) -> Self {
             Self {
                 ids: (uid, gid),
+                resolved_primary_gid: None,
                 target_ok: true,
                 nice_err: None,
                 umask_set: None,
                 rlimits_set: None,
                 dropped: None,
                 nnp_called: false,
+                landlock_status: LandlockStatus::Enforced { abi: 5 },
                 landlock_rules: None,
+                landlock_net: None,
+                seccomp_called: false,
                 exec_called: None,
             }
         }
     }
 
     impl ExecOps for MockExecOps {
+        type TargetHandle = PathBuf;
+
         fn current_euid_egid(&self) -> (u32, u32) {
             self.ids
         }
-        fn validate_target(&self, _path: &Path, _eff_user: u32) -> io::Result<()> {
+        fn resolve_primary_gid(&self, _uid: u32) -> Option<u32> {
+            self.resolved_primary_gid
+        }
+        fn open_and_validate_target(&self, path: &Path, _eff_user: u32) -> io::Result<PathBuf> {
             if self.target_ok {
-                Ok(())
+                Ok(path.to_path_buf())
             } else {
                 Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
@@ -282,23 +383,27 @@ mod tests {
             self.nnp_called = true;
             Ok(())
         }
-        fn apply_landlock(&mut self, rules: &[LandlockRule]) -> io::Result<LandlockStatus> {
-            self.landlock_rules = Some(rules.len());
-            Ok(LandlockStatus::Enforced { abi: 3 })
-        }
-        fn exec_program(
+        fn apply_landlock_with_net(
             &mut self,
-            program: &Path,
+            rules: &[LandlockRule],
+            net: NetworkPolicy,
+        ) -> io::Result<LandlockStatus> {
+            self.landlock_rules = Some(rules.len());
+            self.landlock_net = Some(net);
+            Ok(self.landlock_status)
+        }
+        fn apply_network_seccomp(&mut self) -> io::Result<SeccompStatus> {
+            self.seccomp_called = true;
+            Ok(SeccompStatus::Enforced)
+        }
+        fn exec_target(
+            &mut self,
+            target: PathBuf,
             argv0: &str,
             args: &[String],
             env: &HashMap<String, String>,
         ) -> io::Result<()> {
-            self.exec_called = Some((
-                program.to_path_buf(),
-                argv0.to_string(),
-                args.to_vec(),
-                env.clone(),
-            ));
+            self.exec_called = Some((target, argv0.to_string(), args.to_vec(), env.clone()));
             Ok(())
         }
     }
@@ -310,24 +415,51 @@ mod tests {
         assert_eq!(parse_profile("off").expect("ok").mode, ProfileMode::Off);
         assert_eq!(
             parse_profile("strict").expect("ok").mode,
-            ProfileMode::Strict { is_backend: false }
+            ProfileMode::Strict {
+                is_backend: false,
+                allow_network: false
+            }
         );
         assert_eq!(
             parse_profile("strict-backend").expect("ok").mode,
-            ProfileMode::Strict { is_backend: true }
+            ProfileMode::Strict {
+                is_backend: true,
+                allow_network: false
+            }
+        );
+        assert_eq!(
+            parse_profile("strict-net-backend").expect("ok").mode,
+            ProfileMode::Strict {
+                is_backend: true,
+                allow_network: true
+            }
         );
         assert_eq!(
             parse_profile("relaxed").expect("ok").mode,
-            ProfileMode::Relaxed { is_backend: false }
+            ProfileMode::Relaxed {
+                is_backend: false,
+                allow_network: false
+            }
         );
         assert_eq!(
             parse_profile("relaxed-backend").expect("ok").mode,
-            ProfileMode::Relaxed { is_backend: true }
+            ProfileMode::Relaxed {
+                is_backend: true,
+                allow_network: false
+            }
+        );
+        assert_eq!(
+            parse_profile("relaxed-net-backend").expect("ok").mode,
+            ProfileMode::Relaxed {
+                is_backend: true,
+                allow_network: true
+            }
         );
         assert!(parse_profile("").is_err());
         assert!(parse_profile("bad\0prof").is_err());
         assert!(parse_profile("bogus").is_err());
         assert!(parse_profile("/etc/../etc/passwd").is_err());
+        assert!(parse_profile("/etc/./profile").is_err());
 
         let parsed = parse_profile_text(
             r"
@@ -335,6 +467,8 @@ mod tests {
 ; semicolon comment
 (version 1)
 mode=relaxed-backend
+allow-network=true
+require-landlock=true
 umask=0o077
 allow-read=/opt/read
 allow-write=/var/tmp/write
@@ -343,16 +477,26 @@ rlimit-cpu=60
 rlimit-as=1048576
 rlimit-fsize=2048
 rlimit-nofile=128
+rlimit-nproc=32
 rlimit-core=0
 ",
         )
         .expect("parse profile text");
-        assert_eq!(parsed.mode, ProfileMode::Relaxed { is_backend: true });
+        assert_eq!(
+            parsed.mode,
+            ProfileMode::Relaxed {
+                is_backend: true,
+                allow_network: true
+            }
+        );
+        assert!(parsed.mode.allows_network());
+        assert!(parsed.require_landlock);
         assert_eq!(parsed.umask, 0o077);
         assert_eq!(parsed.rlimits.cpu_secs, Some(60));
         assert_eq!(parsed.rlimits.address_space_bytes, Some(1_048_576));
         assert_eq!(parsed.rlimits.file_size_bytes, Some(2048));
         assert_eq!(parsed.rlimits.nofile, Some(128));
+        assert_eq!(parsed.rlimits.nproc, Some(32));
         assert_eq!(parsed.rlimits.core_bytes, Some(0));
         assert_eq!(parsed.allow_read, vec![PathBuf::from("/opt/read")]);
         assert_eq!(parsed.allow_write, vec![PathBuf::from("/var/tmp/write")]);
@@ -360,29 +504,47 @@ rlimit-core=0
 
         // Test remaining mode variants in profile files.
         assert_eq!(
-            parse_profile_text("mode=off").expect("ok").mode,
+            parse_profile_text("mode=off\nallow-network=false\n")
+                .expect("ok")
+                .mode,
             ProfileMode::Off
         );
         assert_eq!(
-            parse_profile_text("mode=strict").expect("ok").mode,
-            ProfileMode::Strict { is_backend: false }
+            parse_profile_text("mode=strict\nallow-network=no\n")
+                .expect("ok")
+                .mode,
+            ProfileMode::Strict {
+                is_backend: false,
+                allow_network: false
+            }
         );
         assert_eq!(
             parse_profile_text("mode=strict-backend").expect("ok").mode,
-            ProfileMode::Strict { is_backend: true }
+            ProfileMode::Strict {
+                is_backend: true,
+                allow_network: false
+            }
         );
         assert_eq!(
             parse_profile_text("mode=relaxed").expect("ok").mode,
-            ProfileMode::Relaxed { is_backend: false }
+            ProfileMode::Relaxed {
+                is_backend: false,
+                allow_network: false
+            }
         );
 
         for bad in [
             "no_equals_sign",
             "mode=bogus",
+            "mode=strict\nallow-network=true",
+            "allow-network=maybe",
+            "require-landlock=maybe",
             "umask=999",
             "allow-read=relative/path",
             "allow-write=/tmp/../escape",
+            "allow-read=/tmp/./curdir",
             "rlimit-cpu=abc",
+            "rlimit-nproc=abc",
             "unknown-key=1",
         ] {
             assert!(parse_profile_text(bad).is_err(), "expected err for {bad}");
@@ -393,7 +555,13 @@ rlimit-core=0
         let prof_file = dir.join("custom.sb");
         fs::write(&prof_file, "mode=strict\nallow-read=/tmp\n").expect("write");
         let loaded = parse_profile(prof_file.to_str().expect("str")).expect("load");
-        assert_eq!(loaded.mode, ProfileMode::Strict { is_backend: false });
+        assert_eq!(
+            loaded.mode,
+            ProfileMode::Strict {
+                is_backend: false,
+                allow_network: false
+            }
+        );
         let _ = fs::remove_dir_all(&dir);
 
         // CLI parse_args
@@ -504,13 +672,66 @@ rlimit-core=0
 
     #[test]
     #[allow(clippy::too_many_lines)]
-    fn path_validation_plan_and_env_scrubbing() {
+    fn path_validation_plan_narrow_dev_and_env_scrubbing() {
         assert!(validate_program_path_syntax("").is_err());
         assert!(validate_program_path_syntax("relative/bin").is_err());
         assert!(validate_program_path_syntax("/bin/bad\0x").is_err());
         assert!(validate_program_path_syntax("/bin/bad\nx").is_err());
         assert!(validate_program_path_syntax("/usr/lib/../bin/sh").is_err());
+        assert!(validate_program_path_syntax("/usr/./bin/sh").is_err());
         assert!(validate_program_path_syntax("/usr/bin/true").is_ok());
+
+        // SBX-06: validate_abs_rule_path rejects `.`, `..`, controls, relative
+        assert!(validate_abs_rule_path("/tmp/../etc").is_err());
+        assert!(validate_abs_rule_path("/tmp/./etc").is_err());
+        assert!(validate_abs_rule_path("/tmp/.").is_err());
+        assert!(validate_abs_rule_path("rel/path").is_err());
+        assert!(validate_abs_rule_path("/tmp/ok").is_ok());
+
+        // SBX-02: device URI narrowing
+        assert_eq!(
+            resolve_backend_device_paths("serial:/dev/ttyUSB0?baud=115200"),
+            vec![PathBuf::from("/dev/ttyUSB0")]
+        );
+        assert_eq!(
+            resolve_backend_device_paths("serial:///dev/ttyS1?bits=8"),
+            vec![PathBuf::from("/dev/ttyS1")]
+        );
+        assert_eq!(
+            resolve_backend_device_paths("parallel:/dev/lp0"),
+            vec![PathBuf::from("/dev/lp0")]
+        );
+        assert_eq!(
+            resolve_backend_device_paths("parallel:///dev/parport/0"),
+            vec![PathBuf::from("/dev/parport/0")]
+        );
+        assert_eq!(
+            resolve_backend_device_paths("usb:///dev/usb/lp0"),
+            vec![PathBuf::from("/dev/usb/lp0")]
+        );
+        assert_eq!(
+            resolve_backend_device_paths("usb://Acme/Laser?serial=123"),
+            vec![PathBuf::from("/dev/usb"), PathBuf::from("/dev/bus/usb")]
+        );
+        for blocked_uri in [
+            "serial:/dev/mem",
+            "serial:/dev/kmsg",
+            "serial:/dev/sda1",
+            "serial:/dev/../dev/ttyS0",
+            "parallel:/dev/port",
+            "usb:///dev/mem",
+            "usb:///dev/ttyS0",
+            "ipp://printer.local/ipp/print",
+            "file:///dev/null",
+            "serial:/dev/ttyS0\n",
+            "no-scheme",
+        ] {
+            assert_eq!(
+                resolve_backend_device_paths(blocked_uri),
+                Vec::<PathBuf>::new(),
+                "expected no /dev rule for {blocked_uri}"
+            );
+        }
 
         let p = Path::new("/usr/lib/cups/filter/f1");
         assert!(validate_program_metadata(p, true, 0o755, 0, 0).is_ok());
@@ -523,16 +744,17 @@ rlimit-core=0
         assert!(validate_program_metadata(p, true, 0o755, 0, 1000).is_ok());
         assert!(validate_program_metadata(p, true, 0o755, 2000, 1000).is_err());
 
-        // On-disk validation (symlink rejected, regular exec accepted)
+        // SBX-04: live OsExecOps open_and_validate_target rejects symlink atomically
         let dir = temp_dir("disk");
         let bin = dir.join("tool");
         fs::write(&bin, "#!/bin/sh\nexit 0\n").expect("write");
         fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).expect("chmod");
-        let (euid, _) = current_euid_egid();
-        assert!(validate_program_on_disk(&bin, euid).is_ok());
+        let os_ops = OsExecOps;
+        let (euid, _) = os_ops.current_euid_egid();
+        assert!(os_ops.open_and_validate_target(&bin, euid).is_ok());
         let link = dir.join("sym");
         std::os::unix::fs::symlink(&bin, &link).expect("symlink");
-        assert!(validate_program_on_disk(&link, euid).is_err());
+        assert!(os_ops.open_and_validate_target(&link, euid).is_err());
         let _ = fs::remove_dir_all(&dir);
 
         assert_eq!(
@@ -549,6 +771,7 @@ rlimit-core=0
         env.insert("CUPS_CACHEDIR".into(), "/var/cache/cups".into());
         env.insert("TMPDIR".into(), "/var/spool/cups/tmp".into());
         env.insert("PPD".into(), "/etc/cups/ppd/q.ppd".into());
+        env.insert("DEVICE_URI".into(), "serial:/dev/ttyUSB0?baud=9600".into());
         env.insert("LD_PRELOAD".into(), "/evil.so".into());
         env.insert("DYLD_INSERT_LIBRARIES".into(), "/evil.dylib".into());
         env.insert("BASH_ENV".into(), "/evil.sh".into());
@@ -556,7 +779,6 @@ rlimit-core=0
         env.insert("PS4".into(), "$(id)".into());
         env.insert("PYTHONHOME".into(), "/tmp/py".into());
         env.insert("MALLOC_TRACE".into(), "/tmp/trace".into());
-        // Multi-byte UTF-8 keys crossing byte index 3 and 5 must never panic!
         env.insert("abé".into(), "utf8-ok-1".into());
         env.insert("éx".into(), "utf8-ok-2".into());
         env.insert("abcdé".into(), "utf8-ok-3".into());
@@ -582,7 +804,7 @@ rlimit-core=0
             "7",
             "7",
             "0",
-            "/usr/lib/cups/backend/ipp",
+            "/usr/lib/cups/backend/serial",
             "q",
             "1",
             "u",
@@ -592,15 +814,101 @@ rlimit-core=0
             "/var/spool/cups/d00001-001",
         ]))
         .expect("req");
-        let plan_b = build_plan(req_strict, &env);
-        assert!(plan_b
+        let plan_b = build_plan(req_strict, &env).expect("build plan");
+        // SBX-02: NEVER blanket `/dev`; ONLY narrow `/dev/ttyUSB0`.
+        assert!(!plan_b
             .landlock_rules
             .iter()
             .any(|r| r.path == Path::new("/dev")));
         assert!(plan_b
             .landlock_rules
             .iter()
+            .any(|r| r.path == Path::new("/dev/ttyUSB0")));
+        // SBX-05: NEVER blanket `/etc/cups`; ONLY `/etc/cups/ppd` & `/etc/cups/interfaces`.
+        assert!(!plan_b
+            .landlock_rules
+            .iter()
+            .any(|r| r.path == Path::new("/etc/cups")));
+        assert!(plan_b
+            .landlock_rules
+            .iter()
+            .any(|r| r.path == Path::new("/etc/cups/ppd")));
+        assert!(plan_b
+            .landlock_rules
+            .iter()
             .any(|r| r.path == Path::new("/var/spool/cups/d00001-001")));
+        // SBX-07: RLIMIT_NPROC default is set.
+        assert_eq!(plan_b.rlimits.nproc, Some(64));
+
+        // SBX-02: USB logical URI grants `/dev/usb` & `/dev/bus/usb` with READ_DIR, not `/dev`.
+        let mut usb_env = env.clone();
+        usb_env.insert("DEVICE_URI".into(), "usb://HP/LaserJet?serial=ABC".into());
+        let req_usb = parse_args(&argv_vec(&[
+            "cups-exec",
+            "strict-backend",
+            "7",
+            "7",
+            "0",
+            "/usr/lib/cups/backend/usb",
+        ]))
+        .expect("req usb");
+        let plan_usb = build_plan(req_usb, &usb_env).expect("plan usb");
+        assert!(!plan_usb
+            .landlock_rules
+            .iter()
+            .any(|r| r.path == Path::new("/dev")));
+        assert!(plan_usb
+            .landlock_rules
+            .iter()
+            .any(|r| r.path == Path::new("/dev/usb")));
+        assert!(plan_usb
+            .landlock_rules
+            .iter()
+            .any(|r| r.path == Path::new("/dev/bus/usb")));
+
+        // SBX-06: `TMPDIR=/tmp/../etc` or `CUPS_CACHEDIR=/var/./cache` MUST be rejected!
+        for (bad_key, bad_val) in [
+            ("TMPDIR", "/tmp/../etc"),
+            ("TMPDIR", "/tmp/./etc"),
+            ("CUPS_CACHEDIR", "/var/cache/../etc"),
+            ("CUPS_SERVERBIN", "/usr/lib/./cups"),
+            ("PPD", "/etc/cups/ppd/../printers.conf"),
+        ] {
+            let mut bad_env = env.clone();
+            bad_env.insert(bad_key.into(), bad_val.into());
+            let r = parse_args(&argv_vec(&[
+                "cups-exec",
+                "strict",
+                "-",
+                "-",
+                "0",
+                "/usr/lib/cups/filter/f1",
+            ]))
+            .expect("parse");
+            assert!(
+                build_plan(r, &bad_env).is_err(),
+                "expected build_plan to reject {bad_key}={bad_val}"
+            );
+        }
+
+        // SBX-06: spool arg with `..` rejected
+        let r_bad_spool = parse_args(&argv_vec(&[
+            "cups-exec",
+            "strict",
+            "-",
+            "-",
+            "0",
+            "/usr/lib/cups/filter/f1",
+            "q",
+            "1",
+            "u",
+            "t",
+            "1",
+            "",
+            "/var/spool/cups/../etc/shadow",
+        ]))
+        .expect("parse");
+        assert!(build_plan(r_bad_spool, &env).is_err());
 
         let req_off = parse_args(&argv_vec(&[
             "cups-exec",
@@ -611,7 +919,10 @@ rlimit-core=0
             "/usr/lib/cups/filter/f1",
         ]))
         .expect("off");
-        assert_eq!(build_plan(req_off, &env).landlock_rules, Vec::new());
+        assert_eq!(
+            build_plan(req_off, &env).expect("off plan").landlock_rules,
+            Vec::new()
+        );
 
         let mut req_rel = parse_args(&argv_vec(&[
             "cups-exec",
@@ -625,11 +936,20 @@ rlimit-core=0
         req_rel.profile.allow_read.push(PathBuf::from("/opt/r"));
         req_rel.profile.allow_write.push(PathBuf::from("/opt/w"));
         req_rel.profile.allow_exec.push(PathBuf::from("/opt/e"));
-        let plan_r = build_plan(req_rel, &env);
-        assert!(plan_r
+        let plan_r = build_plan(req_rel, &env).expect("rel plan");
+        // SBX-05: relaxed no longer grants blanket `/etc` or `/var/lib`.
+        assert!(!plan_r
             .landlock_rules
             .iter()
             .any(|r| r.path == Path::new("/etc")));
+        assert!(!plan_r
+            .landlock_rules
+            .iter()
+            .any(|r| r.path == Path::new("/var/lib")));
+        assert!(plan_r
+            .landlock_rules
+            .iter()
+            .any(|r| r.path == Path::new("/etc/ghostscript")));
         assert!(plan_r
             .landlock_rules
             .iter()
@@ -646,7 +966,7 @@ rlimit-core=0
 
     #[test]
     #[allow(clippy::too_many_lines)]
-    fn execute_plan_all_privilege_and_error_paths() {
+    fn execute_plan_all_privilege_network_and_error_paths() {
         let env = HashMap::from([
             ("PRINTER".to_string(), "p1".to_string()),
             ("LD_PRELOAD".to_string(), "/evil.so".to_string()),
@@ -654,7 +974,7 @@ rlimit-core=0
         let argv = |xs: &[&str]| xs.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
         let mut err = Vec::new();
 
-        // 1. Root drops privileges to 7:7 for strict filter.
+        // 1. Root drops privileges to 7:7 for strict filter; network denied (Landlock + seccomp).
         let mut ops_root = MockExecOps::new(0, 0);
         assert_eq!(
             run_with_ops(
@@ -678,12 +998,35 @@ rlimit-core=0
         assert_eq!(ops_root.dropped, Some((7, 7)));
         assert!(!ops_root.nnp_called); // already done by drop_privileges
         assert!(ops_root.landlock_rules.is_some());
+        assert_eq!(ops_root.landlock_net, Some(NetworkPolicy::DenyAll));
+        assert!(ops_root.seccomp_called);
         let (prog, argv0, child_args, child_env) = ops_root.exec_called.expect("exec");
         assert_eq!(prog, PathBuf::from("/usr/lib/cups/filter/f"));
         assert_eq!(argv0, "p1");
         assert_eq!(child_args, vec!["a"]);
         assert!(!child_env.contains_key("LD_PRELOAD"));
         assert_eq!(child_env.get("PRINTER").map(String::as_str), Some("p1"));
+
+        // 1b. SBX-01: `strict-net-backend` explicitly opts into NetworkPolicy::AllowAll and skips net seccomp.
+        let mut ops_net = MockExecOps::new(0, 0);
+        assert_eq!(
+            run_with_ops(
+                &argv(&[
+                    "cups-exec",
+                    "strict-net-backend",
+                    "7",
+                    "7",
+                    "0",
+                    "/usr/lib/cups/backend/ipp",
+                ]),
+                &env,
+                &mut ops_net,
+                &mut err,
+            ),
+            0
+        );
+        assert_eq!(ops_net.landlock_net, Some(NetworkPolicy::AllowAll));
+        assert!(!ops_net.seccomp_called);
 
         // 2. Root refuses to run a filter as uid 0.
         let mut ops_root_filter0 = MockExecOps::new(0, 0);
@@ -706,7 +1049,69 @@ rlimit-core=0
         );
         assert!(String::from_utf8_lossy(&err).contains("uid 0"));
 
-        // 3. Root permits strict-backend as uid 0 (for root-owned device backends) with NNP + Landlock.
+        // 2b. SBX-03: Root refuses non-root uid with explicit gid 0 OR missing gid without non-zero primary gid.
+        let mut ops_gid0 = MockExecOps::new(0, 0);
+        err.clear();
+        assert_eq!(
+            run_with_ops(
+                &argv(&[
+                    "cups-exec",
+                    "strict",
+                    "65534",
+                    "0",
+                    "0",
+                    "/usr/lib/cups/filter/f"
+                ]),
+                &env,
+                &mut ops_gid0,
+                &mut err,
+            ),
+            1
+        );
+        assert!(String::from_utf8_lossy(&err).contains("gid 0"));
+
+        let mut ops_nogid = MockExecOps::new(0, 0);
+        err.clear();
+        assert_eq!(
+            run_with_ops(
+                &argv(&[
+                    "cups-exec",
+                    "strict",
+                    "65534",
+                    "-",
+                    "0",
+                    "/usr/lib/cups/filter/f"
+                ]),
+                &env,
+                &mut ops_nogid,
+                &mut err,
+            ),
+            1
+        );
+        assert!(String::from_utf8_lossy(&err).contains("primary gid"));
+
+        // 2c. SBX-03: When gid is `-` and primary gid resolves non-zero, uses resolved primary gid.
+        let mut ops_resolved_gid = MockExecOps::new(0, 0);
+        ops_resolved_gid.resolved_primary_gid = Some(631);
+        assert_eq!(
+            run_with_ops(
+                &argv(&[
+                    "cups-exec",
+                    "strict",
+                    "631",
+                    "-",
+                    "0",
+                    "/usr/lib/cups/filter/f"
+                ]),
+                &env,
+                &mut ops_resolved_gid,
+                &mut err,
+            ),
+            0
+        );
+        assert_eq!(ops_resolved_gid.dropped, Some((631, 631)));
+
+        // 3. Root permits strict-backend as uid 0 (for root-owned device backends) with NNP + Landlock + seccomp.
         let mut ops_root_backend0 = MockExecOps::new(0, 0);
         assert_eq!(
             run_with_ops(
@@ -726,6 +1131,72 @@ rlimit-core=0
         );
         assert!(ops_root_backend0.nnp_called);
         assert!(ops_root_backend0.landlock_rules.is_some());
+        assert_eq!(ops_root_backend0.landlock_net, Some(NetworkPolicy::DenyAll));
+        assert!(ops_root_backend0.seccomp_called);
+
+        // 3b. SBX-08: Landlock unsupported fails closed under root strict OR YINDLE_REQUIRE_LANDLOCK=1,
+        //     and reports explicit warning when unprivileged non-strict/best-effort.
+        let mut ops_root_no_ll = MockExecOps::new(0, 0);
+        ops_root_no_ll.landlock_status = LandlockStatus::Unsupported;
+        err.clear();
+        assert_eq!(
+            run_with_ops(
+                &argv(&[
+                    "cups-exec",
+                    "strict",
+                    "7",
+                    "7",
+                    "0",
+                    "/usr/lib/cups/filter/f"
+                ]),
+                &env,
+                &mut ops_root_no_ll,
+                &mut err,
+            ),
+            1
+        );
+        assert!(String::from_utf8_lossy(&err).contains("Landlock"));
+
+        let mut ops_user_no_ll = MockExecOps::new(1000, 1000);
+        ops_user_no_ll.landlock_status = LandlockStatus::Unsupported;
+        err.clear();
+        assert_eq!(
+            run_with_ops(
+                &argv(&[
+                    "cups-exec",
+                    "strict",
+                    "1000",
+                    "1000",
+                    "0",
+                    "/usr/lib/cups/filter/f"
+                ]),
+                &env,
+                &mut ops_user_no_ll,
+                &mut err,
+            ),
+            0
+        );
+        assert!(String::from_utf8_lossy(&err).contains("warning: Landlock LSM unavailable"));
+
+        let mut req_ll_env = env.clone();
+        req_ll_env.insert("YINDLE_REQUIRE_LANDLOCK".into(), "1".into());
+        err.clear();
+        assert_eq!(
+            run_with_ops(
+                &argv(&[
+                    "cups-exec",
+                    "strict",
+                    "1000",
+                    "1000",
+                    "0",
+                    "/usr/lib/cups/filter/f"
+                ]),
+                &req_ll_env,
+                &mut ops_user_no_ll,
+                &mut err,
+            ),
+            1
+        );
 
         // 4. Unprivileged rejects different uid or different gid.
         let mut ops_u = MockExecOps::new(1000, 1000);
@@ -801,7 +1272,7 @@ rlimit-core=0
             1
         );
 
-        // 7. Off mode skips NNP and Landlock.
+        // 7. Off mode skips NNP, Landlock, and seccomp.
         let mut ops_off = MockExecOps::new(1000, 1000);
         assert_eq!(
             run_with_ops(
@@ -814,8 +1285,9 @@ rlimit-core=0
         );
         assert!(!ops_off.nnp_called);
         assert!(ops_off.landlock_rules.is_none());
+        assert!(!ops_off.seccomp_called);
 
-        // 8. Target validation failure & arg parse failure return 1.
+        // 8. Target validation failure, plan error, & arg parse failure return 1.
         let mut ops_bad = MockExecOps::new(1000, 1000);
         ops_bad.target_ok = false;
         assert_eq!(
@@ -829,6 +1301,24 @@ rlimit-core=0
                     "/usr/lib/cups/filter/f"
                 ]),
                 &env,
+                &mut ops_bad,
+                &mut err,
+            ),
+            1
+        );
+        let mut bad_tmp_env = env.clone();
+        bad_tmp_env.insert("TMPDIR".into(), "/tmp/../etc".into());
+        assert_eq!(
+            run_with_ops(
+                &argv(&[
+                    "cups-exec",
+                    "strict",
+                    "-",
+                    "-",
+                    "0",
+                    "/usr/lib/cups/filter/f"
+                ]),
+                &bad_tmp_env,
                 &mut ops_bad,
                 &mut err,
             ),

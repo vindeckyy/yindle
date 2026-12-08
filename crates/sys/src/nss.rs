@@ -1,10 +1,13 @@
 //! Reentrant NSS lookups (`getgrnam_r`, `getpwnam_r`, `getpwuid_r`,
-//! `getgrgid_r`, `getgrouplist`) and hardened shadow password verification
-//! (`getspnam_r` + dynamically resolved `crypt_r`).
+//! `getgrgid_r`, `getgrouplist`), UID-consistent identity resolution, and
+//! hardened shadow password verification (`getspnam_r` + dynamically resolved
+//! `crypt_r`).
 
 use std::ffi::{CStr, CString};
 use std::io;
+use std::ops::Deref;
 use std::ptr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -15,10 +18,77 @@ const MAX_BUF_LEN: usize = 4 * 1024 * 1024;
 /// Size of our heap-allocated `crypt_data` workspace in `u64` words (256 KiB).
 /// Comfortably exceeds glibc (~131 KiB), libxcrypt (32 KiB), and musl (260 B).
 const CRYPT_DATA_WORDS: usize = 32_768;
+/// Maximum permitted username / group name length (NSS-02 / PAM-USER-01).
+pub const MAX_USERNAME_LEN: usize = 256;
+/// Earliest plausible UTC day number since 1970-01-01 (2000-01-01 = day 10,957).
+/// Clocks before this (including pre-epoch or 1970 RTC-loss) fail closed on
+/// shadow expiry checks (NSS-05).
+const MIN_SANE_EPOCH_DAYS: i64 = 10_957;
 
 /// Fallback SHA-512 crypt setting used when `crypt_gensalt_rn` is unavailable
 /// or rejects all host-configured prefixes.
 const DUMMY_SHADOW_HASH: &CStr = c"$6$yindledummy00001$5nQ8xK2vR9mL4pW7jT1yC6bH3fD0sA8eG2kN5uV9wX1zM4qP7rS0tB3vY6nJ8cL2mK5pQ8rT1wX4yZ7aB0cD1eF/";
+
+/// Validate a username before passing it to NSS (`getpwnam_r`/`getspnam_r`) or
+/// PAM (`pam_start`) (NSS-02 / PAM-USER-01).
+///
+/// Rules:
+/// - Non-empty and at most [`MAX_USERNAME_LEN`] (256) bytes.
+/// - Only ASCII `[A-Za-z0-9._-]` characters (rejects all C0/C1 control chars
+///   including CR, LF, NUL, DEL, whitespace, `:`, `/`, `+`, etc.).
+/// - Must not start with `+` or `-` (prevents `nss_compat` NIS include tokens
+///   and CLI option confusion).
+#[must_use]
+pub fn is_valid_username(user: &str) -> bool {
+    let bytes = user.as_bytes();
+    if bytes.is_empty() || bytes.len() > MAX_USERNAME_LEN {
+        return false;
+    }
+    if matches!(bytes[0], b'+' | b'-') {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// Validate a group name before calling `getgrnam_r`: non-empty, <= 256 bytes,
+/// no leading `+`/`-`, and no C0/C1 control characters (including CR/LF/NUL).
+fn is_valid_group_name(name: &str) -> bool {
+    if name.is_empty() || name.len() > MAX_USERNAME_LEN {
+        return false;
+    }
+    if name.starts_with('+') || name.starts_with('-') {
+        return false;
+    }
+    !name.chars().any(char::is_control)
+}
+
+/// Clear thread-local `errno` immediately before invoking a reentrant `*_r`
+/// NSS call so [`is_erange`] never observes a stale `ERANGE` (NSS-06).
+pub(crate) fn clear_errno() {
+    #[cfg(target_os = "linux")]
+    // SAFETY: `__errno_location` returns a valid thread-local pointer to `errno`
+    // on both glibc and musl Linux targets.
+    unsafe {
+        *libc::__errno_location() = 0;
+    }
+    #[cfg(any(target_os = "macos", target_os = "freebsd"))]
+    // SAFETY: `__error` returns a valid thread-local pointer to `errno`.
+    unsafe {
+        *libc::__error() = 0;
+    }
+}
+
+/// Verify that an NSS-returned C string pointer is non-null and matches
+/// `expected` byte-for-byte (NSS-03).
+pub(crate) unsafe fn nss_name_matches(expected: &CStr, returned: *const libc::c_char) -> bool {
+    if returned.is_null() {
+        return false;
+    }
+    // SAFETY: caller guarantees `returned` is a valid NUL-terminated string when non-null.
+    unsafe { CStr::from_ptr(returned) }.to_bytes() == expected.to_bytes()
+}
 
 /// Function signature of `crypt_r(3)`.
 type CryptRFn = unsafe extern "C" fn(
@@ -44,11 +114,21 @@ pub(crate) type CryptGensaltRnFn = unsafe extern "C" fn(
 static CRYPT_R_SYM: OnceLock<CryptRFn> = OnceLock::new();
 static CRYPT_R_LOCK: Mutex<()> = Mutex::new(());
 
-/// Resolve `sym_name` by probing each library in `candidates` via `dlopen`,
-/// then falling back to `RTLD_DEFAULT` (covers musl / static / preloaded libc).
+/// Versioned libcrypt shared-object candidates only (NSS-07: never probe
+/// unversioned `libcrypt.so`).
+const VERSIONED_LIBCRYPT: &[&CStr] = &[c"libcrypt.so.2", c"libcrypt.so.1"];
+
+/// On musl, `crypt_r` lives inside libc itself with no standalone `libcrypt.so.*`.
+/// On glibc, reject ambient `RTLD_DEFAULT` and load only versioned `libcrypt.so.*`.
+const ALLOW_RTLD_DEFAULT_LIBCRYPT: bool = cfg!(target_env = "musl");
+
+/// Resolve `sym_name` by probing each versioned library in `candidates` via
+/// `dlopen`. Falls back to `RTLD_DEFAULT` only when `allow_default_fallback` is
+/// explicitly `true` (e.g., musl where `crypt_r` is built into libc).
 pub(crate) fn resolve_sym_dynamic(
     candidates: &[&CStr],
     sym_name: &CStr,
+    allow_default_fallback: bool,
 ) -> Option<*mut libc::c_void> {
     for lib in candidates {
         // SAFETY: `lib` and `sym_name` are valid NUL-terminated C strings.
@@ -67,7 +147,11 @@ pub(crate) fn resolve_sym_dynamic(
         }
     }
 
-    // Fallback for musl / static libc / preloaded environments.
+    if !allow_default_fallback {
+        return None;
+    }
+
+    // Fallback for musl / static libc where the symbol lives in libc itself.
     // SAFETY: `RTLD_DEFAULT` and `sym_name` are valid arguments to `dlsym`.
     let ptr = unsafe { libc::dlsym(libc::RTLD_DEFAULT, sym_name.as_ptr()) };
     if ptr.is_null() {
@@ -78,10 +162,9 @@ pub(crate) fn resolve_sym_dynamic(
 }
 
 /// Resolve `crypt_r` dynamically at runtime without linking a hardcoded soname.
-/// Search order: `libcrypt.so.2` -> `libcrypt.so.1` -> `libcrypt.so` -> `RTLD_DEFAULT`.
+/// Search order: `libcrypt.so.2` -> `libcrypt.so.1` (plus `RTLD_DEFAULT` on musl).
 /// Only successful resolutions are cached so transient `dlopen` errors recover.
 pub(crate) fn resolve_crypt_r() -> Option<CryptRFn> {
-    const CANDIDATES: &[&CStr] = &[c"libcrypt.so.2", c"libcrypt.so.1", c"libcrypt.so"];
     if let Some(&f) = CRYPT_R_SYM.get() {
         return Some(f);
     }
@@ -91,7 +174,7 @@ pub(crate) fn resolve_crypt_r() -> Option<CryptRFn> {
     if let Some(&f) = CRYPT_R_SYM.get() {
         return Some(f);
     }
-    let ptr = resolve_sym_dynamic(CANDIDATES, c"crypt_r")?;
+    let ptr = resolve_sym_dynamic(VERSIONED_LIBCRYPT, c"crypt_r", ALLOW_RTLD_DEFAULT_LIBCRYPT)?;
     // SAFETY: `crypt_r` matches the C ABI signature `CryptRFn`.
     let f = unsafe { std::mem::transmute::<*mut libc::c_void, CryptRFn>(ptr) };
     let _ = CRYPT_R_SYM.set(f);
@@ -100,8 +183,11 @@ pub(crate) fn resolve_crypt_r() -> Option<CryptRFn> {
 
 #[cfg(target_os = "linux")]
 pub(crate) fn resolve_crypt_gensalt_rn() -> Option<CryptGensaltRnFn> {
-    const CANDIDATES: &[&CStr] = &[c"libcrypt.so.2", c"libcrypt.so.1", c"libcrypt.so"];
-    let ptr = resolve_sym_dynamic(CANDIDATES, c"crypt_gensalt_rn")?;
+    let ptr = resolve_sym_dynamic(
+        VERSIONED_LIBCRYPT,
+        c"crypt_gensalt_rn",
+        ALLOW_RTLD_DEFAULT_LIBCRYPT,
+    )?;
     // SAFETY: `crypt_gensalt_rn` matches the C ABI signature `CryptGensaltRnFn`.
     Some(unsafe { std::mem::transmute::<*mut libc::c_void, CryptGensaltRnFn>(ptr) })
 }
@@ -114,7 +200,27 @@ pub(crate) fn zeroize_bytes(buf: &mut [u8]) {
             ptr::write_volatile(b, 0);
         }
     }
-    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    std::sync::atomic::compiler_fence(Ordering::SeqCst);
+}
+
+/// Zeroize a `Vec<u8>` including all spare capacity (`0..capacity`) without
+/// reallocating (CS-08).
+pub(crate) fn zeroize_vec(buf: &mut Vec<u8>) {
+    let cap = buf.capacity();
+    if cap > 0 {
+        // Resize up to existing capacity (never reallocates) so spare tail bytes
+        // are also scrubbed with volatile zero writes.
+        buf.resize(cap, 0);
+        zeroize_bytes(buf.as_mut_slice());
+    }
+    buf.clear();
+}
+
+/// Zeroize a `String`'s entire backing allocation (including spare capacity)
+/// without reallocating (CS-08).
+pub(crate) fn zeroize_string(s: &mut String) {
+    let mut bytes = std::mem::take(s).into_bytes();
+    zeroize_vec(&mut bytes);
 }
 
 /// Zeroize a `u64` slice using volatile writes.
@@ -125,11 +231,35 @@ fn zeroize_words(buf: &mut [u64]) {
             ptr::write_volatile(w, 0);
         }
     }
-    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    std::sync::atomic::compiler_fence(Ordering::SeqCst);
 }
 
-/// Owned C string whose heap allocation is scrubbed with volatile zero writes
-/// before deallocation.
+/// Owned string whose entire heap buffer (including spare capacity) is scrubbed
+/// with volatile zero writes on drop (CS-08).
+pub(crate) struct ZeroizingString(String);
+
+impl ZeroizingString {
+    pub(crate) fn new(s: String) -> Self {
+        Self(s)
+    }
+}
+
+impl Deref for ZeroizingString {
+    type Target = str;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Drop for ZeroizingString {
+    fn drop(&mut self) {
+        zeroize_string(&mut self.0);
+    }
+}
+
+/// Owned C string whose heap allocation (including spare capacity) is scrubbed
+/// with volatile zero writes before deallocation.
 pub(crate) struct ZeroizingCString(pub(crate) Option<CString>);
 
 impl ZeroizingCString {
@@ -146,7 +276,10 @@ impl ZeroizingCString {
         match self.0.take() {
             Some(c) => {
                 let mut bytes = c.into_bytes_with_nul();
-                zeroize_bytes(&mut bytes);
+                let len = bytes.len();
+                zeroize_vec(&mut bytes);
+                // Re-expose zeroed length for test assertion without reallocating.
+                bytes.resize(len, 0);
                 bytes
             }
             None => Vec::new(),
@@ -158,7 +291,7 @@ impl Drop for ZeroizingCString {
     fn drop(&mut self) {
         if let Some(c) = self.0.take() {
             let mut bytes = c.into_bytes_with_nul();
-            zeroize_bytes(&mut bytes);
+            zeroize_vec(&mut bytes);
         }
     }
 }
@@ -187,10 +320,10 @@ pub fn crypt_r_hash(password: &str, setting: &str) -> Option<String> {
     let crypt_fn = resolve_crypt_r()?;
     let c_pass = ZeroizingCString::new(password)?;
     let c_salt = ZeroizingCString::new(setting)?;
-    crypt_r_cstr(crypt_fn, c_pass.as_c_str(), c_salt.as_c_str())
+    crypt_r_cstr(crypt_fn, c_pass.as_c_str(), c_salt.as_c_str()).map(|z| z.to_owned())
 }
 
-fn crypt_r_cstr(crypt_fn: CryptRFn, c_pass: &CStr, c_salt: &CStr) -> Option<String> {
+fn crypt_r_cstr(crypt_fn: CryptRFn, c_pass: &CStr, c_salt: &CStr) -> Option<ZeroizingString> {
     // Heap-allocate zeroed, 8-byte aligned storage for `struct crypt_data`
     // (`initialized == 0` in all implementations).
     let mut data: Vec<u64> = vec![0u64; CRYPT_DATA_WORDS];
@@ -206,12 +339,13 @@ fn crypt_r_cstr(crypt_fn: CryptRFn, c_pass: &CStr, c_salt: &CStr) -> Option<Stri
         if ptr.is_null() {
             None
         } else {
-            let s = CStr::from_ptr(ptr).to_string_lossy().into_owned();
+            let mut s = CStr::from_ptr(ptr).to_string_lossy().into_owned();
             // libxcrypt returns "*0" or "*1" on malformed salt rather than NULL.
             if s.is_empty() || s.starts_with('*') {
+                zeroize_string(&mut s);
                 None
             } else {
-                Some(s)
+                Some(ZeroizingString::new(s))
             }
         }
     };
@@ -220,7 +354,7 @@ fn crypt_r_cstr(crypt_fn: CryptRFn, c_pass: &CStr, c_salt: &CStr) -> Option<Stri
 }
 
 /// Check if an error code / `errno` indicates `ERANGE`.
-fn is_erange(rc: libc::c_int) -> bool {
+pub(crate) fn is_erange(rc: libc::c_int) -> bool {
     rc == libc::ERANGE
         || (rc != 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ERANGE))
 }
@@ -228,13 +362,16 @@ fn is_erange(rc: libc::c_int) -> bool {
 /// Look up a group id by name using reentrant `getgrnam_r` with dynamic
 /// `ERANGE` buffer growth.
 ///
-/// Returns `None` if the group does not exist or lookup fails.
+/// Returns `None` if the group does not exist, fails validation, or lookup fails.
 #[must_use]
 pub fn gid_of(name: &str) -> Option<u32> {
     gid_of_with_buf(name, INITIAL_BUF_LEN)
 }
 
 pub(crate) fn gid_of_with_buf(name: &str, initial_buf_len: usize) -> Option<u32> {
+    if !is_valid_group_name(name) {
+        return None;
+    }
     let c = CString::new(name).ok()?;
     let mut buf_len = initial_buf_len.max(1);
     loop {
@@ -242,6 +379,7 @@ pub(crate) fn gid_of_with_buf(name: &str, initial_buf_len: usize) -> Option<u32>
         // SAFETY: `libc::group` is a plain C POD struct.
         let mut grp: libc::group = unsafe { std::mem::zeroed() };
         let mut result: *mut libc::group = ptr::null_mut();
+        clear_errno();
         // SAFETY: `c` is a valid C string; `grp`, `buf`, and `result` are valid
         // caller-owned out-parameters for `getgrnam_r`.
         let rc = unsafe {
@@ -254,11 +392,14 @@ pub(crate) fn gid_of_with_buf(name: &str, initial_buf_len: usize) -> Option<u32>
             )
         };
         if rc == 0 {
-            return if result.is_null() {
-                None
-            } else {
-                Some(grp.gr_gid)
-            };
+            if result.is_null() {
+                return None;
+            }
+            // SAFETY: `getgrnam_r` succeeded with non-null `result`.
+            if !unsafe { nss_name_matches(&c, grp.gr_name) } {
+                return None;
+            }
+            return Some(grp.gr_gid);
         }
         if is_erange(rc) && buf_len < MAX_BUF_LEN {
             buf_len = (buf_len.saturating_mul(2)).min(MAX_BUF_LEN);
@@ -282,6 +423,7 @@ pub(crate) fn group_name_of_gid_with_buf(gid: u32, initial_buf_len: usize) -> Op
         // SAFETY: `libc::group` is a plain C POD struct.
         let mut grp: libc::group = unsafe { std::mem::zeroed() };
         let mut result: *mut libc::group = ptr::null_mut();
+        clear_errno();
         // SAFETY: `grp`, `buf`, and `result` are valid caller-owned buffers for `getgrgid_r`.
         let rc = unsafe {
             libc::getgrgid_r(
@@ -293,7 +435,7 @@ pub(crate) fn group_name_of_gid_with_buf(gid: u32, initial_buf_len: usize) -> Op
             )
         };
         if rc == 0 {
-            if result.is_null() || grp.gr_name.is_null() {
+            if result.is_null() || grp.gr_name.is_null() || grp.gr_gid != gid {
                 return None;
             }
             // SAFETY: `getgrgid_r` succeeded with non-null `result`, so `grp.gr_name`
@@ -308,8 +450,12 @@ pub(crate) fn group_name_of_gid_with_buf(gid: u32, initial_buf_len: usize) -> Op
     }
 }
 
-/// Look up `(uid, gid)` for a username using reentrant `getpwnam_r`.
+/// Look up `(uid, gid)` for a username using reentrant `getpwnam_r`,
+/// verifying username syntax (NSS-02) and returned `pw_name` match (NSS-03).
 pub(crate) fn passwd_ids_of_with_buf(name: &str, initial_buf_len: usize) -> Option<(u32, u32)> {
+    if !is_valid_username(name) {
+        return None;
+    }
     let c = CString::new(name).ok()?;
     let mut buf_len = initial_buf_len.max(1);
     loop {
@@ -317,6 +463,7 @@ pub(crate) fn passwd_ids_of_with_buf(name: &str, initial_buf_len: usize) -> Opti
         // SAFETY: `libc::passwd` is a plain C POD struct.
         let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
         let mut result: *mut libc::passwd = ptr::null_mut();
+        clear_errno();
         // SAFETY: `c` is a valid C string; `pwd`, `buf`, and `result` are valid
         // caller-owned out-parameters for `getpwnam_r`.
         let rc = unsafe {
@@ -329,11 +476,51 @@ pub(crate) fn passwd_ids_of_with_buf(name: &str, initial_buf_len: usize) -> Opti
             )
         };
         if rc == 0 {
-            return if result.is_null() {
-                None
-            } else {
-                Some((pwd.pw_uid, pwd.pw_gid))
-            };
+            if result.is_null() {
+                return None;
+            }
+            // SAFETY: `getpwnam_r` succeeded with non-null `result`.
+            if !unsafe { nss_name_matches(&c, pwd.pw_name) } {
+                return None;
+            }
+            return Some((pwd.pw_uid, pwd.pw_gid));
+        }
+        if is_erange(rc) && buf_len < MAX_BUF_LEN {
+            buf_len = (buf_len.saturating_mul(2)).min(MAX_BUF_LEN);
+            continue;
+        }
+        return None;
+    }
+}
+
+/// Look up `(name, primary_gid)` by UID using reentrant `getpwuid_r`, verifying
+/// `pwd.pw_uid == uid`.
+pub(crate) fn passwd_by_uid_with_buf(uid: u32, initial_buf_len: usize) -> Option<(String, u32)> {
+    let mut buf_len = initial_buf_len.max(1);
+    loop {
+        let mut buf = vec![0u8; buf_len];
+        // SAFETY: `libc::passwd` is a plain C POD struct.
+        let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
+        let mut result: *mut libc::passwd = ptr::null_mut();
+        clear_errno();
+        // SAFETY: `pwd`, `buf`, and `result` are valid caller-owned buffers for `getpwuid_r`.
+        let rc = unsafe {
+            libc::getpwuid_r(
+                uid,
+                &raw mut pwd,
+                buf.as_mut_ptr().cast::<libc::c_char>(),
+                buf.len(),
+                &raw mut result,
+            )
+        };
+        if rc == 0 {
+            if result.is_null() || pwd.pw_name.is_null() || pwd.pw_uid != uid {
+                return None;
+            }
+            // SAFETY: `getpwuid_r` succeeded with non-null `result`, so `pwd.pw_name`
+            // points to a valid NUL-terminated string inside `buf`.
+            let name = unsafe { CStr::from_ptr(pwd.pw_name).to_string_lossy().into_owned() };
+            return Some((name, pwd.pw_gid));
         }
         if is_erange(rc) && buf_len < MAX_BUF_LEN {
             buf_len = (buf_len.saturating_mul(2)).min(MAX_BUF_LEN);
@@ -366,54 +553,33 @@ pub fn name_of_uid(uid: u32) -> Option<String> {
 }
 
 pub(crate) fn name_of_uid_with_buf(uid: u32, initial_buf_len: usize) -> Option<String> {
-    let mut buf_len = initial_buf_len.max(1);
-    loop {
-        let mut buf = vec![0u8; buf_len];
-        // SAFETY: `libc::passwd` is a plain C POD struct.
-        let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
-        let mut result: *mut libc::passwd = ptr::null_mut();
-        // SAFETY: `pwd`, `buf`, and `result` are valid caller-owned buffers for `getpwuid_r`.
-        let rc = unsafe {
-            libc::getpwuid_r(
-                uid,
-                &raw mut pwd,
-                buf.as_mut_ptr().cast::<libc::c_char>(),
-                buf.len(),
-                &raw mut result,
-            )
-        };
-        if rc == 0 {
-            if result.is_null() || pwd.pw_name.is_null() {
-                return None;
-            }
-            // SAFETY: `getpwuid_r` succeeded with non-null `result`, so `pwd.pw_name`
-            // points to a valid NUL-terminated string inside `buf`.
-            return Some(unsafe { CStr::from_ptr(pwd.pw_name).to_string_lossy().into_owned() });
-        }
-        if is_erange(rc) && buf_len < MAX_BUF_LEN {
-            buf_len = (buf_len.saturating_mul(2)).min(MAX_BUF_LEN);
-            continue;
-        }
-        return None;
-    }
+    passwd_by_uid_with_buf(uid, initial_buf_len).map(|(name, _)| name)
 }
 
-/// Group names a user belongs to (`getpwnam_r` + `getgrouplist` + `getgrgid_r`).
-///
-/// Fully thread-safe: uses no non-reentrant static NSS buffers.
-#[must_use]
-pub fn groups_of(user: &str) -> Vec<String> {
-    groups_of_with_cap(user, 16)
+/// Resolved, round-trip-verified NSS user identity carrying `(name, uid, gid, groups)`
+/// so callers never perform decoupled name-only re-lookups (NSS-04).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedUser {
+    /// Canonical username.
+    pub name: String,
+    /// Numeric UID verified to round-trip to `name`.
+    pub uid: u32,
+    /// Primary GID for `uid`.
+    pub gid: u32,
+    /// Group names for `(name, gid)`.
+    pub groups: Vec<String>,
 }
 
-pub(crate) fn groups_of_with_cap(user: &str, initial_cap: libc::c_int) -> Vec<String> {
+/// Resolve group names for an already-validated `(user, primary_gid)` pair
+/// via `getgrouplist` + `getgrgid_r`.
+pub(crate) fn groups_for_user_gid(
+    user: &str,
+    primary_gid: u32,
+    initial_cap: libc::c_int,
+) -> Vec<String> {
     let Ok(c) = CString::new(user) else {
         return Vec::new();
     };
-    let Some((_, primary_gid)) = passwd_ids_of_with_buf(user, INITIAL_BUF_LEN) else {
-        return Vec::new();
-    };
-
     let mut ngroups: libc::c_int = initial_cap.max(0);
     let mut gids = vec![0 as libc::gid_t; usize::try_from(ngroups).unwrap_or(0)];
 
@@ -436,6 +602,113 @@ pub(crate) fn groups_of_with_cap(user: &str, initial_cap: libc::c_int) -> Vec<St
         gids.resize(usize::try_from(count).unwrap_or(0), 0);
     }
     Vec::new()
+}
+
+/// Resolve a username to a consistent [`ResolvedUser`] verifying the
+/// `name -> (uid, gid) -> name` round-trip and verifying `(uid, gid)` remains
+/// unchanged after group resolution (NSS-04).
+#[must_use]
+pub fn resolve_user_by_name(user: &str) -> Option<ResolvedUser> {
+    resolve_user_by_name_with_ops(
+        user,
+        |u| passwd_ids_of_with_buf(u, INITIAL_BUF_LEN),
+        |uid| passwd_by_uid_with_buf(uid, INITIAL_BUF_LEN),
+        |u, gid| groups_for_user_gid(u, gid, 16),
+    )
+}
+
+pub(crate) fn resolve_user_by_name_with_ops<FByName, FByUid, FGroups>(
+    user: &str,
+    by_name: FByName,
+    by_uid: FByUid,
+    groups_fn: FGroups,
+) -> Option<ResolvedUser>
+where
+    FByName: Fn(&str) -> Option<(u32, u32)>,
+    FByUid: Fn(u32) -> Option<(String, u32)>,
+    FGroups: Fn(&str, u32) -> Vec<String>,
+{
+    if !is_valid_username(user) {
+        return None;
+    }
+    let (uid, gid) = by_name(user)?;
+    let (rt_name, rt_gid) = by_uid(uid)?;
+    if rt_name != user || rt_gid != gid {
+        return None;
+    }
+    let groups = groups_fn(user, gid);
+    // Confirm the mapping did not shift mid-lookup (e.g. account recreated).
+    if by_name(user) != Some((uid, gid)) {
+        return None;
+    }
+    Some(ResolvedUser {
+        name: rt_name,
+        uid,
+        gid,
+        groups,
+    })
+}
+
+/// Resolve a numeric UID (e.g. from `SO_PEERCRED`) to a consistent
+/// [`ResolvedUser`], verifying the `uid -> (name, gid) -> (uid, gid)`
+/// round-trip before returning groups (NSS-04).
+#[must_use]
+pub fn resolve_user_by_uid(uid: u32) -> Option<ResolvedUser> {
+    resolve_user_by_uid_with_ops(
+        uid,
+        |id| passwd_by_uid_with_buf(id, INITIAL_BUF_LEN),
+        |name| passwd_ids_of_with_buf(name, INITIAL_BUF_LEN),
+        |u, gid| groups_for_user_gid(u, gid, 16),
+    )
+}
+
+pub(crate) fn resolve_user_by_uid_with_ops<FByUid, FByName, FGroups>(
+    uid: u32,
+    by_uid: FByUid,
+    by_name: FByName,
+    groups_fn: FGroups,
+) -> Option<ResolvedUser>
+where
+    FByUid: Fn(u32) -> Option<(String, u32)>,
+    FByName: Fn(&str) -> Option<(u32, u32)>,
+    FGroups: Fn(&str, u32) -> Vec<String>,
+{
+    let (name, gid) = by_uid(uid)?;
+    if !is_valid_username(&name) {
+        return None;
+    }
+    if by_name(&name) != Some((uid, gid)) {
+        return None;
+    }
+    let groups = groups_fn(&name, gid);
+    if by_name(&name) != Some((uid, gid)) {
+        return None;
+    }
+    Some(ResolvedUser {
+        name,
+        uid,
+        gid,
+        groups,
+    })
+}
+
+/// Group names a user belongs to (`getpwnam_r` + `name<->uid` round-trip check
+/// + `getgrouplist` + `getgrgid_r`).
+///
+/// Fully thread-safe: uses no non-reentrant static NSS buffers.
+#[must_use]
+pub fn groups_of(user: &str) -> Vec<String> {
+    groups_of_with_cap(user, 16)
+}
+
+pub(crate) fn groups_of_with_cap(user: &str, initial_cap: libc::c_int) -> Vec<String> {
+    resolve_user_by_name_with_ops(
+        user,
+        |u| passwd_ids_of_with_buf(u, INITIAL_BUF_LEN),
+        |uid| passwd_by_uid_with_buf(uid, INITIAL_BUF_LEN),
+        |u, gid| groups_for_user_gid(u, gid, initial_cap),
+    )
+    .map_or_else(Vec::new, |u| u.groups)
 }
 
 /// Validate a shadow password hash string and shadow expiry fields (`shadow(5)`).
@@ -481,12 +754,21 @@ pub fn is_shadow_entry_usable(
     !(lstchg > 0 && max >= 0 && today_days > lstchg.saturating_add(max))
 }
 
-/// Current UTC day number since 1970-01-01 (matches `shadow(5)` day fields).
-fn current_epoch_days() -> i64 {
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    i64::try_from(secs / 86_400).unwrap_or(i64::MAX)
+/// Convert `now` to UTC day number since 1970-01-01, failing closed (`None`)
+/// on pre-epoch clocks or implausible pre-2000 system clocks (NSS-05).
+pub(crate) fn epoch_days_from_time(now: SystemTime) -> Option<i64> {
+    let elapsed = now.duration_since(UNIX_EPOCH).ok()?;
+    let days = i64::try_from(elapsed.as_secs() / 86_400).ok()?;
+    if days < MIN_SANE_EPOCH_DAYS {
+        return None;
+    }
+    Some(days)
+}
+
+/// Current UTC day number since 1970-01-01 (matches `shadow(5)` day fields),
+/// returning `None` (fail closed) on clock error (NSS-05).
+fn current_epoch_days() -> Option<i64> {
+    epoch_days_from_time(SystemTime::now())
 }
 
 /// Reentrant `getspnam_r` lookup returning owned shadow metadata, zeroizing
@@ -503,11 +785,7 @@ pub(crate) struct ShadowEntry {
 #[cfg(target_os = "linux")]
 impl Drop for ShadowEntry {
     fn drop(&mut self) {
-        // SAFETY: clearing the underlying UTF-8 bytes to all-zero (valid UTF-8 NULs)
-        // before the `String` is deallocated.
-        unsafe {
-            zeroize_bytes(self.pwdp.as_bytes_mut());
-        }
+        zeroize_string(&mut self.pwdp);
     }
 }
 
@@ -519,6 +797,7 @@ fn lookup_shadow_with_buf(user: &CStr, initial_buf_len: usize) -> Option<ShadowE
         // SAFETY: `libc::spwd` is a plain C POD struct.
         let mut sp: libc::spwd = unsafe { std::mem::zeroed() };
         let mut result: *mut libc::spwd = ptr::null_mut();
+        clear_errno();
         // SAFETY: `user` is a valid C string; `sp`, `buf`, and `result` are valid
         // caller-owned out-parameters for `getspnam_r`.
         let rc = unsafe {
@@ -531,9 +810,11 @@ fn lookup_shadow_with_buf(user: &CStr, initial_buf_len: usize) -> Option<ShadowE
             )
         };
         if rc == 0 {
-            let out = if result.is_null() || sp.sp_pwdp.is_null() {
-                None
-            } else {
+            let name_ok = !result.is_null()
+                && !sp.sp_pwdp.is_null()
+                // SAFETY: `getspnam_r` succeeded with non-null `result`.
+                && unsafe { nss_name_matches(user, sp.sp_namp) };
+            let out = if name_ok {
                 // SAFETY: `getspnam_r` succeeded with non-null `result` and `sp.sp_pwdp`,
                 // pointing to a valid NUL-terminated string within `buf`.
                 let pwdp = unsafe { CStr::from_ptr(sp.sp_pwdp).to_string_lossy().into_owned() };
@@ -545,11 +826,13 @@ fn lookup_shadow_with_buf(user: &CStr, initial_buf_len: usize) -> Option<ShadowE
                     inact: sp.sp_inact as i64,
                     expire: sp.sp_expire as i64,
                 })
+            } else {
+                None
             };
-            zeroize_bytes(&mut buf);
+            zeroize_vec(&mut buf);
             return out;
         }
-        zeroize_bytes(&mut buf);
+        zeroize_vec(&mut buf);
         if is_erange(rc) && buf_len < MAX_BUF_LEN {
             buf_len = (buf_len.saturating_mul(2)).min(MAX_BUF_LEN);
             continue;
@@ -564,13 +847,33 @@ pub(crate) struct DummyCryptSetting {
     pub(crate) min_duration: Duration,
 }
 
+/// Fixed minimum timing floor enforced even when host dummy hashing is very fast
+/// (NSS-01).
 #[cfg(target_os = "linux")]
-const MAX_TIMING_FLOOR: Duration = Duration::from_millis(250);
+pub(crate) const MIN_TIMING_FLOOR: Duration = Duration::from_millis(20);
+
+/// High monotonic safety ceiling (5 s) for dynamic observed-entry floor updates
+/// so a transient scheduler pause cannot lock out the daemon forever while still
+/// staying well above legitimate yescrypt/bcrypt/scrypt costs.
+#[cfg(target_os = "linux")]
+const MAX_OBSERVED_FLOOR_NS: u64 = 5_000_000_000;
 
 #[cfg(target_os = "linux")]
 static DUMMY_CRYPT_SETTING: OnceLock<DummyCryptSetting> = OnceLock::new();
 #[cfg(target_os = "linux")]
 static DUMMY_INIT_LOCK: Mutex<()> = Mutex::new(());
+/// Monotonically-updated highest real `crypt_r` cost observed so unknown-user
+/// responses pad to at least the real entry cost (NSS-01).
+#[cfg(target_os = "linux")]
+static OBSERVED_FLOOR_NS: AtomicU64 = AtomicU64::new(0);
+
+/// Compute the calibrated timing floor from two dummy calibration probes:
+/// `max(d1, d2).max(MIN_TIMING_FLOOR)`, without capping below real entry cost
+/// (NSS-01).
+#[cfg(target_os = "linux")]
+pub(crate) fn compute_timing_floor(d1: Duration, d2: Duration) -> Duration {
+    d1.max(d2).max(MIN_TIMING_FLOOR)
+}
 
 #[cfg(target_os = "linux")]
 pub(crate) fn parse_login_defs_crypt_config(
@@ -610,52 +913,88 @@ pub(crate) fn parse_login_defs_crypt_config(
     }
 }
 
+/// Generate a crypt salt setting via `crypt_gensalt_rn`.
+///
+/// First lets libxcrypt source its own OS randomness (`NULL, 0`). If that fails,
+/// fills 32 bytes from the OS CSPRNG ([`crate::fs::fill_random`]) instead of
+/// using a fixed constant (RNG-03), scrubbing the entropy buffer before return.
 #[cfg(target_os = "linux")]
 pub(crate) fn gensalt_setting(
     gensalt_fn: CryptGensaltRnFn,
     prefix: Option<&CStr>,
     count: libc::c_ulong,
 ) -> Option<CString> {
-    const FALLBACK_RBYTES: &[u8; 32] = b"yindle-dummy-crypt-salt-entropy!";
     let prefix_ptr = prefix.map_or(ptr::null(), CStr::as_ptr);
     let mut out = [0u8; 512];
     let out_len = libc::c_int::try_from(out.len()).unwrap_or(512);
 
-    // Prefer OS randomness (`NULL, 0`), falling back to deterministic salt
-    // bytes if `/dev/urandom` / `getentropy` is unavailable in a sandbox.
-    for (rbytes_ptr, nrbytes) in [
-        (ptr::null(), 0),
-        (
-            FALLBACK_RBYTES.as_ptr().cast::<libc::c_char>(),
-            libc::c_int::try_from(FALLBACK_RBYTES.len()).unwrap_or(32),
-        ),
-    ] {
-        out.fill(0);
-        // SAFETY: `prefix_ptr` is NULL or a valid NUL-terminated C string;
-        // `rbytes_ptr` is NULL (with `nrbytes == 0`) or valid for `nrbytes` bytes;
-        // `out` has `out_len` writable bytes.
-        let res = unsafe {
-            gensalt_fn(
-                prefix_ptr,
-                count,
-                rbytes_ptr,
-                nrbytes,
-                out.as_mut_ptr().cast::<libc::c_char>(),
-                out_len,
-            )
-        };
-        if res.is_null() {
-            continue;
-        }
-        // SAFETY: on non-null return `crypt_gensalt_rn` wrote a NUL-terminated
-        // salt setting into `out`.
-        let candidate = unsafe { CStr::from_ptr(out.as_ptr().cast::<libc::c_char>()) };
-        let bytes = candidate.to_bytes();
-        if !bytes.is_empty() && !bytes.starts_with(b"*") {
-            return Some(candidate.to_owned());
-        }
+    // Attempt 1: let libxcrypt obtain OS entropy directly (`NULL, 0`).
+    if let Some(setting) = invoke_gensalt_rn(
+        gensalt_fn,
+        prefix_ptr,
+        count,
+        ptr::null(),
+        0,
+        &mut out,
+        out_len,
+    ) {
+        return Some(setting);
     }
-    None
+
+    // Attempt 2 (RNG-03): supply 32 fresh bytes from OS CSPRNG (`getrandom`/urandom).
+    let mut rbytes = [0u8; 32];
+    if crate::fs::fill_random(&mut rbytes).is_err() {
+        return None;
+    }
+    let res = invoke_gensalt_rn(
+        gensalt_fn,
+        prefix_ptr,
+        count,
+        rbytes.as_ptr().cast::<libc::c_char>(),
+        libc::c_int::try_from(rbytes.len()).unwrap_or(32),
+        &mut out,
+        out_len,
+    );
+    zeroize_bytes(&mut rbytes);
+    res
+}
+
+#[cfg(target_os = "linux")]
+fn invoke_gensalt_rn(
+    gensalt_fn: CryptGensaltRnFn,
+    prefix_ptr: *const libc::c_char,
+    count: libc::c_ulong,
+    rbytes_ptr: *const libc::c_char,
+    nrbytes: libc::c_int,
+    out: &mut [u8; 512],
+    out_len: libc::c_int,
+) -> Option<CString> {
+    out.fill(0);
+    // SAFETY: `prefix_ptr` is NULL or a valid NUL-terminated C string;
+    // `rbytes_ptr` is NULL (with `nrbytes == 0`) or valid for `nrbytes` bytes;
+    // `out` has `out_len` writable bytes.
+    let res = unsafe {
+        gensalt_fn(
+            prefix_ptr,
+            count,
+            rbytes_ptr,
+            nrbytes,
+            out.as_mut_ptr().cast::<libc::c_char>(),
+            out_len,
+        )
+    };
+    if res.is_null() {
+        return None;
+    }
+    // SAFETY: on non-null return `crypt_gensalt_rn` wrote a NUL-terminated
+    // salt setting into `out`.
+    let candidate = unsafe { CStr::from_ptr(out.as_ptr().cast::<libc::c_char>()) };
+    let bytes = candidate.to_bytes();
+    if !bytes.is_empty() && !bytes.starts_with(b"*") {
+        Some(candidate.to_owned())
+    } else {
+        None
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -682,6 +1021,7 @@ fn select_dummy_crypt_setting(crypt_fn: CryptRFn) -> DummyCryptSetting {
 
     for cand in candidates {
         let t0 = Instant::now();
+        // `ZeroizingString` returned by `crypt_r_cstr` is automatically wiped on drop (CS-08).
         if crypt_r_cstr(crypt_fn, c"yindle-dummy-probe", &cand).is_some() {
             let d1 = t0.elapsed();
             let t1 = Instant::now();
@@ -689,14 +1029,14 @@ fn select_dummy_crypt_setting(crypt_fn: CryptRFn) -> DummyCryptSetting {
             let d2 = t1.elapsed();
             return DummyCryptSetting {
                 setting: cand,
-                min_duration: d1.min(d2).min(MAX_TIMING_FLOOR),
+                min_duration: compute_timing_floor(d1, d2),
             };
         }
     }
 
     DummyCryptSetting {
         setting: DUMMY_SHADOW_HASH.to_owned(),
-        min_duration: Duration::ZERO,
+        min_duration: MIN_TIMING_FLOOR,
     }
 }
 
@@ -714,20 +1054,32 @@ pub(crate) fn dummy_crypt_setting(crypt_fn: CryptRFn) -> &'static DummyCryptSett
 /// Verify `pass` against an already-fetched optional `ShadowEntry` at day `today`.
 ///
 /// Always executes `crypt_r` (falling back to a host-matched dummy setting via
-/// `/etc/login.defs` and `crypt_gensalt_rn` when the entry is absent, unusable,
-/// or rejected by `crypt_r`) and enforces a calibrated timing floor matching
-/// that dummy setting before comparing hashes in constant time. Accounts with
-/// an unusually high per-entry cost above the host default remain bounded by
-/// their own `crypt_r` runtime.
+/// `/etc/login.defs` and `crypt_gensalt_rn` when the clock is untrusted, or the
+/// entry is absent, unusable, or rejected by `crypt_r`) and pads to the larger
+/// of `max(d1, d2)`, `MIN_TIMING_FLOOR`, and any higher observed real-entry
+/// cost before returning (NSS-01). Discarded dummy outputs are wiped on drop (CS-08).
 #[cfg(target_os = "linux")]
-pub(crate) fn verify_shadow_entry(entry: Option<ShadowEntry>, pass: &str, today: i64) -> bool {
+pub(crate) fn verify_shadow_entry(
+    entry: Option<ShadowEntry>,
+    pass: &str,
+    today: Option<i64>,
+) -> bool {
     let started = Instant::now();
     let Some(crypt_fn) = resolve_crypt_r() else {
         return false;
     };
     let dummy = dummy_crypt_setting(crypt_fn);
-    let matched = verify_shadow_entry_inner(crypt_fn, &dummy.setting, entry, pass, today);
-    if let Some(remaining) = dummy.min_duration.checked_sub(started.elapsed()) {
+    let (matched, real_elapsed) =
+        verify_shadow_entry_inner(crypt_fn, &dummy.setting, entry, pass, today);
+    if let Some(real_dur) = real_elapsed {
+        let ns = u64::try_from(real_dur.as_nanos())
+            .unwrap_or(MAX_OBSERVED_FLOOR_NS)
+            .min(MAX_OBSERVED_FLOOR_NS);
+        OBSERVED_FLOOR_NS.fetch_max(ns, Ordering::Relaxed);
+    }
+    let observed = Duration::from_nanos(OBSERVED_FLOOR_NS.load(Ordering::Relaxed));
+    let floor = dummy.min_duration.max(observed);
+    if let Some(remaining) = floor.checked_sub(started.elapsed()) {
         if !remaining.is_zero() {
             std::thread::sleep(remaining);
         }
@@ -741,16 +1093,16 @@ fn verify_shadow_entry_inner(
     dummy_salt: &CStr,
     entry: Option<ShadowEntry>,
     pass: &str,
-    today: i64,
-) -> bool {
+    today: Option<i64>,
+) -> (bool, Option<Duration>) {
     let Some(cp) = ZeroizingCString::new(pass) else {
         let _ = crypt_r_cstr(crypt_fn, c"", dummy_salt);
-        return false;
+        return (false, None);
     };
 
-    let Some(entry) = entry else {
+    let (Some(today_days), Some(entry)) = (today, entry) else {
         let _ = crypt_r_cstr(crypt_fn, cp.as_c_str(), dummy_salt);
-        return false;
+        return (false, None);
     };
 
     let usable = !pass.is_empty()
@@ -760,50 +1112,55 @@ fn verify_shadow_entry_inner(
             entry.max,
             entry.inact,
             entry.expire,
-            today,
+            today_days,
         );
 
     if !usable {
         let _ = crypt_r_cstr(crypt_fn, cp.as_c_str(), dummy_salt);
-        return false;
+        return (false, None);
     }
 
     let Some(stored_cstr) = ZeroizingCString::new(entry.pwdp.as_str()) else {
         let _ = crypt_r_cstr(crypt_fn, cp.as_c_str(), dummy_salt);
-        return false;
+        return (false, None);
     };
 
-    let Some(mut hashed) = crypt_r_cstr(crypt_fn, cp.as_c_str(), stored_cstr.as_c_str()) else {
+    let crypt_start = Instant::now();
+    let Some(hashed) = crypt_r_cstr(crypt_fn, cp.as_c_str(), stored_cstr.as_c_str()) else {
         let _ = crypt_r_cstr(crypt_fn, cp.as_c_str(), dummy_salt);
-        return false;
+        return (false, None);
     };
+    let crypt_elapsed = crypt_start.elapsed();
     let matched = constant_time_eq(hashed.as_bytes(), entry.pwdp.as_bytes());
-    // SAFETY: clearing the hash string bytes to zero before drop.
-    unsafe {
-        zeroize_bytes(hashed.as_bytes_mut());
-    }
-    matched
+    // `hashed` is a `ZeroizingString` whose entire capacity is wiped on drop.
+    drop(hashed);
+    (matched, Some(crypt_elapsed))
 }
 
 /// Verify a local password against `/etc/shadow` using reentrant `getspnam_r`
 /// and dynamically resolved `crypt_r`.
 ///
 /// Security properties:
+/// - Validates username syntax (`[A-Za-z0-9._-]`, <= 256 bytes, no leading `+`/`-`).
+/// - Verifies `sp_namp` returned by `getspnam_r` matches the requested username.
+/// - Fails closed if the system clock is invalid (pre-epoch or pre-2000).
 /// - Rejects empty/locked (`!`, `*`, `!!`) and expired accounts (`sp_expire`, `sp_max`, `sp_lstchg == 0`).
-/// - Always executes `crypt_r` (using a dummy setting matched to the host's
-///   configured/preferred crypt scheme when the user is unknown, locked,
-///   expired, malformed, or `/etc/shadow` is unreadable) and enforces a timing
-///   floor calibrated to that dummy setting to mitigate username/account-state
-///   enumeration. (Entries using a custom cost higher than the host default run
-///   for their own `crypt_r` cost.)
-/// - Compares password hashes in constant time.
+/// - Always executes `crypt_r` (using a host-matched dummy setting when the user
+///   is unknown, locked, expired, malformed, or `/etc/shadow` is unreadable) and
+///   pads to the larger of `max(d1, d2)`, `MIN_TIMING_FLOOR`, and observed real
+///   entry cost to prevent account/cost timing oracles.
+/// - Compares password hashes in constant time and zeroizes all temporary buffers.
 #[must_use]
 pub fn check_password(user: &str, pass: &str) -> bool {
     let today = current_epoch_days();
     #[cfg(target_os = "linux")]
-    let entry = CString::new(user)
-        .ok()
-        .and_then(|cu| lookup_shadow_with_buf(&cu, INITIAL_BUF_LEN));
+    let entry = if is_valid_username(user) {
+        CString::new(user)
+            .ok()
+            .and_then(|cu| lookup_shadow_with_buf(&cu, INITIAL_BUF_LEN))
+    } else {
+        None
+    };
     #[cfg(target_os = "linux")]
     {
         verify_shadow_entry(entry, pass, today)
@@ -813,6 +1170,47 @@ pub fn check_password(user: &str, pass: &str) -> bool {
         let _ = (user, pass, today);
         false
     }
+}
+
+/// Verify `(user, pass)` against `/etc/shadow` and return a UID-bound,
+/// round-trip-verified [`ResolvedUser`] so password verification and group
+/// resolution cannot diverge across concurrent account re-creation (NSS-04).
+#[must_use]
+pub fn check_password_with_identity(user: &str, pass: &str) -> Option<ResolvedUser> {
+    check_password_with_identity_ops(
+        user,
+        pass,
+        |u| passwd_ids_of_with_buf(u, INITIAL_BUF_LEN),
+        check_password,
+        resolve_user_by_name,
+    )
+}
+
+pub(crate) fn check_password_with_identity_ops<FIds, FCheck, FResolve>(
+    user: &str,
+    pass: &str,
+    ids_fn: FIds,
+    check_fn: FCheck,
+    resolve_fn: FResolve,
+) -> Option<ResolvedUser>
+where
+    FIds: Fn(&str) -> Option<(u32, u32)>,
+    FCheck: Fn(&str, &str) -> bool,
+    FResolve: Fn(&str) -> Option<ResolvedUser>,
+{
+    if !is_valid_username(user) {
+        let _ = check_fn(user, pass);
+        return None;
+    }
+    let pre_ids = ids_fn(user);
+    if !check_fn(user, pass) {
+        return None;
+    }
+    let resolved = resolve_fn(user)?;
+    if pre_ids != Some((resolved.uid, resolved.gid)) {
+        return None;
+    }
+    Some(resolved)
 }
 
 #[cfg(test)]
