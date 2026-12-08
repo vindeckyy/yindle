@@ -193,7 +193,8 @@ fn location_path_match_len(loc_path: &str, req_path: &str) -> Option<usize> {
 ///
 /// Canonicalizes `path` (collapsing `//` and `/./`) and rejects `..` traversal
 /// segments (`None` -> fail closed). Selects the longest matching path prefix
-/// whose `limit` bitmask includes `method_bit`; ties prefer narrower method masks.
+/// whose `limit` bitmask includes `method_bit`; ties prefer narrower method
+/// masks and otherwise keep the first matching block (upstream first-match).
 #[must_use]
 pub fn find_best_location<'a>(
     locations: &'a [Location],
@@ -217,7 +218,7 @@ pub fn find_best_location<'a>(
         let replace = match best {
             None => true,
             Some((_, best_len, best_spec)) => {
-                match_len > best_len || (match_len == best_len && specificity <= best_spec)
+                match_len > best_len || (match_len == best_len && specificity < best_spec)
             }
         };
         if replace {
@@ -290,13 +291,18 @@ fn check_access_inner(
     owner: Option<&str>,
     auth_ctx: Option<(AuthScheme, AuthType)>,
 ) -> AccessDecision {
-    // 1. Encryption requirement.
+    // 1. Host allow/deny + Order evaluation BEFORE encryption check under
+    //    `Satisfy All` (matching the HTTP path so denied hosts receive 403
+    //    Forbidden rather than a 426 Upgrade Required policy oracle).
+    let host_ok = host_allowed(loc, s.addr, s.host);
+    if !host_ok && loc.satisfy == Satisfy::All {
+        return AccessDecision::Forbidden;
+    }
+
+    // 2. Encryption requirement.
     if matches!(loc.encryption, Encryption::Required | Encryption::Always) && !s.encrypted {
         return AccessDecision::UpgradeRequired;
     }
-
-    // 2. Host allow/deny + Order evaluation.
-    let host_ok = host_allowed(loc, s.addr, s.host);
 
     // 3. Authentication, scheme match, & Require user/group/valid-user/@OWNER/@SYSTEM evaluation.
     let requires_auth = loc.auth_level != AuthLevel::Anon || !loc.names.is_empty();
@@ -315,9 +321,6 @@ fn check_access_inner(
     // 4. Combine host & auth under `Satisfy` (default `Satisfy::All`).
     match loc.satisfy {
         Satisfy::All => {
-            if !host_ok {
-                return AccessDecision::Forbidden;
-            }
             if !auth_ok {
                 if requires_auth && challenge_auth == AuthType::None {
                     return AccessDecision::Forbidden;
@@ -1461,5 +1464,169 @@ mod tests {
             AuthType::Basic,
         );
         assert_eq!(da, AccessDecision::Forbidden);
+    }
+
+    #[test]
+    fn ipp_authz_04_host_acl_evaluated_before_encryption_under_satisfy_all() {
+        let mut loc = Location::new("/secure");
+        loc.order = OrderType::Deny; // Order allow,deny
+        loc.allow.push(HostMask::parse_one("10.0.0.0/8").unwrap());
+        loc.encryption = Encryption::Required;
+        loc.satisfy = Satisfy::All;
+        loc.auth_level = AuthLevel::ValidUser;
+
+        // Denied remote host over plaintext -> 403 Forbidden (NOT 426 UpgradeRequired oracle!).
+        let denied_plain = Subject {
+            user: None,
+            groups: &[],
+            system_groups: &[],
+            addr: "198.51.100.42".parse().unwrap(),
+            host: "",
+            encrypted: false,
+        };
+        assert_eq!(
+            check_access(&loc, &denied_plain, None),
+            AccessDecision::Forbidden
+        );
+
+        // Allowed host over plaintext -> 426 UpgradeRequired.
+        let allowed_plain = Subject {
+            addr: "10.1.2.3".parse().unwrap(),
+            ..denied_plain
+        };
+        assert_eq!(
+            check_access(&loc, &allowed_plain, None),
+            AccessDecision::UpgradeRequired
+        );
+
+        // Under Satisfy::Any, a non-matching host can still satisfy via authenticated TLS -> UpgradeRequired.
+        loc.satisfy = Satisfy::Any;
+        assert_eq!(
+            check_access(&loc, &denied_plain, None),
+            AccessDecision::UpgradeRequired
+        );
+    }
+
+    #[test]
+    fn cfg03_duplicate_location_uses_first_match_wins() {
+        let mut first = Location::new("/admin");
+        first.auth_type = AuthType::Basic;
+        first.auth_level = AuthLevel::User;
+        first.names = vec!["@SYSTEM".into()];
+        first.order = OrderType::Deny;
+
+        let mut second_open = Location::new("/admin");
+        second_open.order = OrderType::Allow;
+
+        let locs = [first, second_open];
+        // A later permissive duplicate MUST NOT override the first hardened block.
+        assert_eq!(
+            check_location(&locs, "/admin", "GET", &local_anon(), None),
+            AccessDecision::AuthRequired(AuthType::Basic)
+        );
+    }
+
+    #[test]
+    fn cfg02_cfg06_and_az01_end_to_end_with_shipped_default_config() {
+        // CFG-02: `Deny from localhost` resolves to IP masks at parse time and fires even when host == "".
+        let conf = b"<Location /no-lo>\n  Order deny,allow\n  Deny from localhost\n</Location>\n";
+        let (cfg, diags) = parse_cupsd_conf(&conf[..], "cupsd.conf");
+        assert!(!diags.has_errors());
+        let lo_no_host = Subject {
+            host: "",
+            ..local_anon()
+        };
+        assert_eq!(
+            check_location(&cfg.locations, "/no-lo", "GET", &lo_no_host, None),
+            AccessDecision::Forbidden
+        );
+
+        // CFG-06: Deprecated `AuthGroupName staff` rejects a user literally named `staff` without group membership.
+        let grp_conf =
+            b"<Location /grp>\n  AuthType Basic\n  AuthGroupName staff\n  Order deny,allow\n</Location>\n";
+        let (gcfg, gdiags) = parse_cupsd_conf(&grp_conf[..], "cupsd.conf");
+        assert!(!gdiags.has_errors());
+        let fake_staff_user = Subject {
+            user: Some("staff"),
+            groups: &["users".to_string()],
+            ..local_anon()
+        };
+        assert_eq!(
+            check_location(&gcfg.locations, "/grp", "GET", &fake_staff_user, None),
+            AccessDecision::Forbidden
+        );
+        let real_staff_member = Subject {
+            user: Some("alice"),
+            groups: &["staff".to_string()],
+            ..local_anon()
+        };
+        assert_eq!(
+            check_location(&gcfg.locations, "/grp", "GET", &real_staff_member, None),
+            AccessDecision::Allowed
+        );
+
+        // AZ-01 & PO-03: Verify shipped `data/cupsd.conf.default` blocks anonymous Set-Printer-Attributes
+        // and blocks remote CUPS-Get-PPD.
+        let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let raw = std::fs::read(repo_root.join("data/cupsd.conf.default")).unwrap();
+        let (shipped, sdiags) = parse_cupsd_conf(raw.as_slice(), "cupsd.conf.default");
+        assert!(!sdiags.has_errors());
+        let sys_groups = vec!["lpadmin".to_string()];
+        let anon_local = Subject {
+            system_groups: &sys_groups,
+            ..local_anon()
+        };
+        let admin_groups = vec!["lpadmin".to_string()];
+        let admin_local = Subject {
+            user: Some("root"),
+            groups: &admin_groups,
+            system_groups: &sys_groups,
+            ..local_anon()
+        };
+        // Set-Printer-Attributes (0x0013) requires @SYSTEM.
+        assert_eq!(
+            check_op(
+                &shipped.policies,
+                Some("default"),
+                0x0013,
+                &anon_local,
+                None
+            ),
+            AccessDecision::AuthRequired(AuthType::Default)
+        );
+        assert_eq!(
+            check_op(
+                &shipped.policies,
+                Some("default"),
+                0x0013,
+                &admin_local,
+                None
+            ),
+            AccessDecision::Allowed
+        );
+        // CUPS-Get-PPD (0x400f) allows @LOCAL and denies remote hosts.
+        assert_eq!(
+            check_op(
+                &shipped.policies,
+                Some("default"),
+                0x400f,
+                &anon_local,
+                None
+            ),
+            AccessDecision::Allowed
+        );
+        let remote = Subject {
+            addr: "198.51.100.9".parse().unwrap(),
+            host: "",
+            ..anon_local
+        };
+        assert_eq!(
+            check_op(&shipped.policies, Some("default"), 0x400f, &remote, None),
+            AccessDecision::Forbidden
+        );
     }
 }

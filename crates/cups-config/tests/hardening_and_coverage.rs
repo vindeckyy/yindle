@@ -613,18 +613,32 @@ fn load_and_paths_resolution_and_lexer_utf8() {
     let missing = load(&paths);
     assert!(!missing.ok);
 
-    // Valid cupsd.conf with missing DefaultPolicy + absent cups-files.conf -> synthesizes default policy & resolves default system groups
+    // cupsd.conf with missing explicit DefaultPolicy logs Severity::Error -> ok == false (CFG-01),
+    // while still synthesizing default policy in the returned Config and resolving default system groups.
     std::fs::write(
         &paths.cupsd_conf,
         b"DefaultPolicy nonexistent\nLogLevel info\n",
     )
     .unwrap();
     let res1 = load(&paths);
-    assert!(res1.ok);
+    assert!(!res1.ok);
+    assert!(res1
+        .diagnostics
+        .iter()
+        .any(|d| d.severity == Severity::Error && d.message.contains("Default policy")));
     assert_eq!(res1.config.cupsd.default_policy.as_deref(), Some("default"));
     assert_ne!(res1.config.cupsd.listeners, Vec::<Listener>::new());
     assert_ne!(res1.config.files.system_group_names, Vec::<String>::new());
     assert_ne!(res1.config.files.system_groups, Vec::<u32>::new()); // at least `root` resolves on Linux
+
+    // Valid cupsd.conf without explicit DefaultPolicy + absent cups-files.conf -> ok == true + default policy synthesized.
+    std::fs::write(&paths.cupsd_conf, b"LogLevel info\n").unwrap();
+    let res_clean = load(&paths);
+    assert!(res_clean.ok);
+    assert_eq!(
+        res_clean.config.cupsd.default_policy.as_deref(),
+        Some("default")
+    );
 
     // Present cups-files.conf + valid cupsd.conf
     std::fs::write(&paths.cups_files_conf, b"SystemGroup root\nFileDevice No\n").unwrap();
@@ -832,4 +846,751 @@ DefaultEncryption Never
             .encryption,
         Encryption::Required
     );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn az01_and_po03_shipped_configs_and_mutating_op_audit() {
+    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+    let cupsd_default = std::fs::read(repo_root.join("data/cupsd.conf.default")).unwrap();
+    let files_default = std::fs::read(repo_root.join("data/cups-files.conf.default")).unwrap();
+    let cupsd_example = std::fs::read(repo_root.join("etc/cupsd.conf.example")).unwrap();
+
+    for (label, raw) in [
+        ("data/cupsd.conf.default", &cupsd_default),
+        ("etc/cupsd.conf.example", &cupsd_example),
+    ] {
+        let (cfg, report) = audit_readers(
+            raw.as_slice(),
+            label,
+            Some((files_default.as_slice(), "data/cups-files.conf.default")),
+            "/etc/cups",
+        );
+        assert!(report.ok, "{label} must pass audit: {}", report.summary());
+        assert!(
+            !report.has_errors(),
+            "{label} had errors: {}",
+            report.summary()
+        );
+        assert!(
+            !report.has_high_findings(),
+            "{label} had high findings: {}",
+            report.summary()
+        );
+        assert!(
+            !report
+                .findings
+                .iter()
+                .any(|f| f.code == "POLICY_UNCOVERED_MUTATING_OPS"),
+            "{label} had uncovered mutating ops: {}",
+            report.summary()
+        );
+
+        let pol = cfg
+            .cupsd
+            .policies
+            .iter()
+            .find(|p| p.name == "default")
+            .unwrap();
+        assert_eq!(uncovered_mutating_ops(pol), Vec::<u16>::new());
+
+        // AZ-01: Set-Printer-Attributes must be explicitly limited to @SYSTEM with Satisfy::All.
+        let spa = pol
+            .ops
+            .iter()
+            .find(|o| o.op == u32::from(ipp_codec::ops::op::SET_PRINTER_ATTRIBUTES))
+            .expect("Set-Printer-Attributes must have explicit <Limit>");
+        assert_eq!(spa.loc.auth_level, AuthLevel::User);
+        assert_eq!(spa.loc.names, vec!["@SYSTEM"]);
+        assert_eq!(spa.loc.satisfy, Satisfy::All);
+
+        // PO-03: CUPS-Get-PPD must have an explicit @LOCAL <Limit>.
+        let ppd = pol
+            .ops
+            .iter()
+            .find(|o| o.op == u32::from(ipp_codec::ops::op::CUPS_GET_PPD))
+            .expect("CUPS-Get-PPD must have explicit <Limit>");
+        assert_eq!(ppd.loc.order, OrderType::Deny);
+        assert_eq!(ppd.loc.allow, vec![HostMask::Name("@LOCAL".into())]);
+    }
+
+    // Synthesized default_policy() also passes mutating-op audit and covers CUPS-Get-PPD.
+    let synth = default_policy();
+    assert_eq!(uncovered_mutating_ops(&synth), Vec::<u16>::new());
+    assert!(synth
+        .ops
+        .iter()
+        .any(|o| o.op == u32::from(ipp_codec::ops::op::CUPS_GET_PPD)));
+
+    // Dropping Set-Printer-Attributes (and Cancel-Job) with anonymous `<Limit All>` triggers High finding
+    // enumerating both `Set-Printer-Attributes`, `Cancel-Job`, and fallback `Cancel-Document`!
+    let mut broken_pol = default_policy();
+    broken_pol.ops.retain(|o| {
+        o.op != u32::from(ipp_codec::ops::op::SET_PRINTER_ATTRIBUTES)
+            && o.op != u32::from(ipp_codec::ops::op::CANCEL_JOB)
+    });
+    let missing = uncovered_mutating_ops(&broken_pol);
+    assert!(missing.contains(&ipp_codec::ops::op::SET_PRINTER_ATTRIBUTES));
+    assert!(missing.contains(&ipp_codec::ops::op::CANCEL_JOB));
+    assert!(missing.contains(&ipp_codec::ops::op::CANCEL_DOCUMENT));
+
+    let mut cfg = Config {
+        cupsd: CupsdConfig::defaults(),
+        files: CupsFilesConfig::defaults(),
+    };
+    cfg.cupsd.policies = vec![broken_pol];
+    let rep_high = audit_config(&cfg);
+    let f_high = rep_high
+        .findings
+        .iter()
+        .find(|f| f.code == "POLICY_UNCOVERED_MUTATING_OPS")
+        .expect("must report uncovered mutating ops");
+    assert_eq!(f_high.severity, AuditSeverity::High);
+    assert!(f_high.message.contains("Set-Printer-Attributes"));
+    assert!(f_high.message.contains("Cancel-Job"));
+    assert!(f_high.message.contains("Cancel-Document"));
+
+    // Without an anonymous `<Limit All>`, uncovered mutating ops emit Warning (not High).
+    let mut strict_pol = default_policy();
+    strict_pol.ops.retain(|o| {
+        o.op != u32::from(ipp_codec::ops::op::SET_PRINTER_ATTRIBUTES)
+            && o.op != ipp_codec::ops::op::ANY_OPERATION
+    });
+    cfg.cupsd.policies = vec![strict_pol];
+    let rep_warn = audit_config(&cfg);
+    let f_warn = rep_warn
+        .findings
+        .iter()
+        .find(|f| f.code == "POLICY_UNCOVERED_MUTATING_OPS")
+        .expect("must report uncovered mutating ops");
+    assert_eq!(f_warn.severity, AuditSeverity::Warning);
+    assert!(f_warn.message.contains("Set-Printer-Attributes"));
+}
+
+#[test]
+fn az02_unknown_limit_tokens_are_config_fatal() {
+    // Unknown HTTP method in <Location><Limit> -> config-fatal error under default FatalErrors::CONFIG.
+    for conf in [
+        b"<Location /x>\n  <Limit GET,POST>\n    Require user @SYSTEM\n  </Limit>\n</Location>\n"
+            .as_slice(),
+        b"<Location /x>\n  <Limit POSTT>\n    Require user @SYSTEM\n  </Limit>\n</Location>\n"
+            .as_slice(),
+        b"<Location /x>\n  <Limit    >\n    Require user @SYSTEM\n  </Limit>\n</Location>\n"
+            .as_slice(),
+        b"<Policy p>\n  <Limit Set-Printer-Attribute>\n    Require user @SYSTEM\n  </Limit>\n</Policy>\n"
+            .as_slice(),
+        b"<Policy p>\n  <Limit   >\n    Require user @SYSTEM\n  </Limit>\n</Policy>\n".as_slice(),
+    ] {
+        let mut cfg = CupsdConfig::defaults();
+        let mut diags = Diagnostics::default();
+        assert!(
+            !read_cupsd_conf(conf, "cupsd.conf", &mut cfg, &mut diags),
+            "invalid <Limit> must fail under default FatalErrors::CONFIG"
+        );
+        assert!(diags.has_errors());
+    }
+
+    // >100 ops in a policy <Limit> is also fatal under default FatalErrors::CONFIG.
+    let many_ops = format!(
+        "<Policy big>\n<Limit {}>\nOrder deny,allow\n</Limit>\n</Policy>\n",
+        vec!["Print-Job"; 105].join(" ")
+    );
+    let mut big_cfg = CupsdConfig::defaults();
+    let mut big_d = Diagnostics::default();
+    assert!(!read_cupsd_conf(
+        many_ops.as_bytes(),
+        "big",
+        &mut big_cfg,
+        &mut big_d
+    ));
+    assert!(big_d.has_errors());
+
+    // Under FatalErrors::NONE, an all-invalid <Limit>/<LimitExcept> does NOT corrupt parent
+    // and an all-invalid policy <Limit> does NOT install ANY_OPERATION (<Limit All>)!
+    let conf_nonfatal = br"
+<Location /x>
+  Order allow,deny
+  <LimitExcept BOGUS>
+    AuthType Basic
+    Require valid-user
+  </LimitExcept>
+</Location>
+<Policy p>
+  <Limit UnknownOnlyOp>
+    Require user @SYSTEM
+  </Limit>
+</Policy>
+";
+    let mut cfg = CupsdConfig::defaults();
+    cfg.fatal_errors = FatalErrors::NONE;
+    let mut diags = Diagnostics::default();
+    assert!(read_cupsd_conf(
+        &conf_nonfatal[..],
+        "nf.conf",
+        &mut cfg,
+        &mut diags
+    ));
+    assert!(diags.has_errors());
+    assert_eq!(cfg.locations.len(), 1);
+    assert_eq!(cfg.locations[0].limit, limit::ALL);
+    assert_eq!(cfg.locations[0].auth_level, AuthLevel::Anon);
+    let pol = cfg.policies.iter().find(|p| p.name == "p").unwrap();
+    assert!(pol.ops.is_empty(), "must not fall back to ANY_OPERATION");
+}
+
+#[test]
+fn cfg01_unknown_browse_protocol_fails_closed_and_does_not_truncate_under_nonfatal() {
+    let conf = br"
+BrowseLocalProtocols dnssd ipp
+DefaultEncryption Required
+<Location /admin>
+  AuthType Default
+  Require user @SYSTEM
+  Order allow,deny
+</Location>
+";
+    // Under default FatalErrors::CONFIG, unknown browse protocol fails read_cupsd_conf immediately.
+    let mut cfg_fatal = CupsdConfig::defaults();
+    let mut d_fatal = Diagnostics::default();
+    assert!(!read_cupsd_conf(
+        &conf[..],
+        "cupsd.conf",
+        &mut cfg_fatal,
+        &mut d_fatal
+    ));
+    assert!(d_fatal.has_errors());
+
+    // Under FatalErrors::NONE, parsing continues (subsequent directives are NOT silently dropped!)
+    let mut cfg_nf = CupsdConfig::defaults();
+    cfg_nf.fatal_errors = FatalErrors::NONE;
+    let mut d_nf = Diagnostics::default();
+    assert!(read_cupsd_conf(
+        &conf[..],
+        "cupsd.conf",
+        &mut cfg_nf,
+        &mut d_nf
+    ));
+    assert!(d_nf.has_errors());
+    assert_eq!(cfg_nf.default_encryption, Encryption::Required);
+    assert!(cfg_nf.locations.iter().any(|l| l.path == "/admin"));
+
+    // Even when cups-files.conf sets `FatalErrors none`, load() treats any Severity::Error as ok == false!
+    let dir = std::env::temp_dir().join(format!("pw-cfg01-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let paths = Paths::resolve(Some(&dir));
+    std::fs::write(&paths.cups_files_conf, b"FatalErrors none\n").unwrap();
+    std::fs::write(&paths.cupsd_conf, conf).unwrap();
+    let outcome = load(&paths);
+    assert!(!outcome.ok);
+    assert!(outcome
+        .diagnostics
+        .iter()
+        .any(|d| d.severity == Severity::Error && d.message.contains("Unknown browse protocol")));
+    assert_eq!(
+        outcome.config.cupsd.default_encryption,
+        Encryption::Required
+    );
+    assert!(outcome
+        .config
+        .cupsd
+        .locations
+        .iter()
+        .any(|l| l.path == "/admin"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cfg03_duplicate_location_post_limit_detected_and_audit_inspects_active_block() {
+    // Post-<Limit> duplicate `<Location /admin>` (where parent.limit != ALL) AND canonical `/admin/`.
+    let conf_post_limit = br"
+<Location /admin>
+  AuthType Default
+  Require user @SYSTEM
+  <Limit POST>
+    AuthType Default
+    Require user @SYSTEM
+  </Limit>
+</Location>
+<Location /admin/>
+  Order deny,allow
+</Location>
+";
+    let mut cfg_fatal = CupsdConfig::defaults();
+    let mut d_fatal = Diagnostics::default();
+    assert!(!read_cupsd_conf(
+        &conf_post_limit[..],
+        "cupsd.conf",
+        &mut cfg_fatal,
+        &mut d_fatal
+    ));
+    assert!(d_fatal
+        .entries
+        .iter()
+        .any(|d| d.severity == Severity::Error && d.message.contains("Duplicate <Location")));
+
+    // Programmatic / non-fatal duplicate: first block open & unencrypted, second block hardened.
+    // Because runtime is first-match wins, audit MUST report MISSING_ADMIN_LOCATION_AUTH and ADMIN_PLAINTEXT_REMOTE!
+    let conf_open_first = br"
+Listen 0.0.0.0:631
+<Location /admin>
+  Order deny,allow
+</Location>
+<Location /admin>
+  AuthType Default
+  Require user @SYSTEM
+  Encryption Required
+  Order allow,deny
+</Location>
+";
+    let mut cfg_nf = CupsdConfig::defaults();
+    cfg_nf.fatal_errors = FatalErrors::NONE;
+    let mut d_nf = Diagnostics::default();
+    assert!(read_cupsd_conf(
+        &conf_open_first[..],
+        "cupsd.conf",
+        &mut cfg_nf,
+        &mut d_nf
+    ));
+    let report = audit_config(&Config {
+        cupsd: cfg_nf,
+        files: CupsFilesConfig::defaults(),
+    });
+    let codes: Vec<&str> = report.findings.iter().map(|f| f.code).collect();
+    assert!(codes.contains(&"MISSING_ADMIN_LOCATION_AUTH"));
+    assert!(codes.contains(&"ADMIN_PLAINTEXT_REMOTE"));
+
+    // Conversely, first block hardened + second block open -> active block IS hardened!
+    let conf_hardened_first = br"
+Listen 0.0.0.0:631
+<Location /admin>
+  AuthType Default
+  Require user @SYSTEM
+  Encryption Required
+  Order allow,deny
+</Location>
+<Location /admin>
+  Order deny,allow
+</Location>
+";
+    let mut cfg_nf2 = CupsdConfig::defaults();
+    cfg_nf2.fatal_errors = FatalErrors::NONE;
+    let mut d_nf2 = Diagnostics::default();
+    assert!(read_cupsd_conf(
+        &conf_hardened_first[..],
+        "cupsd.conf",
+        &mut cfg_nf2,
+        &mut d_nf2
+    ));
+    let report2 = audit_config(&Config {
+        cupsd: cfg_nf2,
+        files: CupsFilesConfig::defaults(),
+    });
+    let codes2: Vec<&str> = report2.findings.iter().map(|f| f.code).collect();
+    assert!(!codes2.contains(&"MISSING_ADMIN_LOCATION_AUTH"));
+    assert!(!codes2.contains(&"ADMIN_PLAINTEXT_REMOTE"));
+}
+
+#[test]
+fn cfg04_default_encryption_applies_to_policy_limits_and_synthesized_default_policy() {
+    let conf = br"
+<Policy custom>
+  <Limit Print-Job>
+    Order deny,allow
+  </Limit>
+  <Limit Validate-Job>
+    Encryption Never
+    Order deny,allow
+  </Limit>
+</Policy>
+DefaultEncryption Required
+";
+    let (cfg, diags) = parse_cupsd_conf(&conf[..], "cupsd.conf");
+    assert!(!diags.has_errors());
+    let pol = cfg.policies.iter().find(|p| p.name == "custom").unwrap();
+    let print_job = pol
+        .ops
+        .iter()
+        .find(|o| o.op == u32::from(ipp_codec::ops::op::PRINT_JOB))
+        .unwrap();
+    let validate_job = pol
+        .ops
+        .iter()
+        .find(|o| o.op == u32::from(ipp_codec::ops::op::VALIDATE_JOB))
+        .unwrap();
+    assert_eq!(print_job.loc.encryption, Encryption::Required);
+    assert!(!print_job.loc.explicit_encryption);
+    assert_eq!(validate_job.loc.encryption, Encryption::Never);
+    assert!(validate_job.loc.explicit_encryption);
+
+    // Synthesized default_policy() in load() and audit_readers() also inherits DefaultEncryption Required!
+    let (aud_cfg, rep) = audit_readers(
+        b"DefaultEncryption Required\n".as_slice(),
+        "cupsd.conf",
+        None::<(&[u8], &str)>,
+        "/etc/cups",
+    );
+    assert!(rep.ok);
+    let synth = aud_cfg
+        .cupsd
+        .policies
+        .iter()
+        .find(|p| p.name == "default")
+        .unwrap();
+    assert!(synth
+        .ops
+        .iter()
+        .all(|o| o.loc.encryption == Encryption::Required));
+
+    let dir = std::env::temp_dir().join(format!("pw-cfg04-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let paths = Paths::resolve(Some(&dir));
+    std::fs::write(&paths.cupsd_conf, b"DefaultEncryption Required\n").unwrap();
+    let loaded = load(&paths);
+    assert!(loaded.ok);
+    let loaded_pol = loaded
+        .config
+        .cupsd
+        .policies
+        .iter()
+        .find(|p| p.name == "default")
+        .unwrap();
+    assert!(loaded_pol
+        .ops
+        .iter()
+        .all(|o| o.loc.encryption == Encryption::Required));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn cfg05_config_file_symlink_and_permission_validation() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    let dir = std::env::temp_dir().join(format!("pw-cfg05-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let paths = Paths::resolve(Some(&dir));
+
+    let real_file = dir.join("real.conf");
+    std::fs::write(&real_file, b"LogLevel warn\n").unwrap();
+    std::fs::set_permissions(&real_file, std::fs::Permissions::from_mode(0o640)).unwrap();
+
+    // 1. Symlink cupsd.conf rejected by both load() and audit_paths().
+    symlink(&real_file, &paths.cupsd_conf).unwrap();
+    let sym_load = load(&paths);
+    assert!(!sym_load.ok);
+    assert!(sym_load
+        .diagnostics
+        .iter()
+        .any(|d| d.message.contains("symbolic link")));
+    let (_, sym_audit) = audit_paths(&paths);
+    assert!(!sym_audit.ok);
+    assert!(sym_audit
+        .diagnostics
+        .iter()
+        .any(|d| d.message.contains("symbolic link")));
+    std::fs::remove_file(&paths.cupsd_conf).unwrap();
+
+    // 2. Directory as cupsd.conf rejected as non-regular file.
+    std::fs::create_dir(&paths.cupsd_conf).unwrap();
+    let dir_load = load(&paths);
+    assert!(!dir_load.ok);
+    assert!(dir_load
+        .diagnostics
+        .iter()
+        .any(|d| d.message.contains("not a regular file")));
+    std::fs::remove_dir(&paths.cupsd_conf).unwrap();
+
+    // 3. Symlink cups-files.conf rejected by both load() and audit_paths().
+    std::fs::write(&paths.cupsd_conf, b"LogLevel warn\n").unwrap();
+    std::fs::set_permissions(&paths.cupsd_conf, std::fs::Permissions::from_mode(0o640)).unwrap();
+    symlink(&real_file, &paths.cups_files_conf).unwrap();
+    assert!(!load(&paths).ok);
+    assert!(!audit_paths(&paths).1.ok);
+    std::fs::remove_file(&paths.cups_files_conf).unwrap();
+
+    // 4. World-writable (0666) cupsd.conf rejected by load() and audit_paths().
+    std::fs::set_permissions(&paths.cupsd_conf, std::fs::Permissions::from_mode(0o666)).unwrap();
+    let ww_load = load(&paths);
+    assert!(!ww_load.ok);
+    assert!(ww_load
+        .diagnostics
+        .iter()
+        .any(|d| d.severity == Severity::Error && d.message.contains("world-writable")));
+    let (_, ww_audit) = audit_paths(&paths);
+    assert!(!ww_audit.ok);
+
+    // 5. Group-writable (0664) non-root cupsd.conf: allowed with warning under default CONFIG,
+    //    rejected when cups-files.conf enables `FatalErrors permissions`!
+    std::fs::set_permissions(&paths.cupsd_conf, std::fs::Permissions::from_mode(0o664)).unwrap();
+    let gw_ok = load(&paths);
+    assert!(gw_ok.ok);
+    assert!(gw_ok
+        .diagnostics
+        .iter()
+        .any(|d| d.severity == Severity::Warn && d.message.contains("group-writable")));
+
+    std::fs::write(&paths.cups_files_conf, b"FatalErrors config permissions\n").unwrap();
+    std::fs::set_permissions(
+        &paths.cups_files_conf,
+        std::fs::Permissions::from_mode(0o640),
+    )
+    .unwrap();
+    let gw_fatal = load(&paths);
+    assert!(!gw_fatal.ok);
+    assert!(gw_fatal
+        .diagnostics
+        .iter()
+        .any(|d| d.severity == Severity::Error && d.message.contains("group-writable")));
+    assert!(!audit_paths(&paths).1.ok);
+
+    // 6. Group-writable (0664) cups-files.conf that itself sets `FatalErrors permissions` -> rejected on re-check!
+    std::fs::set_permissions(&paths.cupsd_conf, std::fs::Permissions::from_mode(0o640)).unwrap();
+    std::fs::set_permissions(
+        &paths.cups_files_conf,
+        std::fs::Permissions::from_mode(0o664),
+    )
+    .unwrap();
+    assert!(!load(&paths).ok);
+    assert!(!audit_paths(&paths).1.ok);
+
+    // 7. Tight 0640 permissions on both -> succeeds cleanly with zero permission warnings!
+    std::fs::set_permissions(
+        &paths.cups_files_conf,
+        std::fs::Permissions::from_mode(0o640),
+    )
+    .unwrap();
+    let clean = load(&paths);
+    assert!(clean.ok);
+    assert!(!clean
+        .diagnostics
+        .iter()
+        .any(|d| d.message.contains("writable")));
+    assert!(audit_paths(&paths).1.ok);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cfg07_moved_directive_redacts_value() {
+    let conf = b"SetEnv API_SECRET hunter2-top-secret\nFileDevice No\n";
+    let (_cfg, diags) = parse_cupsd_conf(&conf[..], "cupsd.conf");
+    let setenv_diag = diags
+        .entries
+        .iter()
+        .find(|d| d.message.contains("Please move \"SetEnv\""))
+        .expect("expected moved diagnostic for SetEnv");
+    assert!(!setenv_diag.message.contains("API_SECRET"));
+    assert!(!setenv_diag.message.contains("hunter2-top-secret"));
+}
+
+#[test]
+fn ct01_and_ct04_listener_ssl_conflict_and_unix_ssl_rejected() {
+    // CT-01: Port + SSLPort conflict in both directions fails under FatalErrors::CONFIG.
+    for conf in [
+        b"Port 631\nSSLPort 631\n".as_slice(),
+        b"SSLPort 631\nPort 631\n".as_slice(),
+        b"Listen *:631\nSSLListen *:631\n".as_slice(),
+        b"Listen 127.0.0.1:8631\nSSLListen 127.0.0.1:8631\n".as_slice(),
+    ] {
+        let mut cfg = CupsdConfig::defaults();
+        let mut diags = Diagnostics::default();
+        assert!(!read_cupsd_conf(conf, "cupsd.conf", &mut cfg, &mut diags));
+        assert!(diags
+            .entries
+            .iter()
+            .any(|d| d.severity == Severity::Error && d.message.contains("Conflicting TLS")));
+        // Even before abort, the existing listener is upgraded fail-closed to ssl=true.
+        assert!(cfg.listeners.iter().any(|l| l.ssl));
+    }
+
+    // CT-01 under FatalErrors::NONE: error logged AND existing listener upgraded to ssl=true.
+    let mut cfg_nf = CupsdConfig::defaults();
+    cfg_nf.fatal_errors = FatalErrors::NONE;
+    let mut d_nf = Diagnostics::default();
+    assert!(read_cupsd_conf(
+        b"Listen 127.0.0.1:8631\nSSLListen 127.0.0.1:8631\n".as_slice(),
+        "cupsd.conf",
+        &mut cfg_nf,
+        &mut d_nf
+    ));
+    assert!(d_nf.has_errors());
+    assert_eq!(cfg_nf.listeners.len(), 1);
+    assert!(cfg_nf.listeners[0].ssl);
+
+    // CT-04: SSLListen / SSLPort with Unix socket path is rejected as an error and never added.
+    for conf in [
+        b"SSLListen /run/cups/cups.sock\n".as_slice(),
+        b"SSLPort /tmp/cups.sock\n".as_slice(),
+    ] {
+        let mut cfg = CupsdConfig::defaults();
+        let mut diags = Diagnostics::default();
+        assert!(!read_cupsd_conf(conf, "cupsd.conf", &mut cfg, &mut diags));
+        assert!(diags.has_errors());
+        assert_eq!(cfg.listeners, Vec::<Listener>::new());
+    }
+}
+
+#[test]
+fn ct05_server_keychain_explicit_flag_and_effective_resolution() {
+    use std::path::Path;
+
+    let def = CupsFilesConfig::defaults();
+    assert!(!def.server_keychain_explicit);
+    assert_eq!(
+        def.effective_server_keychain(Path::new("/opt/cups")),
+        Path::new("/opt/cups/ssl")
+    );
+    assert_eq!(
+        def.effective_server_keychain(Path::new("/etc/cups")),
+        Path::new("/etc/cups/ssl")
+    );
+
+    // Explicit `ServerKeychain /etc/cups/ssl` with different `ServerRoot /opt/cups` is honored!
+    let (explicit_etc, _, diags) = parse_cups_files_conf(
+        b"ServerRoot /opt/cups\nServerKeychain /etc/cups/ssl\n".as_slice(),
+        "cups-files.conf",
+        "/opt/cups",
+    );
+    assert!(!diags.has_errors());
+    assert!(explicit_etc.server_keychain_explicit);
+    assert_eq!(
+        explicit_etc.effective_server_keychain(Path::new("/opt/cups")),
+        Path::new("/etc/cups/ssl")
+    );
+
+    // Relative `ServerKeychain custom-ssl` resolves under server_root and sets explicit flag.
+    let (rel_kc, _, diags2) = parse_cups_files_conf(
+        b"ServerKeychain custom-ssl\n".as_slice(),
+        "cups-files.conf",
+        "/opt/cups",
+    );
+    assert!(!diags2.has_errors());
+    assert!(rel_kc.server_keychain_explicit);
+    assert_eq!(
+        rel_kc.effective_server_keychain(Path::new("/opt/cups")),
+        Path::new("/opt/cups/custom-ssl")
+    );
+
+    // Programmatic override without explicit flag is still respected.
+    let mut prog = CupsFilesConfig::defaults();
+    prog.server_keychain = Some("/var/lib/custom-ssl".into());
+    assert_eq!(
+        prog.effective_server_keychain(Path::new("/opt/cups")),
+        Path::new("/var/lib/custom-ssl")
+    );
+}
+
+#[test]
+fn sched02_sched08_auth05_and_audit_hardening() {
+    // SCHED-02: World-accessible and special mode bits on ConfigFilePerm/LogFilePerm rejected.
+    for bad in [
+        "ConfigFilePerm 0666\n",
+        "ConfigFilePerm 0644\n",
+        "ConfigFilePerm 0641\n",
+        "ConfigFilePerm 04640\n",
+        "LogFilePerm 0644\n",
+        "LogFilePerm 0666\n",
+        "LogFilePerm 02640\n",
+    ] {
+        let mut cfg = CupsFilesConfig::defaults();
+        let mut fatal = FatalErrors::CONFIG;
+        let mut diags = Diagnostics::default();
+        assert!(
+            !read_cups_files_conf(
+                bad.as_bytes(),
+                "cups-files.conf",
+                &mut cfg,
+                "/etc/cups",
+                &mut fatal,
+                &mut diags,
+                &|_| None,
+                &|_| None,
+            ),
+            "expected failure for {bad:?}"
+        );
+        assert!(diags.has_errors());
+        assert_eq!(cfg.config_file_perm, 0o640);
+        assert_eq!(cfg.log_file_perm, 0o640);
+    }
+
+    // Programmatic world-accessible perm caught by audit_config.
+    let mut world_cfg = Config {
+        cupsd: CupsdConfig::defaults(),
+        files: CupsFilesConfig::defaults(),
+    };
+    world_cfg.files.config_file_perm = 0o644;
+    let mut inert_loc = Location::new("/inert");
+    inert_loc
+        .deny
+        .push(HostMask::parse_one("evil.example.com").unwrap());
+    world_cfg.cupsd.locations.push(inert_loc);
+    let rep = audit_config(&world_cfg);
+    assert!(rep
+        .findings
+        .iter()
+        .any(|f| f.code == "WORLD_ACCESSIBLE_FILE_PERM" && f.severity == AuditSeverity::High));
+    assert!(rep
+        .findings
+        .iter()
+        .any(|f| f.code == "INERT_HOSTNAME_ACL" && f.severity == AuditSeverity::Warning));
+
+    // SCHED-08: Newly prohibited credential/TLS/CUPS env variables blocked in both PassEnv and SetEnv.
+    for var in [
+        "KRB5CCNAME",
+        "krb5ccname",
+        "KRB5_KTNAME",
+        "SSLKEYLOGFILE",
+        "sslkeylogfile",
+        "SSH_AUTH_SOCK",
+        "CUPS_SERVER",
+        "CUPS_ENCRYPTION",
+    ] {
+        assert!(is_prohibited_env(var), "{var} must be prohibited");
+        let pass_conf = format!("PassEnv {var}\n");
+        let mut c1 = CupsFilesConfig::defaults();
+        let mut f1 = FatalErrors::CONFIG;
+        let mut d1 = Diagnostics::default();
+        assert!(!read_cups_files_conf(
+            pass_conf.as_bytes(),
+            "f",
+            &mut c1,
+            "/etc/cups",
+            &mut f1,
+            &mut d1,
+            &|_| None,
+            &|_| None,
+        ));
+        assert_eq!(c1.pass_env, Vec::<String>::new());
+
+        let set_conf = format!("SetEnv {var} evil\n");
+        let mut c2 = CupsFilesConfig::defaults();
+        let mut f2 = FatalErrors::CONFIG;
+        let mut d2 = Diagnostics::default();
+        assert!(!read_cups_files_conf(
+            set_conf.as_bytes(),
+            "f",
+            &mut c2,
+            "/etc/cups",
+            &mut f2,
+            &mut d2,
+            &|_| None,
+            &|_| None,
+        ));
+        assert_eq!(c2.set_env, Vec::<(String, String)>::new());
+    }
+
+    // AUTH-05: Bounded default MaxClientsPerHost (32) with explicit override still supported.
+    let def_cupsd = CupsdConfig::defaults();
+    assert_eq!(def_cupsd.max_clients, 100);
+    assert_eq!(def_cupsd.max_clients_per_host, 32);
+    let (override_zero, d_zero) = parse_cupsd_conf(b"MaxClientsPerHost 0\n".as_slice(), "x");
+    assert!(!d_zero.has_errors());
+    assert_eq!(override_zero.max_clients_per_host, 0);
 }

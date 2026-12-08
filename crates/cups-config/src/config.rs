@@ -9,7 +9,7 @@ use std::net::ToSocketAddrs;
 use crate::acl::{parse_aaa, AaaResult, Diag, Location, Severity};
 use crate::lexer::{ConfLine, ConfLines};
 use crate::types::{
-    limit, AccessLogLevel, AuthLevel, AuthType, BrowseProtocols, Encryption, FatalErrors,
+    limit, AccessLogLevel, AuthLevel, AuthType, BrowseProtocols, Encryption, FatalErrors, HostMask,
     ListenAddr, Listener, LogLevel, LogTimeFormat, OrderType, PeerCred, PrintcapFormat, Sandboxing,
     TlsOptions, TlsVersion,
 };
@@ -273,6 +273,7 @@ pub struct PolicyOp {
 
 /// Everything parsed from `cups-files.conf`.
 #[derive(Debug, Clone)]
+#[allow(clippy::struct_excessive_bools)] // flat config surface mirrors upstream cups-files.conf
 pub struct CupsFilesConfig {
     /// `AccessLog` path.
     pub access_log: Option<String>,
@@ -292,6 +293,10 @@ pub struct CupsFilesConfig {
     pub server_bin: Option<String>,
     /// `ServerKeychain`.
     pub server_keychain: Option<String>,
+    /// `true` when `ServerKeychain` was explicitly set in `cups-files.conf`
+    /// (allowing callers to distinguish explicit `ServerKeychain /etc/cups/ssl`
+    /// from the compiled default when `ServerRoot` differs).
+    pub server_keychain_explicit: bool,
     /// `RequestRoot` (spool dir).
     pub request_root: Option<String>,
     /// `CacheDir`.
@@ -396,7 +401,7 @@ impl CupsdConfig {
             error_policy: Some("stop-printer".to_string()),
 
             max_clients: 100,
-            max_clients_per_host: 0,
+            max_clients_per_host: 32,
             max_request_size: 0,
             timeout: 900,
             keep_alive: true,
@@ -461,6 +466,7 @@ impl CupsFilesConfig {
             server_root: Some("/etc/cups".to_string()),
             server_bin: Some("/usr/lib/cups".to_string()),
             server_keychain: Some("/etc/cups/ssl".to_string()),
+            server_keychain_explicit: false,
             request_root: Some("/var/spool/cups".to_string()),
             cache_dir: Some("/var/cache/cups".to_string()),
             data_dir: Some("/usr/share/cups".to_string()),
@@ -493,6 +499,27 @@ impl CupsFilesConfig {
             oauth_groups: Vec::new(),
         }
     }
+
+    /// Resolve the effective TLS keychain directory for `server_root`.
+    ///
+    /// Honors an explicit `ServerKeychain` directive (including explicit
+    /// `ServerKeychain /etc/cups/ssl` when `server_root` differs from `/etc/cups`)
+    /// as well as programmatic overrides of `server_keychain`; otherwise defaults
+    /// to `{server_root}/ssl`.
+    #[must_use]
+    pub fn effective_server_keychain(&self, server_root: &std::path::Path) -> std::path::PathBuf {
+        match self.server_keychain.as_deref() {
+            Some(kc)
+                if !kc.is_empty()
+                    && (self.server_keychain_explicit
+                        || kc != "/etc/cups/ssl"
+                        || server_root == std::path::Path::new("/etc/cups")) =>
+            {
+                std::path::PathBuf::from(kc)
+            }
+            _ => server_root.join("ssl"),
+        }
+    }
 }
 
 fn cups_version_major() -> u32 {
@@ -521,10 +548,12 @@ pub static PROHIBITED_ENV: &[&str] = &[
     "CUPS_CACHEDIR",
     "CUPS_DATADIR",
     "CUPS_DOCROOT",
+    "CUPS_ENCRYPTION",
     "CUPS_FILETYPE",
     "CUPS_FONTPATH",
     "CUPS_MAX_MESSAGE",
     "CUPS_REQUESTROOT",
+    "CUPS_SERVER",
     "CUPS_SERVERBIN",
     "CUPS_SERVERROOT",
     "CUPS_STATEDIR",
@@ -536,6 +565,8 @@ pub static PROHIBITED_ENV: &[&str] = &[
     "HTTPS_PROXY",
     "HTTP_PROXY",
     "IFS",
+    "KRB5CCNAME",
+    "KRB5_KTNAME",
     "LANG",
     "LD_AUDIT",
     "LD_DEBUG",
@@ -555,6 +586,8 @@ pub static PROHIBITED_ENV: &[&str] = &[
     "RUBYLIB",
     "SERVER_ADMIN",
     "SOFTWARE",
+    "SSH_AUTH_SOCK",
+    "SSLKEYLOGFILE",
     "TMPDIR",
     "USER",
 ];
@@ -1048,7 +1081,9 @@ pub fn read_cupsd_conf<R: BufRead>(
             let ssl =
                 name.eq_ignore_ascii_case("SSLPort") || name.eq_ignore_ascii_case("SSLListen");
             let v = line.value.as_deref().unwrap();
-            add_listeners(cfg, v, ssl, ln, filename, diags);
+            if !add_listeners(cfg, v, ssl, ln, filename, diags) {
+                return false;
+            }
         } else if name.eq_ignore_ascii_case("BrowseProtocols")
             || name.eq_ignore_ascii_case("BrowseLocalProtocols")
         {
@@ -1063,7 +1098,7 @@ pub fn read_cupsd_conf<R: BufRead>(
                             ln,
                             filename
                         );
-                        break;
+                        fatal_cfg!();
                     }
                 },
                 None => {
@@ -1242,10 +1277,14 @@ pub fn read_cupsd_conf<R: BufRead>(
                 }
             }
         } else if MOVED.iter().any(|d| d.eq_ignore_ascii_case(name)) {
-            info!(ln, "Please move \"{}{}\" on line {} of {} to the {} file; this will become an error in a future release.",
-                  name,
-                  line.value.as_deref().map(|v| format!(" {v}")).unwrap_or_default(),
-                  ln, filename, "cups-files.conf");
+            info!(
+                ln,
+                "Please move \"{}\" on line {} of {} to the {} file; this will become an error in a future release.",
+                name,
+                ln,
+                filename,
+                "cups-files.conf"
+            );
         } else {
             let value = line.value.as_deref();
             let mut sink = diags.sink(filename);
@@ -1263,14 +1302,48 @@ pub fn read_cupsd_conf<R: BufRead>(
             }
         }
     }
-    // Apply the final `DefaultEncryption` uniformly to all locations that did
-    // not specify an explicit `Encryption` directive, regardless of file order.
+    // Apply the final `DefaultEncryption` uniformly to all `<Location>` and
+    // `<Policy><Limit>` blocks that did not specify an explicit `Encryption`
+    // directive, regardless of file order.
     for loc in &mut cfg.locations {
         if !loc.explicit_encryption {
             loc.encryption = cfg.default_encryption;
         }
     }
+    for pol in &mut cfg.policies {
+        apply_default_encryption_to_policy(pol, cfg.default_encryption);
+    }
     true
+}
+
+/// Apply `default_enc` to every `<Policy><Limit>` location without an explicit
+/// `Encryption` directive.
+pub(crate) fn apply_default_encryption_to_policy(pol: &mut Policy, default_enc: Encryption) {
+    for op in &mut pol.ops {
+        if !op.loc.explicit_encryption {
+            op.loc.encryption = default_enc;
+        }
+    }
+}
+
+/// Canonicalize a `<Location>` path for duplicate detection and audit matching.
+pub(crate) fn canonicalize_location_path(path: &str) -> String {
+    let without_query = path.split_once(['?', '#']).map_or(path, |(p, _)| p);
+    if !without_query.starts_with('/') {
+        return without_query.to_string();
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in without_query.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        parts.push(seg);
+    }
+    if parts.is_empty() {
+        "/".to_string()
+    } else {
+        format!("/{}", parts.join("/"))
+    }
 }
 
 /// Add a `ServerAlias` honoring `*`/case folding like `cupsdAddAlias`.
@@ -1331,6 +1404,7 @@ fn parse_ssl_options(
 }
 
 /// `get_address()` + listener dedup/append — port of the Listen/Port block.
+/// Returns `false` when a fatal listener configuration error occurs.
 fn add_listeners(
     cfg: &mut CupsdConfig,
     value: &str,
@@ -1338,9 +1412,22 @@ fn add_listeners(
     ln: usize,
     filename: &str,
     diags: &mut Diagnostics,
-) {
+) -> bool {
+    let fatal = cfg.fatal_errors;
+
     // Domain socket.
     if value.starts_with('/') {
+        if ssl {
+            diags.entries.push(Diagnostic {
+                severity: Severity::Error,
+                file: filename.to_string(),
+                line: ln,
+                message: format!(
+                    "TLS is not supported on Unix domain socket listener \"{value}\" on line {ln} of {filename}; use Listen instead."
+                ),
+            });
+            return !fatal.has(FatalErrors::CONFIG);
+        }
         let path = value;
         if path.len() > 100 {
             diags.entries.push(Diagnostic {
@@ -1349,7 +1436,7 @@ fn add_listeners(
                 line: ln,
                 message: format!("Ignoring Listen address {value} at line {ln} - too long."),
             });
-            return;
+            return true;
         }
         let addr = ListenAddr::Unix(std::path::PathBuf::from(path));
         if cfg.listeners.iter().any(|l| l.addr == addr) {
@@ -1359,10 +1446,10 @@ fn add_listeners(
                 line: ln,
                 message: format!("Duplicate listen address \"{value}\" ignored."),
             });
-            return;
+            return true;
         }
-        cfg.listeners.push(Listener { addr, ssl });
-        return;
+        cfg.listeners.push(Listener { addr, ssl: false });
+        return true;
     }
 
     // host:port / [v6]:port / host / port / *
@@ -1383,20 +1470,37 @@ fn add_listeners(
                     line: ln,
                     message: format!("Hostname lookup for \"{h}\" failed."),
                 });
-                return;
+                return !fatal.has(FatalErrors::LISTEN);
             }
         }
     };
 
     for a in addrs {
         let addr = ListenAddr::Tcp(a);
-        if cfg.listeners.iter().any(|l| l.addr == addr) {
-            diags.entries.push(Diagnostic {
-                severity: Severity::Warn,
-                file: filename.to_string(),
-                line: ln,
-                message: format!("Duplicate listen address \"{value}\" ignored."),
-            });
+        if let Some(existing) = cfg.listeners.iter_mut().find(|l| l.addr == addr) {
+            if existing.ssl == ssl {
+                diags.entries.push(Diagnostic {
+                    severity: Severity::Warn,
+                    file: filename.to_string(),
+                    line: ln,
+                    message: format!("Duplicate listen address \"{value}\" ignored."),
+                });
+            } else {
+                // Fail closed even when FatalErrors::CONFIG is disabled: never
+                // silently serve cleartext on an address configured with SSL.
+                existing.ssl = true;
+                diags.entries.push(Diagnostic {
+                    severity: Severity::Error,
+                    file: filename.to_string(),
+                    line: ln,
+                    message: format!(
+                        "Conflicting TLS and plaintext listener configuration for \"{value}\" on line {ln} of {filename}."
+                    ),
+                });
+                if fatal.has(FatalErrors::CONFIG) {
+                    return false;
+                }
+            }
             continue;
         }
         cfg.listeners.push(Listener {
@@ -1409,6 +1513,7 @@ fn add_listeners(
             }
         }
     }
+    true
 }
 
 /// Split `host:port`/`[v6]:port`/bare forms (port of `get_address`).
@@ -1456,17 +1561,21 @@ fn read_location<R: BufRead>(
 ) -> bool {
     let fatal = cfg.fatal_errors;
 
+    let canonical_path = canonicalize_location_path(path);
     if cfg
         .locations
         .iter()
-        .any(|l| l.path == path && l.limit == limit::ALL)
+        .any(|l| canonicalize_location_path(&l.path) == canonical_path)
     {
         diags.entries.push(Diagnostic {
-            severity: Severity::Warn,
+            severity: Severity::Error,
             file: filename.to_string(),
             line: start_ln,
             message: format!("Duplicate <Location {path}> on line {start_ln} of {filename}."),
         });
+        if fatal.has(FatalErrors::CONFIG) {
+            return false;
+        }
     }
 
     let parent_idx = cfg.locations.len();
@@ -1474,8 +1583,11 @@ fn read_location<R: BufRead>(
     parent.encryption = cfg.default_encryption;
     cfg.locations.push(parent.clone());
 
-    // `loc` = index of the currently-edited location.
-    let mut cur_idx = parent_idx;
+    // `cur_idx` = index of the currently-edited location (`None` when inside an
+    // invalid `<Limit>` block under `FatalErrors::NONE` so directives do not
+    // corrupt the parent location).
+    let mut cur_idx: Option<usize> = Some(parent_idx);
+    let mut discarded_loc: Option<Location> = None;
 
     for line in lines.by_ref() {
         let line = match line {
@@ -1512,7 +1624,10 @@ fn read_location<R: BufRead>(
             // Child copy of parent with a method bitmask.
             let mut child = cfg.locations[parent_idx].clone();
             child.limit = 0;
+            let mut had_invalid = false;
+            let mut saw_token = false;
             for m in v.split_whitespace() {
+                saw_token = true;
                 let bits = if m.eq_ignore_ascii_case("ALL") {
                     limit::ALL
                 } else if m.eq_ignore_ascii_case("GET") {
@@ -1531,25 +1646,47 @@ fn read_location<R: BufRead>(
                     limit::DELETE
                 } else {
                     diags.entries.push(Diagnostic {
-                        severity: Severity::Warn,
+                        severity: Severity::Error,
                         file: filename.to_string(),
                         line: ln,
-                        message: format!("Unknown request type {m} on line {ln} of {filename}."),
+                        message: format!(
+                            "Unknown request type \"{m}\" on line {ln} of {filename}."
+                        ),
                     });
+                    had_invalid = true;
                     0
                 };
                 child.limit |= bits;
+            }
+            if !saw_token {
+                diags.entries.push(Diagnostic {
+                    severity: Severity::Error,
+                    file: filename.to_string(),
+                    line: ln,
+                    message: format!("Syntax error on line {ln} of {filename}."),
+                });
+                had_invalid = true;
+            }
+            if had_invalid && fatal.has(FatalErrors::CONFIG) {
+                return false;
+            }
+            if child.limit == 0 {
+                cur_idx = None;
+                discarded_loc = Some(child);
+                continue;
             }
             if name.eq_ignore_ascii_case("<LimitExcept") {
                 child.limit ^= limit::ALL;
             }
             cfg.locations[parent_idx].limit &= !child.limit;
             cfg.locations.push(child);
-            cur_idx = cfg.locations.len() - 1;
+            cur_idx = Some(cfg.locations.len() - 1);
+            discarded_loc = None;
         } else if name.eq_ignore_ascii_case("</Limit>")
             || name.eq_ignore_ascii_case("</LimitExcept>")
         {
-            cur_idx = parent_idx;
+            cur_idx = Some(parent_idx);
+            discarded_loc = None;
         } else if line.value.is_none() {
             diags.entries.push(Diagnostic {
                 severity: Severity::Error,
@@ -1562,7 +1699,11 @@ fn read_location<R: BufRead>(
             }
         } else {
             let mut sink = diags.sink(filename);
-            match parse_aaa(&mut cfg.locations[cur_idx], &line, &mut sink, filename) {
+            let target = match cur_idx {
+                Some(idx) => &mut cfg.locations[idx],
+                None => discarded_loc.as_mut().unwrap(),
+            };
+            match parse_aaa(target, &line, &mut sink, filename) {
                 AaaResult::Ok => {}
                 AaaResult::Unknown => {
                     sink.log(
@@ -1673,7 +1814,10 @@ fn read_policy<R: BufRead>(
             };
 
             cur_ops.clear();
+            let mut had_invalid_op = false;
+            let mut saw_token = false;
             for opname in v.split_whitespace() {
+                saw_token = true;
                 if cur_ops.len() >= 100 {
                     diags.entries.push(Diagnostic {
                         severity: Severity::Error,
@@ -1681,28 +1825,42 @@ fn read_policy<R: BufRead>(
                         line: ln,
                         message: format!("Too many operations listed on line {ln} of {filename}."),
                     });
+                    if fatal.has(FatalErrors::CONFIG) {
+                        return false;
+                    }
                     break;
                 }
                 if opname.eq_ignore_ascii_case("All") {
                     cur_ops.push(ipp_codec::ops::op::ANY_OPERATION);
+                } else if let Some(op) = ipp_codec::ops::op::value(opname) {
+                    cur_ops.push(u32::from(op));
                 } else {
-                    match ipp_codec::ops::op::value(opname) {
-                        Some(op) => cur_ops.push(u32::from(op)),
-                        None => diags.entries.push(Diagnostic {
-                            severity: Severity::Error,
-                            file: filename.to_string(),
-                            line: ln,
-                            message: format!(
-                                "Bad IPP operation name \"{opname}\" on line {ln} of {filename}."
-                            ),
-                        }),
-                    }
+                    diags.entries.push(Diagnostic {
+                        severity: Severity::Error,
+                        file: filename.to_string(),
+                        line: ln,
+                        message: format!(
+                            "Bad IPP operation name \"{opname}\" on line {ln} of {filename}."
+                        ),
+                    });
+                    had_invalid_op = true;
                 }
             }
-            if cur_ops.is_empty() {
-                cur_ops.push(ipp_codec::ops::op::ANY_OPERATION);
+            if !saw_token {
+                diags.entries.push(Diagnostic {
+                    severity: Severity::Error,
+                    file: filename.to_string(),
+                    line: ln,
+                    message: format!("Syntax error on line {ln} of {filename}."),
+                });
+                had_invalid_op = true;
             }
-            cur_loc = Some(Location::new(name));
+            if had_invalid_op && fatal.has(FatalErrors::CONFIG) {
+                return false;
+            }
+            let mut pol_loc = Location::new(name);
+            pol_loc.encryption = cfg.default_encryption;
+            cur_loc = Some(pol_loc);
         } else if lname.eq_ignore_ascii_case("</Limit>") && cur_loc.is_some() {
             let loc = cur_loc.take().unwrap();
             for &op in &cur_ops {
@@ -1962,6 +2120,12 @@ pub fn default_policy() -> Policy {
         &[ops::CUPS_AUTHENTICATE_JOB],
         auth_loc(&["@OWNER", "@SYSTEM"]),
     );
+
+    // CUPS-Get-PPD — restrict to @LOCAL rather than falling through to <Limit All>.
+    let mut ppd_loc = Location::new("<policy>");
+    ppd_loc.order = OrderType::Deny;
+    ppd_loc.allow.push(HostMask::Name("@LOCAL".into()));
+    add(&[ops::CUPS_GET_PPD], ppd_loc);
 
     // <Limit All> fallback — anonymous.
     p.ops.push(PolicyOp {

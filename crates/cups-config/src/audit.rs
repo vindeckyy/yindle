@@ -6,16 +6,143 @@
 //! wildcard listeners, weak TLS settings, or missing admin restrictions.
 
 use std::fmt::Write as _;
-use std::io::BufRead;
+use std::io::{BufRead, Read as _};
 
-use crate::acl::Severity;
+use crate::acl::{Location, Severity};
 use crate::config::{
-    default_listeners, default_policy, read_cups_files_conf, read_cupsd_conf, CupsFilesConfig,
-    CupsdConfig, Diagnostic, Diagnostics,
+    apply_default_encryption_to_policy, canonicalize_location_path, default_listeners,
+    default_policy, read_cups_files_conf, read_cupsd_conf, CupsFilesConfig, CupsdConfig,
+    Diagnostic, Diagnostics, Policy,
 };
 use crate::lexer::ConfLines;
-use crate::types::{AuthLevel, AuthType, Encryption, ListenAddr, Sandboxing, Satisfy, TlsVersion};
-use crate::{Config, Paths};
+use crate::types::{
+    limit, AuthLevel, AuthType, Encryption, FatalErrors, HostMask, ListenAddr, Sandboxing, Satisfy,
+    TlsVersion,
+};
+use crate::{open_config_file, Config, Paths};
+
+/// Every mutating IPP operation that must be covered by an explicit `<Limit>`
+/// inside a `<Policy>` rather than silently falling through to `<Limit All>`.
+pub const MUTATING_IPP_OPS: &[u16] = {
+    use ipp_codec::ops::op;
+    &[
+        op::PRINT_JOB,
+        op::PRINT_URI,
+        op::CREATE_JOB,
+        op::SEND_DOCUMENT,
+        op::SEND_URI,
+        op::CANCEL_JOB,
+        op::HOLD_JOB,
+        op::RELEASE_JOB,
+        op::RESTART_JOB,
+        op::PAUSE_PRINTER,
+        op::RESUME_PRINTER,
+        op::PURGE_JOBS,
+        op::SET_PRINTER_ATTRIBUTES,
+        op::SET_JOB_ATTRIBUTES,
+        op::CREATE_JOB_SUBSCRIPTIONS,
+        op::RENEW_SUBSCRIPTION,
+        op::CANCEL_SUBSCRIPTION,
+        op::ENABLE_PRINTER,
+        op::DISABLE_PRINTER,
+        op::PAUSE_PRINTER_AFTER_CURRENT_JOB,
+        op::HOLD_NEW_JOBS,
+        op::RELEASE_HELD_NEW_JOBS,
+        op::DEACTIVATE_PRINTER,
+        op::ACTIVATE_PRINTER,
+        op::RESTART_PRINTER,
+        op::SHUTDOWN_PRINTER,
+        op::STARTUP_PRINTER,
+        op::REPROCESS_JOB,
+        op::CANCEL_CURRENT_JOB,
+        op::SUSPEND_CURRENT_JOB,
+        op::RESUME_JOB,
+        op::PROMOTE_JOB,
+        op::SCHEDULE_JOB_AFTER,
+        op::CANCEL_JOBS,
+        op::CANCEL_MY_JOBS,
+        op::CLOSE_JOB,
+        op::CUPS_ADD_MODIFY_PRINTER,
+        op::CUPS_DELETE_PRINTER,
+        op::CUPS_ADD_MODIFY_CLASS,
+        op::CUPS_DELETE_CLASS,
+        op::CUPS_ACCEPT_JOBS,
+        op::CUPS_REJECT_JOBS,
+        op::CUPS_SET_DEFAULT,
+        op::CUPS_MOVE_JOB,
+        op::CUPS_AUTHENTICATE_JOB,
+    ]
+};
+
+/// Secondary mutating IPP operations whose runtime authorization falls back to a
+/// canonical parent operation before `<Limit All>`.
+const FALLBACK_MUTATING_IPP_OPS: &[(u16, u16)] = {
+    use ipp_codec::ops::op;
+    &[
+        (op::CANCEL_DOCUMENT, op::CANCEL_JOB),
+        (op::SET_DOCUMENT_ATTRIBUTES, op::SET_JOB_ATTRIBUTES),
+        (op::RESUBMIT_JOB, op::RESTART_JOB),
+        (op::CUPS_CREATE_LOCAL_PRINTER, op::CUPS_ADD_MODIFY_PRINTER),
+    ]
+};
+
+/// Enumerate every mutating IPP operation in [`MUTATING_IPP_OPS`] (and
+/// fallback-mapped mutating ops) that is not covered by an explicit `<Limit>`
+/// in `policy`.
+#[must_use]
+pub fn uncovered_mutating_ops(policy: &Policy) -> Vec<u16> {
+    let has_op = |code: u16| policy.ops.iter().any(|p| p.op == u32::from(code));
+    let mut missing = Vec::new();
+    for &op in MUTATING_IPP_OPS {
+        if !has_op(op) {
+            missing.push(op);
+        }
+    }
+    for &(op, parent) in FALLBACK_MUTATING_IPP_OPS {
+        if !has_op(op) && !has_op(parent) {
+            missing.push(op);
+        }
+    }
+    missing
+}
+
+/// Select the active `<Location>` matching `(req_path, method_bit)` using the
+/// exact same longest-prefix, narrowest-method-mask, first-match tie-break
+/// semantics as `authz::find_best_location`.
+fn active_location_for<'a>(
+    locations: &'a [Location],
+    req_path: &str,
+    method_bit: u32,
+) -> Option<&'a Location> {
+    let req_canon = canonicalize_location_path(req_path);
+    let mut best: Option<(&Location, usize, u32)> = None;
+    for loc in locations {
+        if (loc.limit & method_bit) == 0 {
+            continue;
+        }
+        let lp = canonicalize_location_path(&loc.path);
+        let match_len = if lp == "/" {
+            1
+        } else if req_canon == lp
+            || (req_canon.starts_with(&lp) && req_canon.as_bytes().get(lp.len()) == Some(&b'/'))
+        {
+            lp.len()
+        } else {
+            continue;
+        };
+        let specificity = loc.limit.count_ones();
+        let replace = match best {
+            None => true,
+            Some((_, best_len, best_spec)) => {
+                match_len > best_len || (match_len == best_len && specificity < best_spec)
+            }
+        };
+        if replace {
+            best = Some((loc, match_len, specificity));
+        }
+    }
+    best.map(|(loc, _, _)| loc)
+}
 
 /// Classification of one directive encountered in `cupsd.conf` or `cups-files.conf`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -531,32 +658,38 @@ pub fn audit_config(cfg: &Config) -> ConfigAuditReport {
         }
     }
 
-    // 8. Missing `/admin` restriction
-    let has_admin_loc = cfg
-        .cupsd
-        .locations
-        .iter()
-        .any(|l| l.path == "/admin" && l.auth_level != AuthLevel::Anon);
-    if !has_admin_loc {
+    // 8. Missing `/admin` restriction (evaluate the active first-match blocks
+    //    that `authz` selects at runtime for GET and POST on `/admin`).
+    let active_admin_blocks: Vec<&Location> = [limit::GET, limit::POST]
+        .into_iter()
+        .filter_map(|bit| active_location_for(&cfg.cupsd.locations, "/admin", bit))
+        .collect();
+    let admin_is_authenticated = active_admin_blocks.len() == 2
+        && active_admin_blocks.iter().all(|l| {
+            canonicalize_location_path(&l.path) == "/admin" && l.auth_level != AuthLevel::Anon
+        });
+    if !admin_is_authenticated {
         findings.push(SecurityFinding {
             severity: AuditSeverity::Warning,
             code: "MISSING_ADMIN_LOCATION_AUTH",
-            message: "No authenticated `<Location /admin>` block is configured.".into(),
+            message: "No authenticated `<Location /admin>` block covers GET/POST requests.".into(),
             remediation: "Add `<Location /admin>` with `AuthType Default` and `Require user @SYSTEM`.".into(),
         });
     }
 
-    // 9. Remote listener without TLS on /admin
+    // 9. Remote listener without TLS on active `/admin` block(s)
     if has_non_loopback {
-        if let Some(admin) = cfg.cupsd.locations.iter().find(|l| l.path == "/admin") {
-            if !matches!(admin.encryption, Encryption::Required | Encryption::Always) {
-                findings.push(SecurityFinding {
-                    severity: AuditSeverity::Warning,
-                    code: "ADMIN_PLAINTEXT_REMOTE",
-                    message: "`<Location /admin>` does not require TLS while listening on a non-loopback address.".into(),
-                    remediation: "Add `Encryption Required` inside `<Location /admin>`.".into(),
-                });
-            }
+        let admin_plaintext = active_admin_blocks.iter().any(|l| {
+            canonicalize_location_path(&l.path) == "/admin"
+                && !matches!(l.encryption, Encryption::Required | Encryption::Always)
+        });
+        if admin_plaintext {
+            findings.push(SecurityFinding {
+                severity: AuditSeverity::Warning,
+                code: "ADMIN_PLAINTEXT_REMOTE",
+                message: "`<Location /admin>` does not require TLS while listening on a non-loopback address.".into(),
+                remediation: "Add `Encryption Required` inside `<Location /admin>`.".into(),
+            });
         }
     }
 
@@ -615,6 +748,77 @@ pub fn audit_config(cfg: &Config) -> ConfigAuditReport {
             code: "UNLIMITED_CLIENTS",
             message: "`MaxClients 0` allows unbounded concurrent connections.".into(),
             remediation: "Set a bounded `MaxClients` (e.g. `100`) in cupsd.conf.".into(),
+        });
+    }
+
+    // 14. AZ-01: Uncovered mutating IPP operations in `<Policy>` blocks
+    for pol in &cfg.cupsd.policies {
+        let missing = uncovered_mutating_ops(pol);
+        if !missing.is_empty() {
+            let names: Vec<&str> = missing
+                .iter()
+                .map(|&op| ipp_codec::ops::op::name(op))
+                .collect();
+            let anon_fallback = pol
+                .ops
+                .iter()
+                .find(|o| o.op == ipp_codec::ops::op::ANY_OPERATION)
+                .is_some_and(|o| o.loc.auth_level == AuthLevel::Anon && o.loc.names.is_empty());
+            findings.push(SecurityFinding {
+                severity: if anon_fallback {
+                    AuditSeverity::High
+                } else {
+                    AuditSeverity::Warning
+                },
+                code: "POLICY_UNCOVERED_MUTATING_OPS",
+                message: format!(
+                    "<Policy {}> omits explicit <Limit> coverage for {} mutating IPP operation(s): {}{}.",
+                    pol.name,
+                    missing.len(),
+                    names.join(", "),
+                    if anon_fallback {
+                        " (falling through to anonymous <Limit All>)"
+                    } else {
+                        ""
+                    }
+                ),
+                remediation: "Add every mutating IPP operation to an explicit authenticated `<Limit>` block inside `<Policy>`.".into(),
+            });
+        }
+    }
+
+    // 15. SCHED-02: World-accessible ConfigFilePerm / LogFilePerm
+    if (cfg.files.config_file_perm & 0o007) != 0 || (cfg.files.log_file_perm & 0o007) != 0 {
+        findings.push(SecurityFinding {
+            severity: AuditSeverity::High,
+            code: "WORLD_ACCESSIBLE_FILE_PERM",
+            message: format!(
+                "ConfigFilePerm (0{:03o}) or LogFilePerm (0{:03o}) grants world-accessible permissions.",
+                cfg.files.config_file_perm, cfg.files.log_file_perm
+            ),
+            remediation: "Set `ConfigFilePerm 0640` and `LogFilePerm 0640` (or `0600`) in cups-files.conf.".into(),
+        });
+    }
+
+    // 16. CFG-02: Inert hostname/domain masks remaining in ACLs
+    let has_inert_host_mask = |loc: &Location| {
+        loc.allow
+            .iter()
+            .chain(loc.deny.iter())
+            .any(|m| matches!(m, HostMask::Name(s) if !s.starts_with('@')))
+    };
+    if cfg.cupsd.locations.iter().any(has_inert_host_mask)
+        || cfg
+            .cupsd
+            .policies
+            .iter()
+            .any(|p| p.ops.iter().any(|o| has_inert_host_mask(&o.loc)))
+    {
+        findings.push(SecurityFinding {
+            severity: AuditSeverity::Warning,
+            code: "INERT_HOSTNAME_ACL",
+            message: "One or more `Allow`/`Deny` rules contain unresolved hostname or domain masks that cannot match remote peers.".into(),
+            remediation: "Replace hostname/domain ACLs with explicit IP/CIDR masks, `@LOCAL`, or `@IF(name)`.".into(),
         });
     }
 
@@ -696,7 +900,9 @@ pub fn audit_readers<R1: BufRead, R2: BufRead>(
     }
 
     if !cupsd_cfg.policies.iter().any(|p| p.name == "default") {
-        cupsd_cfg.policies.push(default_policy());
+        let mut pol = default_policy();
+        apply_default_encryption_to_policy(&mut pol, cupsd_cfg.default_encryption);
+        cupsd_cfg.policies.push(pol);
     }
     if cupsd_cfg.default_policy.is_none() {
         cupsd_cfg.default_policy = Some("default".to_string());
@@ -726,32 +932,99 @@ pub fn audit_paths(paths: &Paths) -> (Config, ConfigAuditReport) {
     let files_name = paths.cups_files_conf.to_string_lossy().to_string();
     let cupsd_name = paths.cupsd_conf.to_string_lossy().to_string();
 
-    let files_bytes = std::fs::read(&paths.cups_files_conf).ok();
-    let Ok(cupsd_bytes) = std::fs::read(&paths.cupsd_conf) else {
+    let mut pre_diags = Diagnostics::default();
+    let mut pre_ok = true;
+    let mut fatal = FatalErrors::default();
+
+    let files_bytes: Option<Vec<u8>> =
+        match open_config_file(&paths.cups_files_conf, true, fatal, &mut pre_diags) {
+            Ok(Some((mut f, files_meta))) => {
+                let mut buf = Vec::new();
+                if f.read_to_end(&mut buf).is_ok() {
+                    // Inspect `FatalErrors` from cups-files.conf so permission checks on
+                    // both files honor `FatalErrors permissions`.
+                    let mut tmp_files = CupsFilesConfig::defaults();
+                    let mut tmp_diags = Diagnostics::default();
+                    let _ = read_cups_files_conf(
+                        &buf[..],
+                        &files_name,
+                        &mut tmp_files,
+                        &server_root,
+                        &mut fatal,
+                        &mut tmp_diags,
+                        &|_| None,
+                        &|_| None,
+                    );
+                    #[cfg(unix)]
+                    if fatal.has(FatalErrors::PERMISSIONS) {
+                        if let Some((uid, mode)) = files_meta {
+                            if !crate::check_config_file_permissions(
+                                &files_name,
+                                uid,
+                                mode,
+                                crate::current_effective_uid(),
+                                fatal,
+                                &mut pre_diags,
+                            ) {
+                                pre_ok = false;
+                            }
+                        }
+                    }
+                    #[cfg(not(unix))]
+                    let _ = files_meta;
+                    Some(buf)
+                } else {
+                    pre_ok = false;
+                    None
+                }
+            }
+            Ok(None) => None,
+            Err(()) => {
+                pre_ok = false;
+                None
+            }
+        };
+
+    let mut cupsd_bytes = Vec::new();
+    let cupsd_read_ok = if let Ok(Some((mut f, _))) =
+        open_config_file(&paths.cupsd_conf, false, fatal, &mut pre_diags)
+    {
+        f.read_to_end(&mut cupsd_bytes).is_ok()
+    } else {
+        false
+    };
+    if !cupsd_read_ok {
         let cfg = Config {
             cupsd: CupsdConfig::defaults(),
             files: CupsFilesConfig::defaults(),
         };
         let mut report = audit_config(&cfg);
         report.ok = false;
-        report.diagnostics.push(Diagnostic {
-            severity: Severity::Error,
-            file: cupsd_name,
-            line: 0,
-            message: format!("Unable to open \"{}\".", paths.cupsd_conf.display()),
-        });
+        report.diagnostics = pre_diags.entries;
         return (cfg, report);
-    };
+    }
 
     let files_arg = files_bytes
         .as_deref()
         .map(|b| (std::io::Cursor::new(b), files_name.as_str()));
-    audit_readers(
+    let (cfg, mut report) = audit_readers(
         std::io::Cursor::new(cupsd_bytes.as_slice()),
         &cupsd_name,
         files_arg,
         &server_root,
-    )
+    );
+    if !pre_diags.entries.is_empty() {
+        let mut combined = pre_diags.entries;
+        combined.extend(report.diagnostics);
+        report.diagnostics = combined;
+    }
+    report.ok = pre_ok
+        && report.ok
+        && !report
+            .diagnostics
+            .iter()
+            .any(|d| d.severity == Severity::Error);
+    (cfg, report)
 }
 
 #[cfg(test)]

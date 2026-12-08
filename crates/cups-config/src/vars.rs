@@ -292,12 +292,31 @@ fn coerce<D: Diag>(
                 lerr("Bad permissions value");
                 return Err(());
             }
-            if let Ok(n) = u32::from_str_radix(v, 8) {
-                Ok(Typed::Perm(n))
-            } else {
+            let Ok(n) = u32::from_str_radix(v, 8) else {
                 lerr("Bad permissions value");
-                Err(())
+                return Err(());
+            };
+            if n > 0o777 {
+                diags.log(
+                    Severity::Error,
+                    linenum,
+                    format!(
+                        "Invalid permissions value 0{n:03o} for {name} on line {linenum} of {filename} (special mode bits are not permitted)."
+                    ),
+                );
+                return Err(());
             }
+            if (n & 0o007) != 0 {
+                diags.log(
+                    Severity::Error,
+                    linenum,
+                    format!(
+                        "Refusing world-accessible permissions 0{n:03o} for {name} on line {linenum} of {filename}; world bits (0o007) are not permitted."
+                    ),
+                );
+                return Err(());
+            }
+            Ok(Typed::Perm(n))
         }
         VarType::Time => {
             let Some(v) = value else {
@@ -532,6 +551,7 @@ fn apply_files(c: &mut CupsFilesConfig, server_root: &str, name: &str, v: Typed)
         "serverkeychain" => {
             if let Typed::Str(s) = v {
                 c.server_keychain = Some(join_server_root(server_root, s));
+                c.server_keychain_explicit = true;
             }
         }
         "serverroot" => {

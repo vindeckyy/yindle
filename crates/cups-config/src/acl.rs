@@ -2,6 +2,8 @@
 //! authentication/authorization/access-control directive parser ported
 //! from `scheduler/conf.c`.
 
+use std::net::{IpAddr, ToSocketAddrs};
+
 use crate::lexer::ConfLine;
 use crate::types::{limit, AuthLevel, AuthType, Encryption, HostMask, IpNet, OrderType, Satisfy};
 
@@ -148,13 +150,28 @@ pub fn parse_aaa<D: Diag>(
         }
     } else if eq(name, "Allow") || eq(name, "Deny") {
         let is_allow = eq(name, "Allow");
-        for token in HostMask::parse_list(value) {
-            match token {
-                Ok(m) => {
+        let mut tokens: Vec<&str> = value.split_whitespace().collect();
+        if tokens
+            .first()
+            .is_some_and(|t| t.eq_ignore_ascii_case("from"))
+        {
+            tokens.remove(0);
+        }
+        if tokens.is_empty() {
+            diags.log(
+                Severity::Error,
+                l,
+                format!("Missing address/mask value for {name} on line {l} of {filename}."),
+            );
+            return AaaResult::Error;
+        }
+        for tok in tokens {
+            match HostMask::parse_and_resolve(tok) {
+                Ok(masks) => {
                     if is_allow {
-                        loc.allow.push(m);
+                        loc.allow.extend(masks);
                     } else {
-                        loc.deny.push(m);
+                        loc.deny.extend(masks);
                     }
                 }
                 Err(e) => {
@@ -228,9 +245,40 @@ pub fn parse_aaa<D: Diag>(
             return AaaResult::Error;
         }
     } else if eq(name, "AuthGroupName") {
-        loc.add_name(value);
-        diags.log(Severity::Warn, l, format!(
-            "\"AuthGroupName {value}\" directive is deprecated; consider using \"Require user @{value}\" on line {l} of {filename}."));
+        let words = split_require(value);
+        if words.is_empty() {
+            diags.log(
+                Severity::Error,
+                l,
+                format!("Missing group name for AuthGroupName on line {l} of {filename}."),
+            );
+            return AaaResult::Error;
+        }
+        if matches!(loc.auth_level, AuthLevel::Anon | AuthLevel::ValidUser) {
+            loc.auth_level = AuthLevel::Group;
+            for w in &words {
+                loc.add_name(*w);
+            }
+        } else if loc.auth_level == AuthLevel::User {
+            for w in &words {
+                if w.starts_with('@') {
+                    loc.add_name(*w);
+                } else {
+                    loc.add_name(format!("@{w}"));
+                }
+            }
+        } else {
+            for w in &words {
+                loc.add_name(*w);
+            }
+        }
+        diags.log(
+            Severity::Warn,
+            l,
+            format!(
+                "\"AuthGroupName {value}\" directive is deprecated; consider using \"Require group {value}\" on line {l} of {filename}."
+            ),
+        );
     } else if eq(name, "Require") {
         let mut words = split_require(value);
         let kind = if words.is_empty() {
@@ -364,6 +412,70 @@ fn split_require(value: &str) -> Vec<&str> {
 }
 
 impl HostMask {
+    /// Construct a single-host IP mask (`/32` for IPv4, `/128` for IPv6).
+    #[must_use]
+    pub fn from_ip(ip: IpAddr) -> Self {
+        match ip {
+            IpAddr::V4(v4) => Self::Ip {
+                addr: IpNet::V4(v4.octets()),
+                mask: IpNet::V4([0xff; 4]),
+            },
+            IpAddr::V6(v6) => Self::Ip {
+                addr: IpNet::V6(v6.octets()),
+                mask: IpNet::V6([0xff; 16]),
+            },
+        }
+    }
+
+    /// Parse one `Allow`/`Deny` token and resolve exact hostnames to concrete
+    /// IP masks at config-parse time.
+    ///
+    /// Because `cupsd` does not perform reverse-DNS lookups for remote TCP
+    /// peers, keeping unresolved hostnames or wildcard domain patterns (`.domain`
+    /// / `*.domain`) as `HostMask::Name` would leave `Deny from` / `Allow from`
+    /// rules silently inert. This method resolves exact hostnames to deduplicated
+    /// [`HostMask::Ip`] masks and rejects unresolvable hostnames, wildcard domain
+    /// patterns, and unrecognized `@...` tokens with an error.
+    pub fn parse_and_resolve(tok: &str) -> Result<Vec<Self>, String> {
+        Self::parse_and_resolve_with(tok, resolve_host_addrs)
+    }
+
+    /// Deterministic testable variant of [`Self::parse_and_resolve`] accepting a
+    /// custom hostname resolver.
+    pub(crate) fn parse_and_resolve_with<F>(tok: &str, resolve: F) -> Result<Vec<Self>, String>
+    where
+        F: Fn(&str) -> Result<Vec<IpAddr>, String>,
+    {
+        let parsed = Self::parse_one(tok)?;
+        match parsed {
+            Self::All | Self::None | Self::Ip { .. } => Ok(vec![parsed]),
+            Self::Name(s) if s.eq_ignore_ascii_case("@LOCAL") => Ok(vec![Self::Name(s)]),
+            Self::Name(s) if extract_if_name(&s).is_some() => Ok(vec![Self::Name(s)]),
+            Self::Name(s) if s.starts_with('@') => Err(format!(
+                "Unknown host ACL token \"{s}\" (expected @LOCAL or @IF(name))"
+            )),
+            Self::Name(s) if s.starts_with('.') => Err(format!(
+                "Wildcard domain ACL \"{tok}\" is not supported (reverse-DNS peer lookups are disabled); use IP/CIDR, @LOCAL, or @IF(name)"
+            )),
+            Self::Name(host) => {
+                let addrs = resolve(&host)?;
+                let mut masks = Vec::new();
+                for ip in addrs {
+                    let mask = Self::from_ip(ip);
+                    if !masks.contains(&mask) {
+                        masks.push(mask);
+                    }
+                }
+                if masks.is_empty() {
+                    return Err(format!(
+                        "Hostname \"{host}\" resolved to no IP addresses; use IP/CIDR, @LOCAL, or @IF(name)"
+                    ));
+                }
+                Ok(masks)
+            }
+        }
+    }
+
     /// Parse an `Allow`/`Deny` value list (`[from] host …`).
     ///
     /// Port of the `parse_aaa` allow/deny branch + `get_addr_and_mask`.
@@ -489,6 +601,23 @@ impl HostMask {
             Self::All | Self::None | Self::Ip { .. } => false,
         }
     }
+}
+
+/// Resolve a hostname to deduplicated IP addresses at config-parse time.
+fn resolve_host_addrs(host: &str) -> Result<Vec<IpAddr>, String> {
+    let iter = (host, 0u16).to_socket_addrs().map_err(|_| {
+        format!(
+            "Unable to resolve hostname \"{host}\" in host ACL; use an IP/CIDR mask, @LOCAL, or @IF(name)"
+        )
+    })?;
+    let mut out = Vec::new();
+    for sa in iter {
+        let ip = sa.ip();
+        if !out.contains(&ip) {
+            out.push(ip);
+        }
+    }
+    Ok(out)
 }
 
 /// Extract `name` from `@IF(name)` (case-insensitive `@IF(` prefix).
@@ -1150,7 +1279,140 @@ mod tests {
                 &mut d,
                 "f"
             ),
+            AaaResult::Error
+        ));
+        assert!(matches!(
+            parse_aaa(
+                &mut l,
+                &line("Allow", Some("from @IF(abc\u{00e9})")),
+                &mut d,
+                "f"
+            ),
             AaaResult::Ok
+        ));
+    }
+
+    #[test]
+    fn cfg02_hostname_acl_resolution_and_rejection() {
+        // Parse-time resolution with custom resolver produces deduplicated HostMask::Ip masks.
+        let v4: IpAddr = "198.51.100.7".parse().unwrap();
+        let v6: IpAddr = "2001:db8::7".parse().unwrap();
+        let resolved =
+            HostMask::parse_and_resolve_with("host.example.com", |_| Ok(vec![v4, v6, v4])).unwrap();
+        assert_eq!(resolved.len(), 2);
+        assert!(resolved.iter().all(|m| matches!(m, HostMask::Ip { .. })));
+        assert!(resolved.iter().any(|m| m.matches(&v4)));
+        assert!(resolved.iter().any(|m| m.matches(&v6)));
+        assert!(!resolved
+            .iter()
+            .any(|m| m.matches(&"198.51.100.8".parse().unwrap())));
+
+        // Empty resolution result fails cleanly.
+        assert!(HostMask::parse_and_resolve_with("empty.example", |_| Ok(vec![])).is_err());
+        // Wildcard domain patterns and unknown @-tokens are rejected.
+        assert!(HostMask::parse_and_resolve("*.example.com").is_err());
+        assert!(HostMask::parse_and_resolve(".example.com").is_err());
+        assert!(HostMask::parse_and_resolve("@UNKNOWN").is_err());
+        assert!(HostMask::parse_and_resolve("@IF()").is_err());
+        // Valid special tokens, literals, and `localhost` resolve cleanly.
+        assert_eq!(
+            HostMask::parse_and_resolve("all").unwrap(),
+            vec![HostMask::All]
+        );
+        assert_eq!(
+            HostMask::parse_and_resolve("none").unwrap(),
+            vec![HostMask::None]
+        );
+        assert_eq!(
+            HostMask::parse_and_resolve("@LOCAL").unwrap(),
+            vec![HostMask::Name("@LOCAL".into())]
+        );
+        assert_eq!(
+            HostMask::parse_and_resolve("@IF(eth0)").unwrap(),
+            vec![HostMask::Name("@IF(eth0)".into())]
+        );
+        let lo_masks = HostMask::parse_and_resolve("localhost").unwrap();
+        assert_ne!(lo_masks, Vec::<HostMask>::new());
+        assert!(lo_masks.iter().all(|m| matches!(m, HostMask::Ip { .. })));
+        assert!(lo_masks.iter().any(
+            |m| m.matches(&"127.0.0.1".parse().unwrap()) || m.matches(&"::1".parse().unwrap())
+        ));
+
+        // `parse_aaa`: missing address after `from` is an error; unresolvable host is an error;
+        // `Allow from localhost` stores resolved IP masks.
+        let mut loc = Location::new("/cfg02");
+        let mut d = VecDiag::default();
+        assert!(matches!(
+            parse_aaa(&mut loc, &line("Allow", Some("from")), &mut d, "f"),
+            AaaResult::Error
+        ));
+        assert!(matches!(
+            parse_aaa(
+                &mut loc,
+                &line("Deny", Some("from nonexistent.invalid.example")),
+                &mut d,
+                "f"
+            ),
+            AaaResult::Error
+        ));
+        assert!(matches!(
+            parse_aaa(
+                &mut loc,
+                &line("Deny", Some("from *.evil.example")),
+                &mut d,
+                "f"
+            ),
+            AaaResult::Error
+        ));
+        assert!(matches!(
+            parse_aaa(
+                &mut loc,
+                &line("Allow", Some("from localhost")),
+                &mut d,
+                "f"
+            ),
+            AaaResult::Ok
+        ));
+        assert_ne!(loc.allow, Vec::<HostMask>::new());
+        assert!(loc.allow.iter().all(|m| matches!(m, HostMask::Ip { .. })));
+    }
+
+    #[test]
+    fn cfg06_auth_group_name_sets_group_level_or_prefixes_at() {
+        let mut d = VecDiag::default();
+
+        // Standalone AuthGroupName on Anon location -> AuthLevel::Group.
+        let mut l1 = Location::new("/g1");
+        assert!(matches!(
+            parse_aaa(&mut l1, &line("AuthGroupName", Some("staff")), &mut d, "f"),
+            AaaResult::Ok
+        ));
+        assert_eq!(l1.auth_level, AuthLevel::Group);
+        assert_eq!(l1.names, vec!["staff"]);
+
+        // AuthGroupName after Require user -> stays AuthLevel::User with `@` prefix.
+        let mut l2 = Location::new("/g2");
+        assert!(matches!(
+            parse_aaa(&mut l2, &line("Require", Some("user alice")), &mut d, "f"),
+            AaaResult::Ok
+        ));
+        assert!(matches!(
+            parse_aaa(
+                &mut l2,
+                &line("AuthGroupName", Some("staff @ops")),
+                &mut d,
+                "f"
+            ),
+            AaaResult::Ok
+        ));
+        assert_eq!(l2.auth_level, AuthLevel::User);
+        assert_eq!(l2.names, vec!["alice", "@staff", "@ops"]);
+
+        // Whitespace-only AuthGroupName -> error.
+        let mut l3 = Location::new("/g3");
+        assert!(matches!(
+            parse_aaa(&mut l3, &line("AuthGroupName", Some("   ")), &mut d, "f"),
+            AaaResult::Error
         ));
     }
 }
