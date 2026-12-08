@@ -1424,6 +1424,23 @@ fn po02_allow_deny_user_enforced_across_all_read_operations() {
             ipp_req(op::GET_JOBS),
             &format!("ipp://localhost:631/jobs/{alice_job}"),
         ),
+        with_job_uri(
+            ipp_req(op::GET_JOB_ATTRIBUTES),
+            &format!("ipp://localhost:631/jobs/{alice_job}"),
+        ),
+        with_job_uri(
+            ipp_req(op::GET_DOCUMENTS),
+            &format!("ipp://localhost:631/jobs/{alice_job}"),
+        ),
+        with_op_attr(
+            with_job_uri(
+                ipp_req(op::GET_DOCUMENT_ATTRIBUTES),
+                &format!("ipp://localhost:631/jobs/{alice_job}"),
+            ),
+            "document-number",
+            tags::INTEGER,
+            Value::Integer(1),
+        ),
     ];
 
     for req in &single_target_read_reqs {
@@ -1543,13 +1560,22 @@ fn po03_cups_get_ppd_file_queue_enforces_target_policy_and_user_acl() {
     let ppd_path = h.server_root.join("ppd/secret_q.ppd");
     write_file(&ppd_path, ppd.as_bytes());
 
-    let variants = [
+    let mut variants = vec![
         "file:secret_q".to_string(),
         "file:secret_q.ppd".to_string(),
         "FILE:./secret_q.ppd".to_string(),
+        "file:.//secret_q.ppd".to_string(),
+        "file:.//secret_q".to_string(),
         format!("file://{}", ppd_path.display()),
         format!("file://localhost{}", ppd_path.display()),
     ];
+    #[cfg(unix)]
+    {
+        let rel_alias = h.server_root.join("ppd/rel_alias.ppd");
+        std::os::unix::fs::symlink(&ppd_path, &rel_alias).unwrap();
+        variants.push("file:rel_alias".to_string());
+        variants.push(format!("file://{}", rel_alias.display()));
+    }
 
     for ppd_name in &variants {
         // Even if caller also supplies a public `printer-uri`, `file:secret_q`

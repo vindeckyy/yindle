@@ -396,7 +396,8 @@ fn strip_ppd_suffix(name: &str) -> &str {
 
 /// Extract a potential queue name when `raw_name` is a `file:` PPD reference
 /// targeting `{server_root}/ppd/<queue>[.ppd]` or a relative queue name
-/// (`file:<queue>`, `file:<queue>.ppd`, `file:./<queue>.ppd`) (`PO-03`).
+/// (`file:<queue>`, `file:<queue>.ppd`, `file:./<queue>.ppd`, `file:.//<queue>.ppd`,
+/// or a symlink resolving into `{server_root}/ppd/`) (`PO-03`).
 #[must_use]
 pub fn file_ppd_queue_candidate(raw_name: &str, server_root: &Path) -> Option<String> {
     let target_spec = strip_prefix_ignore_ascii_case(raw_name, "file://localhost")
@@ -411,39 +412,27 @@ pub fn file_ppd_queue_candidate(raw_name: &str, server_root: &Path) -> Option<St
         return None;
     }
 
-    if target_spec.starts_with('/') {
-        let ppd_dir = server_root.join("ppd");
-        let spec_path = Path::new(target_spec);
-        let effective_path = if spec_path.starts_with(&ppd_dir) {
-            Some(spec_path.to_path_buf())
-        } else if let (Ok(canon_dir), Ok(canon_file)) =
-            (fs::canonicalize(&ppd_dir), fs::canonicalize(spec_path))
-        {
-            canon_file.starts_with(&canon_dir).then_some(canon_file)
-        } else {
-            None
-        };
-        let path = effective_path?;
-        let fname = path.file_name()?.to_str()?;
-        let stem = strip_ppd_suffix(fname);
-        return (!stem.is_empty()).then(|| stem.to_string());
-    }
-
-    let mut rel = target_spec;
-    while let Some(rest) = rel.strip_prefix("./") {
-        rel = rest;
-    }
-    if rel.is_empty() || rel.contains('/') {
-        return None;
-    }
     let ppd_dir = server_root.join("ppd");
+    let spec_path = Path::new(target_spec);
+
+    // 1. Canonicalize FIRST (matching `resolve_safe_file_ppd`'s exact candidate
+    //    resolution) so symlinks inside `{server_root}/ppd/` (e.g. `rel_alias.ppd`
+    //    -> `secret_q.ppd`) and redundant slashes (`file:.//secret_q.ppd`) always
+    //    resolve to the real queue name.
     if let Ok(canon_dir) = fs::canonicalize(&ppd_dir) {
-        let candidates =
-            if rel.len() > 4 && rel.as_bytes()[rel.len() - 4..].eq_ignore_ascii_case(b".ppd") {
-                vec![ppd_dir.join(rel)]
-            } else {
-                vec![ppd_dir.join(format!("{rel}.ppd")), ppd_dir.join(rel)]
-            };
+        let candidates = if target_spec.starts_with('/') {
+            vec![spec_path.to_path_buf()]
+        } else if spec_path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("ppd"))
+        {
+            vec![ppd_dir.join(target_spec)]
+        } else {
+            vec![
+                ppd_dir.join(format!("{target_spec}.ppd")),
+                ppd_dir.join(target_spec),
+            ]
+        };
         for cand in candidates {
             if let Ok(canon_file) = fs::canonicalize(&cand) {
                 if canon_file.starts_with(&canon_dir) {
@@ -457,7 +446,27 @@ pub fn file_ppd_queue_candidate(raw_name: &str, server_root: &Path) -> Option<St
             }
         }
     }
-    let stem = strip_ppd_suffix(rel);
+
+    // 2. Fallback when the target PPD file does not exist on disk yet:
+    //    extract a normalized lexical stem (skipping `CurDir` / redundant `/`).
+    if target_spec.starts_with('/') {
+        if !spec_path.starts_with(&ppd_dir) {
+            return None;
+        }
+        let fname = spec_path.file_name()?.to_str()?;
+        let stem = strip_ppd_suffix(fname);
+        return (!stem.is_empty()).then(|| stem.to_string());
+    }
+
+    let mut normals = spec_path.components().filter_map(|c| match c {
+        std::path::Component::Normal(s) => Some(s),
+        _ => None,
+    });
+    let first = normals.next()?;
+    if normals.next().is_some() {
+        return None;
+    }
+    let stem = strip_ppd_suffix(first.to_str()?);
     (!stem.is_empty()).then(|| stem.to_string())
 }
 
@@ -688,6 +697,29 @@ mod tests {
         assert_eq!(file_ppd_queue_candidate("file:sub/model.ppd", &root), None);
         assert_eq!(file_ppd_queue_candidate("file:/etc/passwd", &root), None);
 
+        // Redundant slashes (`file:.//secret_q.ppd`, `file:.//secret_q`) and
+        // nonexistent lexical paths under `ppd/` resolve cleanly.
+        assert_eq!(
+            file_ppd_queue_candidate("file:.//secret_q.ppd", &root).as_deref(),
+            Some("secret_q")
+        );
+        assert_eq!(
+            file_ppd_queue_candidate("file:.//secret_q", &root).as_deref(),
+            Some("secret_q")
+        );
+        assert_eq!(
+            file_ppd_queue_candidate("file:.//missing_q.ppd", &root).as_deref(),
+            Some("missing_q")
+        );
+        assert_eq!(
+            file_ppd_queue_candidate(
+                &format!("file://{}/missing_q.ppd", ppd_dir.display()),
+                &root
+            )
+            .as_deref(),
+            Some("missing_q")
+        );
+
         #[cfg(unix)]
         {
             let alias = base.join("alias.ppd");
@@ -700,6 +732,11 @@ mod tests {
             std::os::unix::fs::symlink(&real_ppd, &rel_alias).unwrap();
             assert_eq!(
                 file_ppd_queue_candidate("file:rel_alias", &root).as_deref(),
+                Some("secret_q")
+            );
+            assert_eq!(
+                file_ppd_queue_candidate(&format!("file://{}", rel_alias.display()), &root)
+                    .as_deref(),
                 Some("secret_q")
             );
         }

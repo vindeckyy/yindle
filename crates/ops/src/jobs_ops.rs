@@ -2219,7 +2219,8 @@ fn read_authorized_job(
         );
         return None;
     };
-    let policy = ctx.effective_policy_for_dest(Some(&job.dest));
+    let dest_printer = ctx.reg().find(&job.dest).cloned();
+    let policy = ctx.effective_policy_name(dest_printer.as_ref()).to_string();
     if !authorize_op(
         ctx,
         outcome,
@@ -2229,6 +2230,11 @@ fn read_authorized_job(
         Some(&format!("job/{id}")),
     ) {
         return None;
+    }
+    if let Some(ref printer) = dest_printer {
+        if !enforce_printer_user_allowed(ctx, outcome, printer, op_code) {
+            return None;
+        }
     }
     Some((job, policy))
 }
