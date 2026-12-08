@@ -37,8 +37,8 @@ use cups_tls::{ClientAuth, ReloadableTls, TlsConfig};
 use dnssd::Advertiser;
 use events::Subscriptions;
 use httpd::{
-    ConnectionOutcome, HostValidator, HttpVersion, Method, PrefixedStream, Request, Response,
-    ServerConfig, StatusCode,
+    BodyPolicy, ConnectionOutcome, HostValidator, HttpVersion, Method, PrecheckDecision,
+    PrefixedStream, Request, Response, ServerConfig, StatusCode,
 };
 use ipp_codec::{ops::op, ops::status, DecodeLimits};
 use job::Jobs;
@@ -47,8 +47,6 @@ use printer::Registry;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, UnixListener};
 use tokio::sync::{watch, Notify, OwnedSemaphorePermit, Semaphore};
-use tokio_rustls::rustls;
-use tokio_rustls::rustls::pki_types::pem::PemObject;
 
 use crate::cgi::{self, CgiContext, DEFAULT_CGI_TIMEOUT};
 use crate::logging::{classify_ipp_op, emit_dbus_event, LogManager};
@@ -716,30 +714,7 @@ fn validate_optional_client_ca(path: &Path) -> Result<bool, String> {
         ));
     }
 
-    let certs = rustls::pki_types::CertificateDer::pem_slice_iter(&pem)
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| format!("invalid optional client CA PEM {}: {e}", path.display()))?;
-    let mut roots = rustls::RootCertStore::empty();
-    let (added, ignored) = roots.add_parsable_certificates(certs);
-    if ignored > 0 {
-        return Err(format!(
-            "optional client CA {} contains {ignored} unparsable certificate(s)",
-            path.display()
-        ));
-    }
-    if added == 0 {
-        return Err(format!(
-            "optional client CA {} contains no valid certificates",
-            path.display()
-        ));
-    }
-    let provider = rustls::crypto::CryptoProvider::get_default().map_or_else(
-        || Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
-        Arc::clone,
-    );
-    rustls::server::WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider)
-        .allow_unauthenticated()
-        .build()
+    cups_tls::validate_client_ca_pem(&pem)
         .map_err(|e| format!("invalid optional client CA {}: {e}", path.display()))?;
     Ok(true)
 }
@@ -860,18 +835,11 @@ fn build_tls_config_with_mtls(
 }
 
 /// Resolve the effective TLS keychain directory: uses explicit `ServerKeychain`
-/// when overridden (or when `ServerRoot` is `/etc/cups`), otherwise `{ServerRoot}/ssl`.
+/// when configured (including explicit `/etc/cups/ssl` under a custom `ServerRoot`),
+/// otherwise `{ServerRoot}/ssl` (CT-05).
 #[must_use]
 pub fn effective_ssl_dir(cfg: &Config, server_root: &Path) -> PathBuf {
-    match cfg.files.server_keychain.as_deref() {
-        Some(kc)
-            if !kc.is_empty()
-                && (kc != "/etc/cups/ssl" || server_root == Path::new("/etc/cups")) =>
-        {
-            PathBuf::from(kc)
-        }
-        _ => cups_tls::ssl_dir(server_root),
-    }
+    cfg.files.effective_server_keychain(server_root)
 }
 
 /// Initialize [`ReloadableTls`] from `cfg` and `server_root`.
@@ -1705,6 +1673,31 @@ pub async fn serve_stream<S>(
     }
 }
 
+/// Authorized per-request context carried from headers-first precheck (HTTP-01)
+/// into the post-body dispatcher.
+struct AuthorizedRequest {
+    cfg: Arc<Config>,
+    auth_user: Option<String>,
+    auth_groups: Vec<String>,
+    auth_method: &'static str,
+    http_ver: (u8, u8),
+    force_close: bool,
+}
+
+fn mark_force_close(resp: &mut Response) {
+    if resp.status == StatusCode::SWITCHING_PROTOCOLS {
+        return;
+    }
+    if resp.headers.contains("connection") {
+        if !resp.headers.connection_has("close") {
+            let existing = resp.headers.get("connection").unwrap_or("").to_string();
+            resp.headers.set("Connection", format!("{existing}, close"));
+        }
+    } else {
+        resp.headers.set("Connection", "close");
+    }
+}
+
 async fn serve_http_loop<S>(
     stream: &mut S,
     state: &Arc<DaemonState>,
@@ -1715,29 +1708,33 @@ where
 {
     let conn_config_gen = state.config_generation();
     let httpd_cfg = state.current_httpd_cfg();
-    let handle = tokio::runtime::Handle::current();
-    httpd::serve_connection_with_config(stream, &httpd_cfg, |req| {
-        tokio::task::block_in_place(|| {
-            handle.block_on(dispatch_with_live_config(
-                Arc::clone(state),
-                conn.clone(),
-                req,
-                conn_config_gen,
-            ))
-        })
-    })
+    httpd::serve_connection_with_precheck(
+        stream,
+        &httpd_cfg,
+        |req| {
+            let state = Arc::clone(state);
+            let conn = conn.clone();
+            async move { precheck_with_live_config(&state, &conn, req, conn_config_gen).await }
+        },
+        |req, auth| {
+            let state = Arc::clone(state);
+            let conn = conn.clone();
+            async move { finish_with_live_config(state, conn, req, auth).await }
+        },
+    )
     .await
 }
 
-/// Per-request wrapper refreshing [`ServerConfig`] inside keep-alive loops (SCHED-03):
-/// immediately re-validates `Host:` and `max_body` after a `SIGHUP` reload and sets
-/// `Connection: close` so stale connection-level timeouts/settings cannot persist.
-async fn dispatch_with_live_config(
-    state: Arc<DaemonState>,
-    conn: ConnContext,
+/// Headers-first pre-body check combining live `SIGHUP` [`ServerConfig`]
+/// refresh (SCHED-03) with host-ACL, TLS-upgrade, `AuthType`, throttle,
+/// authentication, and `<Location>` checks (HTTP-01) BEFORE any request body is
+/// read or spooled to disk.
+async fn precheck_with_live_config(
+    state: &Arc<DaemonState>,
+    conn: &ConnContext,
     req: Request,
     conn_config_gen: u64,
-) -> Response {
+) -> PrecheckDecision<AuthorizedRequest> {
     let cur_gen = state.config_generation();
     let reloaded = cur_gen != conn_config_gen;
     let cur_httpd = state.current_httpd_cfg();
@@ -1749,23 +1746,69 @@ async fn dispatch_with_live_config(
             if !validator.is_allowed(host_val) {
                 let mut resp = Response::status(StatusCode::BAD_REQUEST).with_security_headers();
                 resp.headers.set("Connection", "close");
-                return resp;
+                return PrecheckDecision::Respond(resp);
             }
         }
         if let Some(limit) = cur_httpd.max_body {
             if req.body.byte_len() > limit as u64 {
                 let mut resp = Response::status(StatusCode::TOO_LARGE).with_security_headers();
                 resp.headers.set("Connection", "close");
-                return resp;
+                return PrecheckDecision::Respond(resp);
             }
         }
     }
 
-    let mut resp = dispatch_http_request(state, conn, req).await;
-    if (reloaded || !cur_httpd.keep_alive) && resp.status != StatusCode::SWITCHING_PROTOCOLS {
-        resp.headers.set("Connection", "close");
+    let force_close = reloaded || !cur_httpd.keep_alive;
+    let policy = if reloaded {
+        BodyPolicy {
+            max_body: cur_httpd.max_body,
+            body_timeout: Some(cur_httpd.body_timeout),
+            body_idle_timeout: None,
+        }
+    } else {
+        BodyPolicy::inherit()
+    };
+
+    match precheck_http_request(state, conn, req, force_close, policy).await {
+        PrecheckDecision::Respond(mut resp) => {
+            if force_close {
+                mark_force_close(&mut resp);
+            }
+            PrecheckDecision::Respond(resp)
+        }
+        decision @ PrecheckDecision::Continue { .. } => decision,
+    }
+}
+
+async fn finish_with_live_config(
+    state: Arc<DaemonState>,
+    conn: ConnContext,
+    req: Request,
+    auth: AuthorizedRequest,
+) -> Response {
+    let force_close = auth.force_close;
+    let mut resp = dispatch_authorized_request(state, conn, req, auth).await;
+    if force_close {
+        mark_force_close(&mut resp);
     }
     resp
+}
+
+/// Per-request wrapper refreshing [`ServerConfig`] inside keep-alive loops (SCHED-03)
+/// for direct in-process testing without sockets.
+#[cfg(test)]
+async fn dispatch_with_live_config(
+    state: Arc<DaemonState>,
+    conn: ConnContext,
+    req: Request,
+    conn_config_gen: u64,
+) -> Response {
+    match precheck_with_live_config(&state, &conn, req, conn_config_gen).await {
+        PrecheckDecision::Continue {
+            req, state: auth, ..
+        } => finish_with_live_config(state, conn, req, auth).await,
+        PrecheckDecision::Respond(resp) => resp,
+    }
 }
 
 /// Result of per-request authentication.
@@ -1848,19 +1891,14 @@ async fn authenticate_request(
                 PeerCred::On => true,
             };
             if allowed {
-                let resolved = tokio::task::spawn_blocking(move || {
-                    sys::name_of_uid(uid).map(|u| {
-                        let groups = sys::groups_of(&u);
-                        (u, groups)
-                    })
-                })
-                .await
-                .ok()
-                .flatten();
-                if let Some((user, groups)) = resolved {
+                let resolved = tokio::task::spawn_blocking(move || sys::resolve_user_by_uid(uid))
+                    .await
+                    .ok()
+                    .flatten();
+                if let Some(resolved) = resolved {
                     return AuthResult::Authenticated {
-                        user,
-                        groups,
+                        user: resolved.name,
+                        groups: resolved.groups,
                         method: "peercred",
                     };
                 }
@@ -2070,15 +2108,35 @@ fn effective_locations(cfg: &Config) -> Cow<'_, [Location]> {
 }
 
 /// Full async HTTP/IPP request dispatcher (testable directly without sockets!).
-#[allow(clippy::too_many_lines)]
 pub async fn dispatch_http_request(
     state: Arc<DaemonState>,
     conn: ConnContext,
     req: Request,
 ) -> Response {
+    match precheck_http_request(&state, &conn, req, false, BodyPolicy::inherit()).await {
+        PrecheckDecision::Continue {
+            req, state: auth, ..
+        } => dispatch_authorized_request(state, conn, req, auth).await,
+        PrecheckDecision::Respond(resp) => resp,
+    }
+}
+
+/// Headers-first pre-body authorization stage (HTTP-01).
+///
+/// Runs host ACL, RFC 2817 TLS upgrade (`101`/`426`), `AuthType` scheme check,
+/// identity-scoped throttling (`429`), authentication (`401`/`429`), and
+/// `<Location>` ACL enforcement (`401`/`403`/`426`) BEFORE `httpd` reads or
+/// spools any request body bytes.
+#[allow(clippy::too_many_lines)]
+async fn precheck_http_request(
+    state: &Arc<DaemonState>,
+    conn: &ConnContext,
+    req: Request,
+    force_close: bool,
+    policy: BodyPolicy,
+) -> PrecheckDecision<AuthorizedRequest> {
     state.scheduler.touch_activity();
     let cfg = state.current_cfg();
-    let host_log = conn.client_addr.to_string();
     let http_ver = match req.version {
         HttpVersion::V09 => (0, 9),
         HttpVersion::V10 => (1, 0),
@@ -2103,17 +2161,21 @@ pub async fn dispatch_http_request(
         if dec == AccessDecision::Forbidden {
             state.metrics.record_auth_failure("forbidden");
             state.metrics.record_http_request("OPTIONS", 403);
-            return Response::status(StatusCode::FORBIDDEN).with_security_headers();
+            return PrecheckDecision::Respond(
+                Response::status(StatusCode::FORBIDDEN).with_security_headers(),
+            );
         }
         if state.current_tls().is_some() {
             let mut resp = Response::status(StatusCode::SWITCHING_PROTOCOLS);
             resp.headers.set("Connection", "Upgrade");
             resp.headers.set("Upgrade", "TLS/1.2");
             state.metrics.record_http_request("OPTIONS", 101);
-            return resp;
+            return PrecheckDecision::Respond(resp);
         }
         state.metrics.record_http_request("OPTIONS", 501);
-        return Response::status(StatusCode::NOT_IMPLEMENTED).with_security_headers();
+        return PrecheckDecision::Respond(
+            Response::status(StatusCode::NOT_IMPLEMENTED).with_security_headers(),
+        );
     }
 
     // 2. Resolve matching `<Location>` BEFORE parsing/verifying `Authorization` (M-1, AUTH-06).
@@ -2131,9 +2193,9 @@ pub async fn dispatch_http_request(
     };
     let method_bit = authz::http_method_bit(req.method.as_str());
     let Some(loc) = authz::find_best_location(&locs, loc_path, method_bit) else {
-        return deny_response_with_log(
-            &state,
-            &conn,
+        return PrecheckDecision::Respond(deny_response_with_log(
+            state,
+            conn,
             &req,
             http_ver,
             None,
@@ -2141,15 +2203,15 @@ pub async fn dispatch_http_request(
             StatusCode::FORBIDDEN,
             "forbidden",
             "Denied by <Location> ACL",
-        );
+        ));
     };
 
     // Evaluate host ACL first under `Satisfy All` so disallowed hosts never leak 401/426 oracles.
     let host_ok = authz::host_allowed(loc, conn.client_addr, peer_host);
     if !host_ok && loc.satisfy == Satisfy::All {
-        return deny_response_with_log(
-            &state,
-            &conn,
+        return PrecheckDecision::Respond(deny_response_with_log(
+            state,
+            conn,
             &req,
             http_ver,
             None,
@@ -2157,14 +2219,14 @@ pub async fn dispatch_http_request(
             StatusCode::FORBIDDEN,
             "forbidden",
             "Denied by <Location> ACL",
-        );
+        ));
     }
 
     // Enforce `<Location>` TLS requirement BEFORE parsing/verifying `Authorization`.
     if matches!(loc.encryption, Encryption::Required | Encryption::Always) && !conn.encrypted {
         let mut resp = deny_response_with_log(
-            &state,
-            &conn,
+            state,
+            conn,
             &req,
             http_ver,
             None,
@@ -2175,7 +2237,7 @@ pub async fn dispatch_http_request(
         );
         resp.headers.set("Connection", "Upgrade");
         resp.headers.set("Upgrade", "TLS/1.2");
-        return resp;
+        return PrecheckDecision::Respond(resp);
     }
 
     let loc_requires_auth = loc.auth_level != AuthLevel::Anon || !loc.names.is_empty();
@@ -2184,9 +2246,9 @@ pub async fn dispatch_http_request(
         if loc.auth_type == AuthType::Negotiate
             || (loc_requires_auth && loc_effective_auth == AuthType::Negotiate)
         {
-            return deny_response_with_log(
-                &state,
-                &conn,
+            return PrecheckDecision::Respond(deny_response_with_log(
+                state,
+                conn,
                 &req,
                 http_ver,
                 None,
@@ -2194,12 +2256,12 @@ pub async fn dispatch_http_request(
                 StatusCode::NOT_IMPLEMENTED,
                 "unsupported_auth",
                 "AuthType Negotiate is not implemented",
-            );
+            ));
         }
         if loc_requires_auth && loc_effective_auth == AuthType::None {
-            return deny_response_with_log(
-                &state,
-                &conn,
+            return PrecheckDecision::Respond(deny_response_with_log(
+                state,
+                conn,
                 &req,
                 http_ver,
                 None,
@@ -2207,7 +2269,7 @@ pub async fn dispatch_http_request(
                 StatusCode::FORBIDDEN,
                 "forbidden",
                 "AuthType None cannot satisfy authentication requirement",
-            );
+            ));
         }
     }
 
@@ -2228,7 +2290,7 @@ pub async fn dispatch_http_request(
             .headers
             .get("authorization")
             .map(extract_throttle_identity);
-        let throttle_source = ThrottleSource::from_conn(&conn);
+        let throttle_source = ThrottleSource::from_conn(conn);
         if let Some(ref identity) = auth_hdr_identity {
             let check_res = {
                 let mut throttle = state
@@ -2239,8 +2301,8 @@ pub async fn dispatch_http_request(
             };
             if let Err(retry_after) = check_res {
                 let mut resp = deny_response_with_log(
-                    &state,
-                    &conn,
+                    state,
+                    conn,
                     &req,
                     http_ver,
                     None,
@@ -2250,7 +2312,7 @@ pub async fn dispatch_http_request(
                     "Authentication attempts temporarily throttled",
                 );
                 resp.headers.set("Retry-After", retry_after.to_string());
-                return resp;
+                return PrecheckDecision::Respond(resp);
             }
         }
 
@@ -2258,7 +2320,7 @@ pub async fn dispatch_http_request(
             resolve_request_auth_policy(loc, &cfg, is_ipp);
         match authenticate_request(
             &req,
-            &conn,
+            conn,
             &cfg,
             &state.authenticator,
             &state.auth_limiter,
@@ -2284,8 +2346,8 @@ pub async fn dispatch_http_request(
             }
             AuthResult::ConcurrencyLimited => {
                 let mut resp = deny_response_with_log(
-                    &state,
-                    &conn,
+                    state,
+                    conn,
                     &req,
                     http_ver,
                     None,
@@ -2295,7 +2357,7 @@ pub async fn dispatch_http_request(
                     "Too many concurrent authentication attempts",
                 );
                 resp.headers.set("Retry-After", "1");
-                return resp;
+                return PrecheckDecision::Respond(resp);
             }
             AuthResult::InvalidAuthHeader { reason, detail } => {
                 let delay = if let Some(ref identity) = auth_hdr_identity {
@@ -2316,16 +2378,16 @@ pub async fn dispatch_http_request(
                     tokio::time::sleep(delay).await;
                 }
                 state.metrics.record_auth_failure(reason);
-                return auth_challenge_or_fail_closed(
-                    &state,
-                    &conn,
+                return PrecheckDecision::Respond(auth_challenge_or_fail_closed(
+                    state,
+                    conn,
                     &req,
                     http_ver,
                     "invalid",
                     challenge_type,
                     cfg.cupsd.default_auth_type,
                     detail,
-                );
+                ));
             }
         }
     };
@@ -2352,8 +2414,8 @@ pub async fn dispatch_http_request(
         AccessDecision::Allowed => {}
         AccessDecision::UpgradeRequired => {
             let mut resp = deny_response_with_log(
-                &state,
-                &conn,
+                state,
+                conn,
                 &req,
                 http_ver,
                 auth_user.as_deref(),
@@ -2364,24 +2426,24 @@ pub async fn dispatch_http_request(
             );
             resp.headers.set("Connection", "Upgrade");
             resp.headers.set("Upgrade", "TLS/1.2");
-            return resp;
+            return PrecheckDecision::Respond(resp);
         }
         AccessDecision::AuthRequired(required_auth) => {
-            return auth_challenge_or_fail_closed(
-                &state,
-                &conn,
+            return PrecheckDecision::Respond(auth_challenge_or_fail_closed(
+                state,
+                conn,
                 &req,
                 http_ver,
                 auth_method,
                 required_auth,
                 cfg.cupsd.default_auth_type,
                 "Authentication required by <Location>",
-            );
+            ));
         }
         AccessDecision::Forbidden => {
-            return deny_response_with_log(
-                &state,
-                &conn,
+            return PrecheckDecision::Respond(deny_response_with_log(
+                state,
+                conn,
                 &req,
                 http_ver,
                 auth_user.as_deref(),
@@ -2389,9 +2451,43 @@ pub async fn dispatch_http_request(
                 StatusCode::FORBIDDEN,
                 "forbidden",
                 "Denied by <Location> ACL",
-            );
+            ));
         }
     }
+
+    PrecheckDecision::allow(
+        req,
+        AuthorizedRequest {
+            cfg,
+            auth_user,
+            auth_groups,
+            auth_method,
+            http_ver,
+            force_close,
+        },
+        policy,
+    )
+}
+
+/// Post-body request dispatcher invoked only after [`precheck_http_request`]
+/// authorizes the request and `httpd` finishes reading/spooling the body.
+#[allow(clippy::too_many_lines)]
+async fn dispatch_authorized_request(
+    state: Arc<DaemonState>,
+    conn: ConnContext,
+    req: Request,
+    auth: AuthorizedRequest,
+) -> Response {
+    let AuthorizedRequest {
+        cfg,
+        auth_user,
+        auth_groups,
+        auth_method,
+        http_ver,
+        ..
+    } = auth;
+    let host_log = conn.client_addr.to_string();
+    let clean_path = req.uri.split(['?', '#']).next().unwrap_or(&req.uri);
 
     // 5. Built-in observability probes (`/healthz`, `/readyz`, `/metrics`).
     //    Intentional (WEB-04): probe endpoints remain reachable when `WebInterface No`
@@ -2789,10 +2885,34 @@ const fn is_scheduler_waking_op(code: u16) -> bool {
     )
 }
 
+fn log_shadow_fallback(log: &LogManager, service: &str, user: &str) {
+    let clean_svc: String = service
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(64)
+        .collect();
+    let msg = format!(
+        "PAM library absent for service '{clean_svc}'; falling back to /etc/shadow for user '{user}'"
+    );
+    log.err(Level::Warn, &msg);
+    eprintln!("WARN authn: {msg}");
+}
+
 /// Build the default PAM-first [`Authenticator`] (with shadow fallback when PAM absent).
 #[must_use]
 pub fn default_authenticator() -> Arc<Authenticator> {
     Arc::new(Authenticator::new(AuthBackend::default()))
+}
+
+/// Build the default PAM-first [`Authenticator`] wired to log PAM->`/etc/shadow`
+/// fallbacks to `cups-log` in addition to stderr (AUTH-02).
+#[must_use]
+pub fn default_authenticator_with_log(log: Arc<LogManager>) -> Arc<Authenticator> {
+    Arc::new(
+        Authenticator::new(AuthBackend::default()).with_shadow_fallback_logger(Arc::new(
+            move |service, user| log_shadow_fallback(&log, service, user),
+        )),
+    )
 }
 
 #[cfg(test)]
@@ -3185,6 +3305,7 @@ DefaultAuthType Basic
 
     use tokio::io::AsyncReadExt;
     use tokio_rustls::rustls;
+    use tokio_rustls::rustls::pki_types::pem::PemObject;
 
     /// Test-only verifier accepting the daemon's freshly generated self-signed cert.
     #[derive(Debug)]
@@ -5424,6 +5545,186 @@ WebInterface No
         assert!(access_log.contains("/admin/web-off-post"), "{access_log}");
         assert!(access_log.contains("/admin/web-on-post"), "{access_log}");
         assert!(!access_log.contains("/healthz"), "{access_log}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn http01_precheck_rejects_large_body_without_spooling() {
+        let dir = tmp_dir("http01_precheck");
+        let spool_tmp = dir.join("spool").join("tmp");
+        std::fs::create_dir_all(&spool_tmp).unwrap();
+        let conf = "\
+<Location />
+  Order allow,deny
+  Allow from 127.0.0.1
+</Location>
+<Location /admin>
+  AuthType Bearer
+  Require user @SYSTEM
+  Order allow,deny
+  Allow from 127.0.0.1
+</Location>
+<Location /tls-only>
+  Encryption Required
+  Order allow,deny
+  Allow from 127.0.0.1
+</Location>
+<Location /denied>
+  Order deny,allow
+  Deny from all
+</Location>
+";
+        let state = test_state(&dir, conf);
+        // Use a tiny spool threshold (1 KiB) so any read of a large body would immediately spool to disk!
+        {
+            let mut hcfg = (*state.current_httpd_cfg()).clone();
+            hcfg.spool_threshold = Some(1024);
+            hcfg.spool_dir = Some(spool_tmp.clone());
+            *state.httpd_cfg.write().unwrap() = Arc::new(hcfg);
+        }
+
+        let (tx, rx) = watch::channel(false);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(accept_tcp_loop(listener, false, Arc::clone(&state), rx));
+
+        let send_headers_only = |raw_headers: &'static [u8]| async move {
+            let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+            s.write_all(raw_headers).await.unwrap();
+            // Do NOT send the declared 10 MiB body: precheck must respond and close immediately!
+            let mut resp = String::new();
+            tokio::time::timeout(Duration::from_secs(3), s.read_to_string(&mut resp))
+                .await
+                .expect("precheck must respond without waiting for request body")
+                .unwrap();
+            resp
+        };
+
+        // 1. Unauthenticated POST with 10 MiB Content-Length + Expect: 100-continue -> 401 + close, NO 100 Continue, NO spool!
+        let r401 = send_headers_only(
+            b"POST /admin HTTP/1.1\r\nHost: localhost\r\nContent-Length: 10485760\r\nExpect: 100-continue\r\nConnection: keep-alive\r\n\r\n",
+        )
+        .await;
+        assert!(r401.starts_with("HTTP/1.1 401 Unauthorized\r\n"), "{r401}");
+        assert!(!r401.contains("100 Continue"), "{r401}");
+        assert!(
+            r401.to_ascii_lowercase().contains("connection: close"),
+            "{r401}"
+        );
+
+        // 2. Plaintext POST to Encryption Required with 10 MiB Content-Length -> 426 + Connection: Upgrade, close, NO spool!
+        let r426 = send_headers_only(
+            b"POST /tls-only HTTP/1.1\r\nHost: localhost\r\nContent-Length: 10485760\r\nConnection: keep-alive\r\n\r\n",
+        )
+        .await;
+        assert!(
+            r426.starts_with("HTTP/1.1 426 Upgrade Required\r\n"),
+            "{r426}"
+        );
+        assert!(r426.to_ascii_lowercase().contains("close"), "{r426}");
+
+        // 3. Disallowed <Location /denied> POST with 10 MiB Content-Length -> 403 + close, NO spool!
+        let r403 = send_headers_only(
+            b"POST /denied HTTP/1.1\r\nHost: localhost\r\nContent-Length: 10485760\r\nConnection: keep-alive\r\n\r\n",
+        )
+        .await;
+        assert!(r403.starts_with("HTTP/1.1 403 Forbidden\r\n"), "{r403}");
+        assert!(
+            r403.to_ascii_lowercase().contains("connection: close"),
+            "{r403}"
+        );
+
+        // Verify zero temp spool files were created during any rejected request.
+        let spooled: Vec<_> = std::fs::read_dir(&spool_tmp).unwrap().collect();
+        assert!(spooled.is_empty(), "unexpected spool files: {spooled:?}");
+
+        tx.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), srv)
+            .await
+            .unwrap()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn phase2_ct05_tls03_auth02_cross_crate_wiring() {
+        let dir = tmp_dir("phase2_wiring");
+        let custom_root = dir.join("custom-etc");
+        std::fs::create_dir_all(&custom_root).unwrap();
+
+        // CT-05: explicit `ServerKeychain /etc/cups/ssl` with custom `ServerRoot` is honored,
+        // while omitted `ServerKeychain` resolves to `{ServerRoot}/ssl`.
+        let root_str = custom_root.to_string_lossy();
+        let (files_explicit, _, diags_e) = cups_config::parse_cups_files_conf(
+            format!(
+                "ServerRoot {}\nServerKeychain /etc/cups/ssl\n",
+                custom_root.display()
+            )
+            .as_bytes(),
+            "cups-files.conf",
+            &root_str,
+        );
+        assert!(!diags_e.has_errors(), "{:?}", diags_e.entries);
+        let cfg_explicit = Config {
+            cupsd: cups_config::CupsdConfig::defaults(),
+            files: files_explicit,
+        };
+        assert_eq!(
+            effective_ssl_dir(&cfg_explicit, &custom_root),
+            PathBuf::from("/etc/cups/ssl")
+        );
+
+        let (files_default, _, diags_d) = cups_config::parse_cups_files_conf(
+            format!("ServerRoot {}\n", custom_root.display()).as_bytes(),
+            "cups-files.conf",
+            &root_str,
+        );
+        assert!(!diags_d.has_errors(), "{:?}", diags_d.entries);
+        let cfg_default = Config {
+            cupsd: cups_config::CupsdConfig::defaults(),
+            files: files_default,
+        };
+        assert_eq!(
+            effective_ssl_dir(&cfg_default, &custom_root),
+            custom_root.join("ssl")
+        );
+
+        // TLS-03: `validate_optional_client_ca` enforces CA:TRUE via `cups_tls::validate_client_ca_pem`.
+        let leaf_params = rcgen::CertificateParams::new(vec!["not-a-ca.local".into()]).unwrap();
+        let leaf_kp = rcgen::KeyPair::generate().unwrap();
+        let leaf_pem = leaf_params.self_signed(&leaf_kp).unwrap().pem();
+        let leaf_path = dir.join("leaf-not-ca.pem");
+        std::fs::write(&leaf_path, &leaf_pem).unwrap();
+        let leaf_err = validate_optional_client_ca(&leaf_path).unwrap_err();
+        assert!(leaf_err.contains("CA:TRUE"), "{leaf_err}");
+
+        let mut ca_params = rcgen::CertificateParams::new(vec!["valid-ca.local".into()]).unwrap();
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let ca_kp = rcgen::KeyPair::generate().unwrap();
+        let ca_pem = ca_params.self_signed(&ca_kp).unwrap().pem();
+        let ca_path = dir.join("valid-ca.pem");
+        std::fs::write(&ca_path, &ca_pem).unwrap();
+        assert_eq!(validate_optional_client_ca(&ca_path), Ok(true));
+
+        // AUTH-02: shadow fallback logger writes sanitized warning to `cups-log`.
+        let err_log = dir.join("error_log");
+        let mut log_cfg = Config {
+            cupsd: cups_config::CupsdConfig::defaults(),
+            files: cups_config::CupsFilesConfig::defaults(),
+        };
+        log_cfg.cupsd.log_level = cups_config::LogLevel::Warn;
+        log_cfg.files.error_log = Some(err_log.to_string_lossy().into_owned());
+        let log = Arc::new(LogManager::new(&log_cfg, cups_log::LogFormat::Text, false));
+        let auth = default_authenticator_with_log(Arc::clone(&log));
+        assert!(format!("{auth:?}").contains("has_fallback_logger: true"));
+        log_shadow_fallback(&log, "cups\r\n", "alice");
+        let logged = std::fs::read_to_string(&err_log).unwrap();
+        assert!(
+            logged.contains("PAM library absent for service 'cups'")
+                && logged.contains("falling back to /etc/shadow for user 'alice'"),
+            "{logged}"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use cups_config::{BrowseProtocols, Config, ListenAddr, Paths};
 use cups_dbus::{Notifier, ServerEventKind};
 use cups_log::Level;
-use dnssd::{Advertiser, AdvertiserConfig, SharedPrinter};
+use dnssd::{Advertiser, AdvertiserConfig, AdvertiserPorts, SharedPrinter};
 use events::Subscriptions;
 use job::{CrashRecoveryPolicy, Jobs};
 use mime_db::MimeDb;
@@ -31,7 +31,7 @@ use crate::scheduler::{Scheduler, SchedulerOptions};
 use crate::server::{
     accept_tcp_loop_dynamic, accept_unix_loop, bind_listeners_with_named_activated_counted,
     bind_unix, build_clients_semaphore, build_server_config, build_tls_config_for_reload,
-    default_authenticator, init_tls_with_info, local_hostname, mtls_required_from_env,
+    default_authenticator_with_log, init_tls_with_info, local_hostname, mtls_required_from_env,
     validate_mtls_listeners, ActivatedFd, AuthConcurrencyLimiter, AuthThrottle, BoundListener,
     DaemonState,
 };
@@ -67,9 +67,9 @@ impl Default for DaemonRuntimeOptions {
 /// processes from concurrently mutating shared `printers.conf`,
 /// `subscriptions.conf`, `job.cache`, and spool state under the same root.
 ///
-/// Uses atomic `O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC` with live-PID
-/// verification and stale-PID recovery (MSRV 1.88 safe Rust; Phase 2 also
-/// layers `sys::try_lock_exclusive` once merged).
+/// Uses atomic `O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC` layered with a
+/// non-blocking kernel `flock(LOCK_EX | LOCK_NB)` via `sys::try_lock_exclusive`,
+/// plus live-PID verification and stale-PID recovery.
 pub struct DaemonLock {
     path: PathBuf,
     pid: u32,
@@ -116,6 +116,7 @@ impl DaemonLock {
 
         for _ in 0..3 {
             match OpenOptions::new()
+                .read(true)
                 .write(true)
                 .create_new(true)
                 .mode(0o600)
@@ -123,6 +124,15 @@ impl DaemonLock {
                 .open(&lock_path)
             {
                 Ok(mut file) => {
+                    if !sys::try_lock_exclusive(&file)? {
+                        return Err(io::Error::new(
+                            io::ErrorKind::AddrInUse,
+                            format!(
+                                "another cupsd instance already holds flock on {}",
+                                lock_path.display()
+                            ),
+                        ));
+                    }
                     writeln!(file, "{my_pid}")?;
                     let _ = file.sync_all();
                     return Ok(Self {
@@ -142,10 +152,18 @@ impl DaemonLock {
                             ),
                         ));
                     }
-                    let mut text = String::new();
-                    if let Ok(existing) = sys::open_readonly_nofollow(&lock_path) {
-                        let _ = existing.take(64).read_to_string(&mut text);
+                    let existing = sys::open_readonly_nofollow(&lock_path)?;
+                    if !sys::try_lock_exclusive(&existing)? {
+                        return Err(io::Error::new(
+                            io::ErrorKind::AddrInUse,
+                            format!(
+                                "another cupsd instance holds exclusive flock on {}",
+                                lock_path.display()
+                            ),
+                        ));
                     }
+                    let mut text = String::new();
+                    let _ = (&existing).take(64).read_to_string(&mut text);
                     let existing_pid = text.trim().parse::<u32>().ok();
                     match existing_pid {
                         Some(pid) if is_pid_alive(pid) => {
@@ -158,7 +176,8 @@ impl DaemonLock {
                             ));
                         }
                         Some(_) => {
-                            // Stale lockfile from an exited process: reclaim safely.
+                            // Stale lockfile from an exited process (no flock held): reclaim safely
+                            // while holding our exclusive flock on `existing`.
                             let _ = std::fs::remove_file(&lock_path);
                         }
                         None => {
@@ -1041,7 +1060,7 @@ pub async fn start_daemon_with_named_activated(
         dnssd,
         tls,
         client_ca_active: Arc::new(AtomicBool::new(client_ca_active)),
-        authenticator: default_authenticator(),
+        authenticator: default_authenticator_with_log(Arc::clone(&log)),
         auth_throttle: Arc::new(Mutex::new(AuthThrottle::new())),
         auth_limiter: Arc::new(AuthConcurrencyLimiter::new()),
         log: Arc::clone(&log),
@@ -1280,37 +1299,36 @@ pub fn resolve_dnssd_endpoints(
     }
 }
 
-/// Build an [`AdvertiserConfig`] honoring actual per-listener ports and TLS
-/// flags (DN-03): never advertises `_ipps._tcp` / `https://` on a plaintext
-/// listener, nor `_ipp._tcp` on a direct-TLS-only listener.
+/// Build both the [`AdvertiserConfig`] and explicit [`AdvertiserPorts`] honoring
+/// actual per-listener HTTP and direct-TLS ports (DN-03): never advertises
+/// `_ipps._tcp` / `https://` on a plaintext listener, nor `_ipp._tcp` on a
+/// direct-TLS-only listener.
 #[must_use]
-pub fn build_dnssd_advertiser_config(
+pub fn build_dnssd_advertiser_plan(
     cfg: &Config,
     active_tcp: &[(SocketAddr, bool)],
     tls_available: bool,
-) -> Option<AdvertiserConfig> {
+) -> Option<(AdvertiserConfig, AdvertiserPorts)> {
     let enabled =
         cfg.cupsd.browsing && (cfg.cupsd.browse_local_protocols.0 & BrowseProtocols::DNSSD.0) != 0;
     if !enabled {
         return None;
     }
     let endpoints = resolve_dnssd_endpoints(active_tcp, tls_available);
-    let (raw_port, advertise_tls, ipps_only) = if cfg.cupsd.browse_ipps_only {
-        let tp = endpoints.tls_port?;
-        (tp, true, true)
+    let norm = |p: u16| if p == 0 { 631 } else { p };
+    let http_port = if cfg.cupsd.browse_ipps_only {
+        None
     } else {
-        match (endpoints.http_port, endpoints.tls_port) {
-            (Some(hp), None) => (hp, false, false),
-            (None, Some(tp)) => (tp, true, true),
-            (Some(hp), Some(tp)) if hp == tp => (tp, true, false),
-            // Until Phase 2 wires separate HTTP & TLS ports in `dnssd::AdvertiserConfig`,
-            // advertise on the actual TLS port as IPPS-only rather than advertising TLS
-            // on a plaintext port or cleartext IPP on a direct-TLS port.
-            (Some(_hp), Some(tp)) => (tp, true, true),
-            (None, None) => return None,
-        }
+        endpoints.http_port.map(norm)
     };
-    let port = if raw_port == 0 { 631 } else { raw_port };
+    let tls_port = endpoints.tls_port.map(norm);
+    if http_port.is_none() && tls_port.is_none() {
+        return None;
+    }
+    let primary_port = tls_port.or(http_port).unwrap_or(631);
+    let advertise_tls = tls_port.is_some();
+    let ipps_only = cfg.cupsd.browse_ipps_only || http_port.is_none();
+
     let host = cfg
         .cupsd
         .dnssd_host_name
@@ -1323,15 +1341,32 @@ pub fn build_dnssd_advertiser_config(
         .unwrap_or_else(local_hostname);
     let subtypes = dnssd::parse_subtypes(cfg.cupsd.dnssd_subtypes.as_deref());
 
-    Some(AdvertiserConfig {
-        host,
-        computer,
-        port,
-        tls: advertise_tls,
-        browse_web_if: cfg.cupsd.browse_web_if,
-        browse_ipps_only: ipps_only,
-        subtypes,
-    })
+    Some((
+        AdvertiserConfig {
+            host,
+            computer,
+            port: primary_port,
+            tls: advertise_tls,
+            browse_web_if: cfg.cupsd.browse_web_if,
+            browse_ipps_only: ipps_only,
+            subtypes,
+        },
+        AdvertiserPorts {
+            http_port,
+            tls_port,
+        },
+    ))
+}
+
+/// Build an [`AdvertiserConfig`] honoring actual per-listener ports and TLS
+/// flags (DN-03).
+#[must_use]
+pub fn build_dnssd_advertiser_config(
+    cfg: &Config,
+    active_tcp: &[(SocketAddr, bool)],
+    tls_available: bool,
+) -> Option<AdvertiserConfig> {
+    build_dnssd_advertiser_plan(cfg, active_tcp, tls_available).map(|(c, _)| c)
 }
 
 /// Start, reload, or stop the DNS-SD [`Advertiser`] using the configured TCP
@@ -1385,12 +1420,13 @@ pub fn refresh_dnssd_for_listeners(
         old.shutdown();
     }
 
-    let Some(adv_cfg) = build_dnssd_advertiser_config(cfg, active_tcp, tls_available) else {
+    let Some((adv_cfg, adv_ports)) = build_dnssd_advertiser_plan(cfg, active_tcp, tls_available)
+    else {
         return;
     };
     let host = adv_cfg.host.clone();
 
-    match Advertiser::start_with_config(adv_cfg) {
+    match Advertiser::start_with_ports(adv_cfg, adv_ports) {
         Ok(mut adv) => {
             let shared_printers: Vec<SharedPrinter> = {
                 let reg = registry
@@ -2180,7 +2216,9 @@ mod tests {
         assert!(!adv1.tls);
         assert!(!adv1.browse_ipps_only);
 
-        // 2. Plaintext port 8631 + SSLListen port 8443: TLS port resolves to 8443 (never 8631!).
+        // 2. Plaintext port 8631 + SSLListen port 8443: AdvertiserPorts carries BOTH real
+        //    per-listener ports (http_port=8631, tls_port=8443) so `_ipp._tcp` uses 8631 and
+        //    `_ipps._tcp` / `https://` uses 8443!
         let mixed = vec![
             ("127.0.0.1:8631".parse().unwrap(), false),
             ("0.0.0.0:8443".parse().unwrap(), true),
@@ -2188,17 +2226,47 @@ mod tests {
         let ep2 = resolve_dnssd_endpoints(&mixed, true);
         assert_eq!(ep2.http_port, Some(8631));
         assert_eq!(ep2.tls_port, Some(8443));
-        let adv2 = build_dnssd_advertiser_config(&cfg, &mixed, true).unwrap();
+        let (adv2, ports2) = build_dnssd_advertiser_plan(&cfg, &mixed, true).unwrap();
+        assert_eq!(ports2.http_port, Some(8631));
+        assert_eq!(ports2.tls_port, Some(8443));
         assert_eq!(adv2.port, 8443);
         assert!(adv2.tls);
-        assert!(adv2.browse_ipps_only);
+        assert!(!adv2.browse_ipps_only);
+        if let Ok(adv_live) = Advertiser::start_with_ports(adv2, ports2) {
+            assert_eq!(adv_live.http_port(), Some(8631));
+            assert_eq!(adv_live.tls_port(), Some(8443));
+            let sp = SharedPrinter {
+                name: "laser".into(),
+                info: "Laser".into(),
+                location: "Desk".into(),
+                make_model: "PCL".into(),
+                ..SharedPrinter::default()
+            };
+            let txt_http = adv_live.build_txt_record(&sp, false, None);
+            let txt_https = adv_live.build_txt_record(&sp, true, None);
+            assert!(
+                txt_http["adminurl"].contains(":8631/"),
+                "{}",
+                txt_http["adminurl"]
+            );
+            assert!(
+                txt_https["adminurl"].starts_with("https://")
+                    && txt_https["adminurl"].contains(":8443/"),
+                "{}",
+                txt_https["adminurl"]
+            );
+            adv_live.shutdown();
+        }
 
         // 3. BrowseIPPSOnly with plaintext-only listener -> None (never advertises _ipps on plain port).
         cfg.cupsd.browse_ipps_only = true;
         assert!(build_dnssd_advertiser_config(&cfg, &plain_only, true).is_none());
-        let adv_ipps = build_dnssd_advertiser_config(&cfg, &mixed, true).unwrap();
+        let (adv_ipps, ports_ipps) = build_dnssd_advertiser_plan(&cfg, &mixed, true).unwrap();
+        assert_eq!(ports_ipps.http_port, None);
+        assert_eq!(ports_ipps.tls_port, Some(8443));
         assert_eq!(adv_ipps.port, 8443);
         assert!(adv_ipps.tls);
+        assert!(adv_ipps.browse_ipps_only);
 
         // 4. Unix-socket-only (no TCP listeners) -> None.
         cfg.cupsd.browse_ipps_only = false;
@@ -2263,6 +2331,18 @@ mod tests {
         std::fs::write(&lock_file, "not-a-pid\n").unwrap();
         let bad_err = DaemonLock::acquire(&base.join("run")).err().unwrap();
         assert_eq!(bad_err.kind(), io::ErrorKind::AddrInUse);
+
+        // 4b. Active kernel flock blocks acquisition EVEN if the lockfile contains a dead PID!
+        std::fs::write(&lock_file, "99999999\n").unwrap();
+        let held = std::fs::File::open(&lock_file).unwrap();
+        assert!(sys::try_lock_exclusive(&held).unwrap());
+        let flock_err = DaemonLock::acquire(&base.join("run")).err().unwrap();
+        assert_eq!(flock_err.kind(), io::ErrorKind::AddrInUse);
+        assert!(lock_file.exists());
+        drop(held);
+        // Once the flock is released, stale dead PID is reclaimed cleanly.
+        let reclaimed = DaemonLock::acquire(&base.join("run")).unwrap();
+        drop(reclaimed);
 
         // 5. Skipped unsupported activated fd (`/dev/null`) must NOT mislabel a
         //    subsequent config-bound listener as activated (SIGHUP keeps ephemeral

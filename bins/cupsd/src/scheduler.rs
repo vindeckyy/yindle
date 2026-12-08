@@ -1917,11 +1917,13 @@ pub fn build_job_spec(
     }
 
     let mut env = collect_configured_env(cfg);
-    if cfg.files.file_device.is_some() {
-        env.insert("CUPS_FILE_DEVICE".into(), "yes".into());
-    }
-
     let backend = try_backend_for_uri(&p.device_uri).unwrap_or_default();
+    if let Some(ref pattern) = cfg.files.file_device {
+        env.insert("CUPS_FILE_DEVICE".into(), "yes".into());
+        if backend.eq_ignore_ascii_case("file") {
+            env.insert("CUPS_FILE_DEVICE_PATTERN".into(), pattern.clone());
+        }
+    }
 
     JobSpec {
         printer: p.name.clone(),
@@ -3885,13 +3887,54 @@ mod tests {
             (spec, opts)
         };
 
-        // FileDevice Yes + file:// backend disables sandboxing.
+        // FileDevice Yes + file:// backend disables sandboxing and exports CUPS_FILE_DEVICE_PATTERN (LEG-04).
         let (mut spec, mut opts) = mk("file:///tmp/out");
+        assert_eq!(
+            spec.env.get("CUPS_FILE_DEVICE").map(String::as_str),
+            Some("yes")
+        );
+        assert_eq!(
+            spec.env.get("CUPS_FILE_DEVICE_PATTERN").map(String::as_str),
+            Some(".*")
+        );
         apply_unprivileged_exec_adjustments(&mut spec, &mut opts, &[], true);
         assert_eq!(opts.sandbox.mode, Sandboxing::Off);
         if uid != 0 {
             assert!(opts.sandbox.cups_exec_path.is_none());
         }
+
+        // Custom FileDevice regex pattern propagates verbatim to file backend (and not to non-file backends).
+        let mut pat_cfg = (*cfg).clone();
+        pat_cfg.files.file_device = Some("^/var/spool/out/".into());
+        let p_file = Printer::new("pf", "file:///var/spool/out/a.ps");
+        let p_ipp = Printer::new("pi", "ipp://127.0.0.1/ipp/print");
+        let j_pat = Job::new(2, "pf", "dave");
+        let spec_file = build_job_spec(
+            &j_pat,
+            &p_file,
+            Path::new("/tmp/d"),
+            OCTET,
+            OCTET,
+            &h.bin,
+            &pat_cfg,
+        );
+        assert_eq!(
+            spec_file
+                .env
+                .get("CUPS_FILE_DEVICE_PATTERN")
+                .map(String::as_str),
+            Some("^/var/spool/out/")
+        );
+        let spec_ipp = build_job_spec(
+            &j_pat,
+            &p_ipp,
+            Path::new("/tmp/d"),
+            OCTET,
+            OCTET,
+            &h.bin,
+            &pat_cfg,
+        );
+        assert!(!spec_ipp.env.contains_key("CUPS_FILE_DEVICE_PATTERN"));
 
         // UPG 0775 backend + filter owned by us -> group-writable relaxation.
         let upg = h.bin.join("backend").join("upg");

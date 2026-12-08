@@ -593,9 +593,11 @@ mod tests {
             cups_files_conf: Some(files_p.clone()),
             ..CliArgs::default()
         };
-        let (ok_t, out_t, _err_t) = run_test_config(&args);
-        assert!(ok_t);
-        assert!(out_t.contains("is OK"));
+        let (ok_t, out_t, err_t) = run_test_config(&args);
+        // CFG-01: unknown directives emit Severity::Error so `-t` fails closed.
+        assert!(!ok_t);
+        assert_eq!(out_t, "");
+        assert!(err_t.contains("contains errors"));
 
         let (ok_c, txt) = run_check_config(&args);
         // Misplaced/unknown directives produce parser errors so --check-config exits non-zero.
@@ -630,6 +632,9 @@ mod tests {
             cups_files_conf: Some(clean_f),
             ..CliArgs::default()
         };
+        let (ok_t_clean, out_t_clean, err_t_clean) = run_test_config(&clean_args);
+        assert!(ok_t_clean, "unexpected stderr: {err_t_clean}");
+        assert!(out_t_clean.contains("is OK"));
         let (ok_clean, clean_txt) = run_check_config(&clean_args);
         assert!(ok_clean);
         assert!(clean_txt.contains("No migration issues or security warnings detected"));

@@ -6,9 +6,10 @@
 //! and host conflicts (such as stock CUPS `AppArmor` profiles).
 
 use std::fmt::Write as _;
+use std::io::Read as _;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime};
 
 use cups_config::{Config, ListenAddr, Paths};
 
@@ -425,178 +426,37 @@ fn check_binaries(server_bin: &Path) -> DoctorCheck {
     }
 }
 
-const CERT_EXPIRY_WARN_SECS: i64 = 30 * 86_400;
+const CERT_EXPIRY_WARN_WINDOW: Duration = Duration::from_secs(30 * 86_400);
+const MAX_CERT_PEM_BYTES: usize = 1024 * 1024;
 
-/// Parsed X.509 certificate validity window (UTC Unix timestamps).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CertValidity {
-    pub not_before: i64,
-    pub not_after: i64,
-}
-
-fn read_der_tlv(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
-    let (&tag, after_tag) = input.split_first()?;
-    let (&len_byte, after_len) = after_tag.split_first()?;
-    let (len, rest) = if len_byte < 0x80 {
-        (usize::from(len_byte), after_len)
-    } else {
-        let n = usize::from(len_byte & 0x7f);
-        if n == 0 || n > 4 || after_len.len() < n {
-            return None;
-        }
-        let mut len = 0usize;
-        for &b in &after_len[..n] {
-            len = (len << 8) | usize::from(b);
-        }
-        (len, &after_len[n..])
-    };
-    if rest.len() < len {
+fn inspect_cert_file_validity(crt: &Path) -> Option<cups_tls::CertValidity> {
+    let file = sys::open_readonly_nofollow(crt).ok()?;
+    let mut pem = Vec::new();
+    let max_read = u64::try_from(MAX_CERT_PEM_BYTES + 1).unwrap_or(u64::MAX);
+    file.take(max_read).read_to_end(&mut pem).ok()?;
+    if pem.len() > MAX_CERT_PEM_BYTES {
         return None;
     }
-    Some((tag, &rest[..len], &rest[len..]))
-}
-
-fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
-    let y = if month <= 2 { year - 1 } else { year };
-    let era = y.div_euclid(400);
-    let yoe = y.rem_euclid(400);
-    let m_adj = i64::from(month) + if month > 2 { -3 } else { 9 };
-    let doy = (153 * m_adj + 2) / 5 + i64::from(day) - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
-}
-
-/// Format a UTC Unix timestamp as `YYYY-MM-DD`.
-#[must_use]
-pub fn format_utc_date(unix_secs: i64) -> String {
-    let z = unix_secs.div_euclid(86_400) + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = if m <= 2 { y + 1 } else { y };
-    format!("{year:04}-{m:02}-{d:02}")
-}
-
-fn parse_asn1_time(tag: u8, bytes: &[u8]) -> Option<i64> {
-    let raw = std::str::from_utf8(bytes).ok()?.strip_suffix('Z')?;
-    if !raw.is_ascii() {
-        return None;
-    }
-    let (year, rest): (i64, &str) = match tag {
-        // UTCTime: YYMMDDHHMMSSZ (RFC 5280 §4.1.2.5.1)
-        0x17 => {
-            if raw.len() != 12 {
-                return None;
-            }
-            let yy: i64 = raw[..2].parse().ok()?;
-            let year = if yy >= 50 { 1900 + yy } else { 2000 + yy };
-            (year, &raw[2..])
-        }
-        // GeneralizedTime: YYYYMMDDHHMMSS[.frac]Z
-        0x18 => {
-            let core = raw.split('.').next().unwrap_or(raw);
-            if core.len() != 14 {
-                return None;
-            }
-            let year: i64 = core[..4].parse().ok()?;
-            (year, &core[4..])
-        }
-        _ => return None,
-    };
-    let month: u32 = rest[0..2].parse().ok()?;
-    let day: u32 = rest[2..4].parse().ok()?;
-    let hour: u32 = rest[4..6].parse().ok()?;
-    let minute: u32 = rest[6..8].parse().ok()?;
-    let second: u32 = rest[8..10].parse().ok()?;
-    if !(1..=12).contains(&month)
-        || !(1..=31).contains(&day)
-        || hour >= 24
-        || minute >= 60
-        || second > 60
-    {
-        return None;
-    }
-    let days = days_from_civil(year, month, day);
-    Some(
-        days * 86_400 + i64::from(hour) * 3600 + i64::from(minute) * 60 + i64::from(second.min(59)),
-    )
-}
-
-/// Extract `(notBefore, notAfter)` UTC timestamps from a DER-encoded X.509 certificate.
-#[must_use]
-pub fn parse_x509_validity(cert_der: &[u8]) -> Option<CertValidity> {
-    let (cert_tag, cert_body, _) = read_der_tlv(cert_der)?;
-    if cert_tag != 0x30 {
-        return None;
-    }
-    let (tbs_tag, mut tbs, _) = read_der_tlv(cert_body)?;
-    if tbs_tag != 0x30 {
-        return None;
-    }
-    // Optional explicit `[0]` version field.
-    let (first_tag, _, after_first) = read_der_tlv(tbs)?;
-    if first_tag == 0xA0 {
-        tbs = after_first;
-    }
-    // serialNumber (INTEGER), signature (SEQUENCE), issuer (SEQUENCE).
-    let (sn_tag, _, tbs) = read_der_tlv(tbs)?;
-    if sn_tag != 0x02 {
-        return None;
-    }
-    let (sig_tag, _, tbs) = read_der_tlv(tbs)?;
-    if sig_tag != 0x30 {
-        return None;
-    }
-    let (iss_tag, _, tbs) = read_der_tlv(tbs)?;
-    if iss_tag != 0x30 {
-        return None;
-    }
-    // validity (SEQUENCE { notBefore, notAfter }).
-    let (val_tag, val_body, _) = read_der_tlv(tbs)?;
-    if val_tag != 0x30 {
-        return None;
-    }
-    let (start_tag, start_bytes, val_rest) = read_der_tlv(val_body)?;
-    let (end_tag, end_bytes, _) = read_der_tlv(val_rest)?;
-    let not_before = parse_asn1_time(start_tag, start_bytes)?;
-    let not_after = parse_asn1_time(end_tag, end_bytes)?;
-    Some(CertValidity {
-        not_before,
-        not_after,
-    })
+    cups_tls::inspect_leaf_cert_validity_pem(&pem).ok()
 }
 
 fn evaluate_cert_validity(
     ssl_dir: &Path,
     cert_count: usize,
-    validity: Option<CertValidity>,
-    now_secs: i64,
+    validity: cups_tls::CertValidity,
+    now: SystemTime,
     key_mode: u32,
 ) -> DoctorCheck {
-    let Some(validity) = validity else {
+    let start_rfc = validity.not_before_rfc3339();
+    let end_rfc = validity.not_after_rfc3339();
+    let start_date = start_rfc.split('T').next().unwrap_or(&start_rfc);
+    let end_date = end_rfc.split('T').next().unwrap_or(&end_rfc);
+    if validity.is_expired_at(now) {
         return DoctorCheck {
             name: "tls.identity".into(),
             status: CheckStatus::Fail,
             message: format!(
-                "Unable to parse certificate validity dates in {}",
-                ssl_dir.display()
-            ),
-            hint: Some("Replace server.crt with a valid X.509 certificate.".into()),
-        };
-    };
-    let nb = format_utc_date(validity.not_before);
-    let na = format_utc_date(validity.not_after);
-    if now_secs > validity.not_after {
-        return DoctorCheck {
-            name: "tls.identity".into(),
-            status: CheckStatus::Fail,
-            message: format!(
-                "TLS certificate in {} EXPIRED on {na} (notBefore {nb})",
+                "TLS certificate in {} EXPIRED on {end_date} (notBefore {start_date})",
                 ssl_dir.display()
             ),
             hint: Some(
@@ -605,23 +465,27 @@ fn evaluate_cert_validity(
             ),
         };
     }
-    if now_secs < validity.not_before {
+    if validity.is_not_yet_valid_at(now) {
         return DoctorCheck {
             name: "tls.identity".into(),
             status: CheckStatus::Fail,
             message: format!(
-                "TLS certificate in {} is not yet valid until {nb} (notAfter {na})",
+                "TLS certificate in {} is not yet valid until {start_date} (notAfter {end_date})",
                 ssl_dir.display()
             ),
             hint: Some("Verify system clock (NTP/RTC) or regenerate server.crt/server.key.".into()),
         };
     }
-    if validity.not_after.saturating_sub(now_secs) < CERT_EXPIRY_WARN_SECS {
+    if validity
+        .not_after
+        .duration_since(now)
+        .is_ok_and(|rem| rem < CERT_EXPIRY_WARN_WINDOW)
+    {
         return DoctorCheck {
             name: "tls.identity".into(),
             status: CheckStatus::Warn,
             message: format!(
-                "TLS certificate in {} expires soon on {na} (valid {nb}..{na}, key mode {:04o})",
+                "TLS certificate in {} expires soon on {end_date} (valid {start_date}..{end_date}, key mode {:04o})",
                 ssl_dir.display(),
                 key_mode
             ),
@@ -632,7 +496,7 @@ fn evaluate_cert_validity(
         name: "tls.identity".into(),
         status: CheckStatus::Pass,
         message: format!(
-            "Valid certificate chain ({cert_count} cert(s)) in {} (valid {nb}..{na}, key mode {:04o})",
+            "Valid certificate chain ({cert_count} cert(s)) in {} (valid {start_date}..{end_date}, key mode {:04o})",
             ssl_dir.display(),
             key_mode
         ),
@@ -641,13 +505,10 @@ fn evaluate_cert_validity(
 }
 
 fn check_tls(cfg: &Config, server_root: &Path) -> DoctorCheck {
-    let now_secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
-    check_tls_at(cfg, server_root, now_secs)
+    check_tls_at(cfg, server_root, SystemTime::now())
 }
 
-fn check_tls_at(cfg: &Config, server_root: &Path, now_secs: i64) -> DoctorCheck {
+fn check_tls_at(cfg: &Config, server_root: &Path, now: SystemTime) -> DoctorCheck {
     let ssl_dir = crate::server::effective_ssl_dir(cfg, server_root);
     let crt = ssl_dir.join("server.crt");
     let key = ssl_dir.join("server.key");
@@ -686,21 +547,26 @@ fn check_tls_at(cfg: &Config, server_root: &Path, now_secs: i64) -> DoctorCheck 
         Ok(id) => {
             let key_mode =
                 std::fs::symlink_metadata(&key).map_or(0, |m| m.permissions().mode() & 0o777);
-            let validity = id
-                .certs()
-                .first()
-                .and_then(|leaf| parse_x509_validity(leaf.as_ref()));
-            evaluate_cert_validity(&ssl_dir, id.certs().len(), validity, now_secs, key_mode)
+            evaluate_cert_validity(&ssl_dir, id.certs().len(), id.validity(), now, key_mode)
         }
-        Err(e) => DoctorCheck {
-            name: "tls.identity".into(),
-            status: CheckStatus::Fail,
-            message: format!("Invalid TLS certificate/key in {}: {e}", ssl_dir.display()),
-            hint: Some(
-                "Verify server.crt and server.key match and are regular files (not symlinks)."
-                    .into(),
-            ),
-        },
+        Err(e) => {
+            if let Some(validity) = inspect_cert_file_validity(&crt) {
+                if validity.is_expired_at(now) || validity.is_not_yet_valid_at(now) {
+                    let key_mode = std::fs::symlink_metadata(&key)
+                        .map_or(0, |m| m.permissions().mode() & 0o777);
+                    return evaluate_cert_validity(&ssl_dir, 0, validity, now, key_mode);
+                }
+            }
+            DoctorCheck {
+                name: "tls.identity".into(),
+                status: CheckStatus::Fail,
+                message: format!("Invalid TLS certificate/key in {}: {e}", ssl_dir.display()),
+                hint: Some(
+                    "Verify server.crt and server.key match and are regular files (not symlinks)."
+                        .into(),
+                ),
+            }
+        }
     }
 }
 
@@ -799,6 +665,7 @@ fn check_host_conflicts(cfg: &Config, env: &DoctorEnv) -> DoctorCheck {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::UNIX_EPOCH;
 
     fn tmp_dir(tag: &str) -> PathBuf {
         static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -1036,6 +903,7 @@ mod tests {
         let base = tmp_dir("tls01_dates");
         let ssl = base.join("ssl");
         std::fs::create_dir_all(&ssl).unwrap();
+        std::fs::set_permissions(&ssl, std::fs::Permissions::from_mode(0o700)).unwrap();
 
         let write_cert = |not_before, not_after| {
             let mut params = rcgen::CertificateParams::new(vec!["localhost".into()]).unwrap();
@@ -1109,17 +977,19 @@ mod tests {
         assert_eq!(ok.status, CheckStatus::Pass);
         assert!(ok.message.contains("valid "), "{}", ok.message);
 
-        // Date formatting & malformed DER edge cases.
-        assert_eq!(format_utc_date(0), "1970-01-01");
-        assert!(parse_x509_validity(&[]).is_none());
-        assert!(parse_x509_validity(&[0x30, 0x80]).is_none());
-        assert!(parse_asn1_time(0x17, b"bad").is_none());
-        assert!(parse_asn1_time(0x18, b"badZ").is_none());
-        assert!(parse_asn1_time(0x02, b"20260101000000Z").is_none());
-        assert!(parse_asn1_time(0x17, b"261301000000Z").is_none());
-        // Multi-byte UTF-8 payloads with 12/14 byte lengths must return None without panicking.
-        assert!(parse_asn1_time(0x17, "ééééééZ".as_bytes()).is_none());
-        assert!(parse_asn1_time(0x18, "éééééééZ".as_bytes()).is_none());
+        // Symlinked server.crt must not be followed by `inspect_cert_file_validity`.
+        let real_crt = base.join("real.crt");
+        std::fs::copy(ssl.join("server.crt"), &real_crt).unwrap();
+        std::fs::remove_file(ssl.join("server.crt")).unwrap();
+        std::os::unix::fs::symlink(&real_crt, ssl.join("server.crt")).unwrap();
+        assert!(inspect_cert_file_validity(&ssl.join("server.crt")).is_none());
+        let sym_res = check_tls(&cfg, &base);
+        assert_eq!(sym_res.status, CheckStatus::Fail);
+
+        // Oversized (>1 MiB) cert file returns None cleanly without allocating unbounded memory.
+        let big = base.join("huge.crt");
+        std::fs::write(&big, vec![b'A'; MAX_CERT_PEM_BYTES + 64]).unwrap();
+        assert!(inspect_cert_file_validity(&big).is_none());
 
         let _ = std::fs::remove_dir_all(&base);
     }

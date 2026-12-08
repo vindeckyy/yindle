@@ -8,12 +8,11 @@ fn allow_core_dumps_env() -> bool {
 }
 
 fn disable_core_dumps() -> std::io::Result<()> {
-    // Phase 2 (after `yindle-sys` exposes `set_non_dumpable`): also invoke
-    // `sys::set_non_dumpable()?` (`PR_SET_DUMPABLE = 0`) here for CS-05.
     sys::set_rlimits(&sys::Rlimits {
         core_bytes: Some(0),
         ..sys::Rlimits::default()
-    })
+    })?;
+    sys::set_non_dumpable()
 }
 
 fn enforce_core_dump_hardening(
@@ -27,7 +26,7 @@ fn enforce_core_dump_hardening(
             Ok(())
         }
         Err(err) => Err(format!(
-            "cupsd: fatal: failed to disable core dumps (RLIMIT_CORE=0): {err}"
+            "cupsd: fatal: failed to disable core dumps (RLIMIT_CORE=0 / PR_SET_DUMPABLE=0): {err}"
         )),
     }
 }

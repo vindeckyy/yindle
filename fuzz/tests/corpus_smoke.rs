@@ -36,6 +36,7 @@ fn ipp_decode_corpus_seeds_exercise_all_limit_tiers_and_monotonicity() {
         max_groups: 4,
         max_attributes: 8,
         max_values: 16,
+        max_values_per_attribute: 8,
         max_string_len: 32,
         max_total_value_bytes: 64,
         max_collection_depth: 2,
