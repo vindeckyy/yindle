@@ -189,12 +189,7 @@ fn encode_group(group: &Group, out: &mut Vec<u8>) -> Result<bool, CodecError> {
 }
 
 fn validate_encodable_value_tag(tag: u8) -> Result<(), CodecError> {
-    if tag == tags::ZERO
-        || tag == tags::END
-        || tag == tags::MEMBERNAME
-        || tag == tags::END_COLLECTION
-        || tags::is_group_tag(tag)
-    {
+    if tags::is_delimiter_tag(tag) || tag == tags::MEMBERNAME || tag == tags::END_COLLECTION {
         return Err(CodecError::Encode(format!(
             "framing tag 0x{tag:02x} cannot be encoded as a value tag"
         )));
@@ -202,24 +197,43 @@ fn validate_encodable_value_tag(tag: u8) -> Result<(), CodecError> {
     Ok(())
 }
 
+fn is_compatible_value_tag(attr_tag: u8, value_tag: u8, index: usize) -> bool {
+    attr_tag == value_tag
+        || (tags::is_textlike(attr_tag)
+            && (tags::is_textlike(value_tag) || (index > 0 && value_tag == tags::NOVALUE)))
+        || (attr_tag == tags::RANGE && value_tag == tags::INTEGER)
+}
+
 fn encode_attribute(attr: &Attribute, out: &mut Vec<u8>) -> Result<(), CodecError> {
+    if attr.values.is_empty() {
+        return Err(CodecError::Encode("attribute has no values".into()));
+    }
+    validate_encodable_value_tag(attr.tag)?;
     for (i, value) in attr.values.iter().enumerate() {
         // First value carries the attribute name; the rest are appended
-        // with a zero-length name (RFC 8010 §3.1.5).
-        let wire_tag = if i == 0 { attr.tag } else { value.tag() };
+        // with a zero-length name (RFC 8010 §3.1.5). Always emit each
+        // value's own wire tag so mixed 1setOf attributes (e.g.
+        // textWithoutLanguage + textWithLanguage) match their payload layout.
+        let wire_tag = value.tag();
         validate_encodable_value_tag(wire_tag)?;
+        if !is_compatible_value_tag(attr.tag, wire_tag, i) {
+            return Err(CodecError::Encode(format!(
+                "value tag 0x{wire_tag:02x} is incompatible with attribute tag 0x{:02x}",
+                attr.tag
+            )));
+        }
         out.push(wire_tag);
         if i == 0 {
             push_u16_name(&attr.name, out)?;
         } else {
             out.extend_from_slice(&[0, 0]);
         }
-        encode_value(value, out)?;
+        encode_value(value, out, 0)?;
     }
     Ok(())
 }
 
-fn encode_value(value: &Value, out: &mut Vec<u8>) -> Result<(), CodecError> {
+fn encode_value(value: &Value, out: &mut Vec<u8>, depth: usize) -> Result<(), CodecError> {
     match value {
         Value::Unsupported
         | Value::Default
@@ -255,8 +269,13 @@ fn encode_value(value: &Value, out: &mut Vec<u8>) -> Result<(), CodecError> {
             out.extend_from_slice(&high.to_be_bytes());
         }
         Value::Collection(members) => {
+            if depth >= MAX_COLLECTION_DEPTH {
+                return Err(CodecError::Encode(format!(
+                    "collections nested more than {MAX_COLLECTION_DEPTH} deep"
+                )));
+            }
             out.extend_from_slice(&[0, 0]);
-            encode_members(members, out)?;
+            encode_members(members, out, depth + 1)?;
         }
         Value::TextWithLanguage { lang, text } | Value::NameWithLanguage { lang, text } => {
             let mut data = Vec::with_capacity(lang.0.len() + text.0.len() + 4);
@@ -294,23 +313,37 @@ fn encode_value(value: &Value, out: &mut Vec<u8>) -> Result<(), CodecError> {
     Ok(())
 }
 
-fn encode_members(members: &[Attribute], out: &mut Vec<u8>) -> Result<(), CodecError> {
+fn encode_members(
+    members: &[Attribute],
+    out: &mut Vec<u8>,
+    depth: usize,
+) -> Result<(), CodecError> {
     for member in members {
         // IPP-03: validate collection member names with the same RFC 8011 keyword
         // check the decoder enforces.
         if !is_valid_keyword(&member.name.0) {
             return Err(CodecError::Encode("invalid collection member name".into()));
         }
+        if member.values.is_empty() {
+            return Err(CodecError::Encode("collection member has no values".into()));
+        }
+        validate_encodable_value_tag(member.tag)?;
         // memberAttrName: tag, empty name, value = member name.
         out.push(tags::MEMBERNAME);
         out.extend_from_slice(&[0, 0]);
         push_u16_data(&member.name.0, out)?;
-        for value in &member.values {
+        for (i, value) in member.values.iter().enumerate() {
             let vtag = value.tag();
             validate_encodable_value_tag(vtag)?;
+            if !is_compatible_value_tag(member.tag, vtag, i) {
+                return Err(CodecError::Encode(format!(
+                    "member value tag 0x{vtag:02x} is incompatible with member tag 0x{:02x}",
+                    member.tag
+                )));
+            }
             out.push(vtag);
             out.extend_from_slice(&[0, 0]);
-            encode_value(value, out)?;
+            encode_value(value, out, depth)?;
         }
     }
     out.push(tags::END_COLLECTION);
@@ -483,7 +516,7 @@ impl<'a> Decoder<'a> {
                 done = true;
                 continue;
             }
-            if tag == tags::ZERO || (tag == tags::OPERATION && curtag != tags::ZERO) {
+            if tag == tags::OPERATION && curtag != tags::ZERO {
                 return Err(CodecError::InvalidGroupTag { tag, at });
             }
             if tags::is_group_tag(tag) {
@@ -502,6 +535,9 @@ impl<'a> Decoder<'a> {
                 }
                 current = None;
                 continue;
+            }
+            if tags::is_delimiter_tag(tag) {
+                return Err(CodecError::InvalidGroupTag { tag, at });
             }
 
             // A value-tag entry: [tag][namelen:u16][name][vallen:u16][value]
@@ -591,7 +627,9 @@ impl<'a> Decoder<'a> {
                         at,
                     });
                 }
-                attr.tag = tag;
+                if tag != tags::NOVALUE {
+                    attr.tag = tag;
+                }
             } else if attr.tag == tags::INTEGER || attr.tag == tags::RANGE {
                 if tag != tags::INTEGER && tag != tags::RANGE {
                     return Err(CodecError::IncompatibleSetOf {
@@ -687,16 +725,24 @@ impl<'a> Decoder<'a> {
                 Ok(Value::Boolean(self.u8()? != 0))
             }
             t if tags::is_out_of_band(t) => {
-                // Zero-length is proper; non-empty payloads get remapped
-                // to text (libcups' workaround for non-conforming vendors).
-                if attr.tag == t && n == 0 {
+                // Zero-length is proper; non-empty payloads on the first value
+                // (or in a text-like 1setOf) get remapped to text (libcups'
+                // workaround for non-conforming vendors).
+                if n == 0 {
                     Ok(out_of_band_value(t))
-                } else {
+                } else if attr.values.is_empty() || tags::is_textlike(attr.tag) {
                     self.account_string(n, at)?;
-                    if attr.tag == t {
+                    if attr.values.is_empty() {
                         attr.tag = tags::TEXT;
                     }
                     Ok(Value::Text(Text(self.take(n)?.to_vec())))
+                } else {
+                    Err(CodecError::BadValueLength {
+                        tag: t,
+                        expected: 0,
+                        got: n,
+                        at,
+                    })
                 }
             }
             tags::STRING => {
@@ -791,7 +837,7 @@ impl<'a> Decoder<'a> {
                 let tlen = usize::from(u16::from_be_bytes([data[c], data[c + 1]]));
                 c += 2;
                 let need_after_text = c.saturating_add(tlen);
-                if data.len() < need_after_text {
+                if data.len() != need_after_text {
                     return Err(CodecError::BadValueLength {
                         tag,
                         expected: need_after_text,
@@ -853,7 +899,12 @@ impl<'a> Decoder<'a> {
             let tag = self.u8()?;
 
             match tag {
-                tags::END => return Ok((members, CollectionEnd::EndOfMessage)),
+                tags::END => {
+                    if current.is_some_and(|idx| members[idx].values.is_empty()) {
+                        return Err(CodecError::MemberWithoutValue { at });
+                    }
+                    return Ok((members, CollectionEnd::EndOfMessage));
+                }
                 tags::END_COLLECTION => {
                     // Same framing as any attribute: name-len then
                     // value-len. Inside a collection a non-empty name
@@ -866,6 +917,9 @@ impl<'a> Decoder<'a> {
                     if n != 0 {
                         return Err(CodecError::CollectionValueNotEmpty { at });
                     }
+                    if current.is_some_and(|idx| members[idx].values.is_empty()) {
+                        return Err(CodecError::MemberWithoutValue { at });
+                    }
                     return Ok((members, CollectionEnd::EndCollection));
                 }
                 tags::ZERO | tags::OPERATION => {
@@ -874,7 +928,13 @@ impl<'a> Decoder<'a> {
                 t if tags::is_group_tag(t) => {
                     return Err(CodecError::GroupTagInCollection { tag: t, at });
                 }
+                t if tags::is_delimiter_tag(t) => {
+                    return Err(CodecError::InvalidGroupTag { tag: t, at });
+                }
                 tags::MEMBERNAME => {
+                    if current.is_some_and(|idx| members[idx].values.is_empty()) {
+                        return Err(CodecError::MemberWithoutValue { at });
+                    }
                     let namelen = usize::from(self.u16()?);
                     if namelen != 0 {
                         return Err(CodecError::MemberNameNotEmpty { at });
@@ -906,6 +966,9 @@ impl<'a> Decoder<'a> {
                     let idx = current.ok_or(CodecError::ValueWithoutAttribute { at })?;
                     let member = &mut members[idx];
                     self.read_and_append(member, tag, at, depth)?;
+                    if self.msg_done {
+                        return Ok((members, CollectionEnd::EndOfMessage));
+                    }
                 }
             }
         }

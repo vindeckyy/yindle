@@ -58,12 +58,12 @@ pub enum Rule {
     Not { rule: Box<Rule> },
 }
 
-/// How a rule joins the running (left-associative) result.
+/// How a rule joins adjacent operands (`+` AND has higher precedence than `,`/whitespace OR).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Join {
-    /// `,`/whitespace — `result || eval(rule)`.
+    /// `,`/whitespace — starts a new OR-alternative clause.
     Or,
-    /// `+` — `result && eval(rule)`.
+    /// `+` — joins onto the current AND-clause (`a b + c` = `a || (b && c)`).
     And,
 }
 
@@ -71,8 +71,8 @@ pub enum Join {
 #[derive(Debug, Clone)]
 pub struct Group(pub Vec<(Join, Rule)>);
 
-/// A full recognition expression: operands + joiners, evaluated
-/// left-to-right (`a b + c` = `(a || b) && c`, matching `mime_checkrules`).
+/// A full recognition expression: operands + joiners evaluated with standard
+/// CUPS precedence (`!` > `+` > `,`/whitespace, so `a b + c` = `a || (b && c)`).
 pub type Expr = Vec<(Join, Rule)>;
 
 /// One recognized MIME type (`mime_type_t`).
@@ -194,7 +194,7 @@ impl MimeDb {
 
     /// Parse one `mime.types`-format stream (`mimeFileType` rules).
     pub fn load_types_reader<R: BufRead>(&mut self, r: R) -> std::io::Result<()> {
-        for line in logical_lines(r) {
+        for line in logical_lines(r)? {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
                 continue;
@@ -245,7 +245,7 @@ impl MimeDb {
 
     /// Parse one `mime.convs`-format stream (`mimeFilter` rules).
     pub fn load_convs_reader<R: BufRead>(&mut self, r: R) -> std::io::Result<()> {
-        for line in logical_lines(r) {
+        for line in logical_lines(r)? {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
                 continue;
@@ -298,10 +298,11 @@ impl MimeDb {
             return Some(vec![]);
         }
         // best[type] = (cost, wildcard_penalty, filter_path)
-        let mut best: HashMap<String, (u32, u32, Vec<&Conv>)> = HashMap::new();
+        let mut best: HashMap<String, (u64, u32, Vec<&Conv>)> = HashMap::new();
         let mut heap = BinaryHeap::new();
+        let max_cost_u64 = u64::from(max_cost);
         best.insert(src.clone(), (0, 0, vec![]));
-        heap.push(Reverse(((0u32, 0u32), src)));
+        heap.push(Reverse(((0u64, 0u32), src)));
 
         while let Some(Reverse(((cost, wpen), cur))) = heap.pop() {
             if mime_matches(&dst, &cur) {
@@ -314,8 +315,8 @@ impl MimeDb {
                 continue;
             }
             for c in self.convs.iter().filter(|c| mime_matches(&c.src, &cur)) {
-                let ncost = cost.saturating_add(c.cost);
-                if max_cost != 0 && ncost > max_cost {
+                let ncost = cost.saturating_add(u64::from(c.cost));
+                if max_cost_u64 != 0 && ncost > max_cost_u64 {
                     continue;
                 }
                 let nwpen = wpen.saturating_add(wildcard_penalty(&c.src));
@@ -372,27 +373,79 @@ fn sorted_ext(dir: &Path, ext: &str) -> std::io::Result<Vec<PathBuf>> {
     Ok(v)
 }
 
-/// Join `\`-continuation lines while tolerating non-UTF-8 bytes in comments.
-fn logical_lines<R: BufRead>(mut r: R) -> impl Iterator<Item = String> {
+fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+/// Read up to the next `\n` (or EOF), storing at most `cap` bytes in `out`
+/// while draining any excess bytes of the physical line so single oversized
+/// lines cannot cause unbounded allocation.
+fn read_capped_line<R: BufRead>(
+    r: &mut R,
+    out: &mut Vec<u8>,
+    cap: usize,
+) -> std::io::Result<usize> {
+    out.clear();
+    let mut total = 0usize;
+    loop {
+        let buf = match r.fill_buf() {
+            Ok([]) => return Ok(total),
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        let (consume, done) = match buf.iter().position(|&b| b == b'\n') {
+            Some(idx) => (idx + 1, true),
+            None => (buf.len(), false),
+        };
+        let space = cap.saturating_sub(out.len());
+        let take = consume.min(space);
+        out.extend_from_slice(&buf[..take]);
+        r.consume(consume);
+        total = total.saturating_add(consume);
+        if done {
+            return Ok(total);
+        }
+    }
+}
+
+/// Join `\`-continuation lines while tolerating non-UTF-8 bytes in comments,
+/// skipping standalone `#` comments before checking `\`, and propagating I/O errors.
+fn logical_lines<R: BufRead>(mut r: R) -> std::io::Result<Vec<String>> {
     let mut buf = String::new();
     let mut out = Vec::new();
     let mut raw = Vec::new();
     loop {
-        raw.clear();
-        match r.read_until(b'\n', &mut raw) {
-            Ok(0) | Err(_) => break,
-            Ok(_) => {}
+        let n = read_capped_line(&mut r, &mut raw, MAX_LOGICAL_LINE)?;
+        if n == 0 {
+            break;
         }
         let lossy = String::from_utf8_lossy(&raw);
         let line = lossy.trim_end();
+        // Standalone comment lines must not participate in `\` continuation,
+        // otherwise `# comment \` would swallow the next rule line.
+        if buf.is_empty() && line.trim_start().starts_with('#') {
+            continue;
+        }
         if let Some(stripped) = line.strip_suffix('\\') {
             if buf.len() < MAX_LOGICAL_LINE {
-                buf.push_str(stripped);
-                buf.push(' ');
+                let rem = MAX_LOGICAL_LINE - buf.len();
+                buf.push_str(truncate_utf8(stripped, rem));
+                if buf.len() < MAX_LOGICAL_LINE {
+                    buf.push(' ');
+                }
             }
         } else {
             if buf.len() < MAX_LOGICAL_LINE {
-                buf.push_str(line);
+                let rem = MAX_LOGICAL_LINE - buf.len();
+                buf.push_str(truncate_utf8(line, rem));
             }
             out.push(std::mem::take(&mut buf));
         }
@@ -400,7 +453,7 @@ fn logical_lines<R: BufRead>(mut r: R) -> impl Iterator<Item = String> {
     if !buf.is_empty() {
         out.push(buf);
     }
-    out.into_iter()
+    Ok(out)
 }
 
 // ---------- rule parsing ----------
@@ -422,10 +475,9 @@ fn parse_rules(s: &str, depth: usize) -> (Expr, Option<i32>) {
         return (Vec::new(), None);
     }
 
-    // Recursive-descent fold: expr := operand (join operand)* where the
-    // joiner is `+` (And) or `,`/whitespace (Or). Whitespace around `+` is
-    // part of the And join — matching mime_checkrules' left-associative
-    // evaluation (`a b + c` = `(a || b) && c`).
+    // Parse `expr := operand (join operand)*` where joiner is `+` (And) or
+    // `,`/whitespace (Or). Precedence (`!` > `+` > `,`/whitespace) is enforced
+    // in `eval_expr` by grouping consecutive `Join::And` terms into clauses.
     let buf = s.as_bytes();
     let mut pos = 0usize;
     let mut expr: Expr = Vec::new();
@@ -435,9 +487,27 @@ fn parse_rules(s: &str, depth: usize) -> (Expr, Option<i32>) {
     skip_ascii_ws(buf, &mut pos);
     while pos < buf.len() {
         let before = pos;
-        let Some(rule) = parse_operand(s, &mut pos, depth) else {
+        let Some(rule) = parse_operand(s, &mut pos, depth, &mut priority) else {
             if pos == before {
                 pos += next_char_len(s, pos);
+                skip_ascii_ws(buf, &mut pos);
+                continue;
+            }
+            // A malformed operand (e.g. `char(0,-1)`) was consumed. If it participates
+            // in an AND chain (`A + bad` or `bad + B`), emit a false placeholder so
+            // the AND clause fails closed instead of matching only the valid side.
+            skip_ascii_ws(buf, &mut pos);
+            let next_is_and = pos < buf.len() && buf[pos] == b'+';
+            if pending_and || next_is_and {
+                let join = if pending_and { Join::And } else { Join::Or };
+                expr.push((join, Rule::Group { expr: Vec::new() }));
+            }
+            pending_and = false;
+            if next_is_and {
+                pending_and = true;
+                pos += 1;
+            } else if pos < buf.len() && buf[pos] == b',' {
+                pos += 1;
             }
             skip_ascii_ws(buf, &mut pos);
             continue;
@@ -446,8 +516,14 @@ fn parse_rules(s: &str, depth: usize) -> (Expr, Option<i32>) {
         if let Rule::Priority { n } = rule {
             priority = Some(n);
             skip_ascii_ws(buf, &mut pos);
-            pending_and = false;
-            if pos < buf.len() && (buf[pos] == b'+' || buf[pos] == b',') {
+            // Preserve `pending_and` across `priority(n)` so `A + priority(150) + B`
+            // and `A + priority(150) B` both stay AND-joined.
+            if pos < buf.len() && buf[pos] == b'+' {
+                if !expr.is_empty() {
+                    pending_and = true;
+                }
+                pos += 1;
+            } else if pos < buf.len() && buf[pos] == b',' {
                 pos += 1;
             }
             skip_ascii_ws(buf, &mut pos);
@@ -470,7 +546,12 @@ fn parse_rules(s: &str, depth: usize) -> (Expr, Option<i32>) {
     (expr, priority)
 }
 
-fn parse_operand(s: &str, pos: &mut usize, depth: usize) -> Option<Rule> {
+fn parse_operand(
+    s: &str,
+    pos: &mut usize,
+    depth: usize,
+    priority: &mut Option<i32>,
+) -> Option<Rule> {
     if depth > MAX_RULE_DEPTH {
         *pos = s.len();
         return None;
@@ -483,7 +564,7 @@ fn parse_operand(s: &str, pos: &mut usize, depth: usize) -> Option<Rule> {
     if buf[*pos] == b'!' {
         *pos += 1;
         skip_ascii_ws(buf, pos);
-        let inner = parse_operand(s, pos, depth + 1)?;
+        let inner = parse_operand(s, pos, depth + 1, priority)?;
         return Some(Rule::Not {
             rule: Box::new(inner),
         });
@@ -515,7 +596,10 @@ fn parse_operand(s: &str, pos: &mut usize, depth: usize) -> Option<Rule> {
         };
         let inner_str = s.get(*pos + 1..inner_end).unwrap_or("");
         *pos = k;
-        let (inner, _) = parse_rules(inner_str, depth + 1);
+        let (inner, inner_prio) = parse_rules(inner_str, depth + 1);
+        if let Some(p) = inner_prio {
+            *priority = Some(p);
+        }
         return Some(Rule::Group { expr: inner });
     }
 
@@ -562,49 +646,50 @@ fn parse_rule(t: &str) -> Option<Rule> {
         let name = &t[..open];
         let rest = &t[open + 1..];
         let argstr = rest.strip_suffix(')').unwrap_or(rest);
-        let mut parts = argstr.splitn(2, ',');
-        let arg1 = parts.next().unwrap_or("").trim();
-        let arg2 = parts.next().unwrap_or("").trim();
+        let (arg1, arg2) = match argstr.split_once(',') {
+            Some((a, b)) => (a.trim(), Some(b.trim())),
+            None => (argstr.trim(), None),
+        };
         return match name {
             "string" => Some(Rule::Str {
-                offset: num(arg1),
-                lit: lit(arg2),
+                offset: num(arg1)?,
+                lit: lit(arg2?),
             }),
             "istring" => Some(Rule::IStr {
-                offset: num(arg1),
-                lit: lit(arg2),
+                offset: num(arg1)?,
+                lit: lit(arg2?),
             }),
             "char" => Some(Rule::Char {
-                offset: num(arg1),
-                v: u8::try_from(num(arg2)).unwrap_or_default(),
+                offset: num(arg1)?,
+                v: u8::try_from(num(arg2?)?).ok()?,
             }),
             "short" => Some(Rule::Short {
-                offset: num(arg1),
-                v: u16::try_from(num(arg2)).unwrap_or_default(),
+                offset: num(arg1)?,
+                v: u16::try_from(num(arg2?)?).ok()?,
             }),
             "int" => Some(Rule::Int {
-                offset: num(arg1),
-                v: u32::try_from(num(arg2)).unwrap_or_default(),
+                offset: num(arg1)?,
+                v: u32::try_from(num(arg2?)?).ok()?,
             }),
             "ascii" => Some(Rule::Ascii {
-                offset: num(arg1),
-                len: usize::try_from(num(arg2)).unwrap_or_default(),
+                offset: num(arg1)?,
+                len: usize::try_from(num(arg2?)?).ok()?,
             }),
             "printable" => Some(Rule::Printable {
-                offset: num(arg1),
-                len: usize::try_from(num(arg2)).unwrap_or_default(),
+                offset: num(arg1)?,
+                len: usize::try_from(num(arg2?)?).ok()?,
             }),
             "contains" => {
-                let mut a2 = arg2.splitn(2, ',');
+                let (a2, a3) = arg2?.split_once(',')?;
                 Some(Rule::Contains {
-                    offset: num(arg1),
-                    range: usize::try_from(num(a2.next().unwrap_or("0"))).unwrap_or_default(),
-                    lit: lit(a2.next().unwrap_or("")),
+                    offset: num(arg1)?,
+                    range: usize::try_from(num(a2)?).ok()?,
+                    lit: lit(a3),
                 })
             }
             "regex" => Some(Rule::Regex {
-                offset: num(arg1),
-                pat: unquote(arg2).into_owned(),
+                offset: num(arg1)?,
+                pat: unquote(arg2?).into_owned(),
             }),
             "match" => Some(Rule::Match {
                 pat: unquote(arg1).into_owned(),
@@ -613,7 +698,7 @@ fn parse_rule(t: &str) -> Option<Rule> {
                 s: unquote(arg1).into_owned(),
             }),
             "priority" => Some(Rule::Priority {
-                n: i32::try_from(num(arg1)).unwrap_or_default(),
+                n: i32::try_from(num(arg1)?).ok()?,
             }),
             _ => None,
         };
@@ -628,12 +713,28 @@ fn parse_rule(t: &str) -> Option<Rule> {
     }
 }
 
-fn num(s: &str) -> i64 {
+fn num(s: &str) -> Option<i64> {
     let s = s.trim().trim_matches('"').trim_matches('\'');
+    if s.is_empty() {
+        return None;
+    }
     if let Some(h) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
-        i64::from_str_radix(h, 16).unwrap_or(0)
+        if !h.is_empty() && h.bytes().all(|b| b.is_ascii_hexdigit()) {
+            i64::from_str_radix(h, 16).ok()
+        } else {
+            None
+        }
+    } else if let Some(h) = s.strip_prefix("-0x").or_else(|| s.strip_prefix("-0X")) {
+        if !h.is_empty() && h.bytes().all(|b| b.is_ascii_hexdigit()) {
+            u64::from_str_radix(h, 16)
+                .ok()
+                .and_then(|v| i64::try_from(v).ok())
+                .and_then(i64::checked_neg)
+        } else {
+            None
+        }
     } else {
-        s.parse().unwrap_or(0)
+        s.parse::<i64>().ok()
     }
 }
 
@@ -685,20 +786,23 @@ fn unquote(s: &str) -> std::borrow::Cow<'_, str> {
 // ---------- rule evaluation ----------
 
 fn eval_expr(expr: &Expr, filename: &str, head: &[u8]) -> bool {
-    // Left-associative fold, mirroring mime_checkrules.
-    let mut result = false;
+    // Standard CUPS precedence: `+` (AND) binds tighter than `,`/whitespace (OR).
+    // Each `Join::Or` (and index 0) begins an AND-clause; the expression matches
+    // if any AND-clause evaluates to `true`.
+    let mut clause_val = false;
+    let mut in_clause = false;
     for (idx, (join, r)) in expr.iter().enumerate() {
-        let v = eval_rule(r, filename, head);
-        result = if idx == 0 {
-            v
-        } else {
-            match join {
-                Join::And => result && v,
-                Join::Or => result || v,
+        if idx == 0 || *join == Join::Or {
+            if in_clause && clause_val {
+                return true;
             }
-        };
+            clause_val = eval_rule(r, filename, head);
+            in_clause = true;
+        } else if clause_val {
+            clause_val = eval_rule(r, filename, head);
+        }
     }
-    result
+    in_clause && clause_val
 }
 
 fn eval_rule(r: &Rule, filename: &str, head: &[u8]) -> bool {

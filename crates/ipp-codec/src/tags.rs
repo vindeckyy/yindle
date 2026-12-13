@@ -54,10 +54,17 @@ pub const MIMETYPE: u8 = 0x49;
 pub const MEMBERNAME: u8 = 0x4a;
 pub const EXTENSION: u8 = 0x7f;
 
-/// `true` for tags in `0x01..=0x0a` (delimiter group tags).
+/// `true` for valid attribute group delimiter tags (`0x01..=0x0a`, excluding `0x03` `END`).
 #[must_use]
 pub const fn is_group_tag(tag: u8) -> bool {
-    tag >= OPERATION && tag <= SYSTEM
+    tag >= OPERATION && tag <= SYSTEM && tag != END
+}
+
+/// `true` for any RFC 8010 §3.5.1 delimiter tag (`0x00..=0x0f`), including
+/// `ZERO`, group tags, `END`, and reserved delimiter tags `0x0b..=0x0f`.
+#[must_use]
+pub const fn is_delimiter_tag(tag: u8) -> bool {
+    tag < 0x10
 }
 
 /// `true` for out-of-band value tags `0x10..=0x17`.

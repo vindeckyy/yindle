@@ -1887,4 +1887,450 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn bug_proto_01_nested_collection_propagates_msg_done() {
+        // 2-level nested collection terminated early by tags::END (0x03).
+        let mut base = vec![
+            2,
+            0,
+            0,
+            0x02, // Print-Job
+            0,
+            0,
+            0,
+            1,
+            tags::JOB,
+            tags::BEGIN_COLLECTION,
+            0,
+            5,
+            b'o',
+            b'u',
+            b't',
+            b'e',
+            b'r',
+            0,
+            0,
+            tags::MEMBERNAME,
+            0,
+            0,
+            0,
+            5,
+            b'i',
+            b'n',
+            b'n',
+            b'e',
+            b'r',
+            tags::BEGIN_COLLECTION,
+            0,
+            0,
+            0,
+            0,
+            tags::END,
+        ];
+        let expected_off = base.len();
+
+        // EOF immediately after 0x03 must succeed (not Truncated).
+        let (msg_eof, off_eof) = decode(&base).unwrap();
+        assert_eq!(off_eof, expected_off);
+        let enc_eof = encode(&msg_eof).unwrap();
+        let (rt_eof, rt_off) = decode(&enc_eof).unwrap();
+        assert_eq!(rt_off, enc_eof.len());
+        assert_eq!(rt_eof, msg_eof);
+
+        // Trailing document payload (including bytes starting with END_COLLECTION 0x37)
+        // must not be consumed into outer collection.
+        for doc in [
+            b"%PDF-1.7 fake doc".as_slice(),
+            &[tags::END_COLLECTION, 0, 0, 0, 0, b'X'],
+        ] {
+            let mut pkt = base.clone();
+            pkt.extend_from_slice(doc);
+            let (_msg, off) = decode(&pkt).unwrap();
+            assert_eq!(off, expected_off);
+            assert_eq!(&pkt[off..], doc);
+        }
+
+        // 3-level nested collection terminated by 0x03 + document payload.
+        base.pop(); // remove END
+        base.extend_from_slice(&[
+            tags::MEMBERNAME,
+            0,
+            0,
+            0,
+            4,
+            b'd',
+            b'e',
+            b'e',
+            b'p',
+            tags::BEGIN_COLLECTION,
+            0,
+            0,
+            0,
+            0,
+            tags::END,
+        ]);
+        let deep_off = base.len();
+        base.extend_from_slice(b"DOCDATA");
+        let (_deep_msg, off) = decode(&base).unwrap();
+        assert_eq!(off, deep_off);
+        assert_eq!(&base[off..], b"DOCDATA");
+    }
+
+    #[test]
+    fn bug_proto_02_mixed_setof_roundtrip_and_tag_validation() {
+        // Exact seed from fuzz/corpus/ipp_decode/seed-coercion-quirks:
+        // verifies mixed text/textWithLanguage, name/nameWithLanguage, int->range,
+        // and Brother OOB-with-payload all round-trip cleanly.
+        let seed_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fuzz/corpus/ipp_decode/seed-coercion-quirks");
+        let seed_bytes = std::fs::read(&seed_path).expect("seed-coercion-quirks must exist");
+        let (msg, off) = decode(&seed_bytes).unwrap();
+        assert_eq!(off, seed_bytes.len());
+        let reencoded = encode(&msg).unwrap();
+        let (msg2, off2) = decode(&reencoded).unwrap();
+        assert_eq!(off2, reencoded.len());
+        assert_eq!(msg2, msg);
+
+        // Reverse order: [NameWithLanguage, Name] must preserve NameWithLanguage on round-trip.
+        let mut rev = vec![2, 0, 0, 0x0b, 0, 0, 0, 1, tags::JOB];
+        rev.extend_from_slice(&[tags::NAMELANG, 0, 4]);
+        rev.extend_from_slice(b"name");
+        rev.extend_from_slice(&[0, 11, 0, 2, b'e', b'n', 0, 5]);
+        rev.extend_from_slice(b"hello");
+        rev.extend_from_slice(&[tags::NAME, 0, 0, 0, 5]);
+        rev.extend_from_slice(b"world");
+        rev.push(tags::END);
+        let (rev_msg, _) = decode(&rev).unwrap();
+        let rev_enc = encode(&rev_msg).unwrap();
+        assert_eq!(rev_enc, rev);
+        let (rev_back, _) = decode(&rev_enc).unwrap();
+        assert_eq!(rev_back, rev_msg);
+
+        // [Text("hi"), NoValue, Text("bye")] must not clobber attr.tag to NOVALUE.
+        let mut with_noval = vec![2, 0, 0, 0x0b, 0, 0, 0, 1, tags::JOB];
+        with_noval.extend_from_slice(&[tags::TEXT, 0, 4, b'n', b'o', b't', b'e', 0, 2, b'h', b'i']);
+        with_noval.extend_from_slice(&[tags::NOVALUE, 0, 0, 0, 0]);
+        with_noval.extend_from_slice(&[tags::TEXT, 0, 0, 0, 3, b'b', b'y', b'e']);
+        with_noval.push(tags::END);
+        let (nv_msg, _) = decode(&with_noval).unwrap();
+        let attr = nv_msg.find(tags::JOB, "note").unwrap();
+        assert_eq!(attr.tag, tags::TEXT);
+        assert_eq!(
+            attr.values,
+            vec![
+                Value::Text("hi".into()),
+                Value::NoValue,
+                Value::Text("bye".into())
+            ]
+        );
+        let nv_enc = encode(&nv_msg).unwrap();
+        let (nv_back, _) = decode(&nv_enc).unwrap();
+        assert_eq!(nv_back, nv_msg);
+
+        // Second out-of-band value with non-empty payload after an empty OOB value must fail
+        // instead of mutating attr.tag to TEXT while values[0] stays NoValue.
+        let mut bad_oob = vec![2, 0, 0, 0x0b, 0, 0, 0, 1, tags::JOB];
+        bad_oob.extend_from_slice(&[tags::NOVALUE, 0, 1, b'a', 0, 0]);
+        bad_oob.extend_from_slice(&[tags::NOVALUE, 0, 0, 0, 4, b'j', b'u', b'n', b'k']);
+        bad_oob.push(tags::END);
+        assert!(matches!(
+            decode(&bad_oob),
+            Err(CodecError::BadValueLength {
+                tag: tags::NOVALUE,
+                expected: 0,
+                got: 4,
+                ..
+            })
+        ));
+
+        // Programmatically mismatched attr.tag vs Value variant must fail encode().
+        let mut mismatch = IppMessage::new(ops::status::OK);
+        mismatch.push(
+            tags::JOB,
+            op_attr("x", tags::INTEGER, vec![Value::Text("a".into())]),
+        );
+        assert!(encode(&mismatch).is_err());
+
+        // Same mismatch inside a collection member must also fail encode().
+        let mut col_mismatch = IppMessage::new(ops::status::OK);
+        col_mismatch.push(
+            tags::JOB,
+            op_attr(
+                "col",
+                tags::BEGIN_COLLECTION,
+                vec![Value::Collection(vec![op_attr(
+                    "m",
+                    tags::INTEGER,
+                    vec![Value::Text("a".into())],
+                )])],
+            ),
+        );
+        assert!(encode(&col_mismatch).is_err());
+    }
+
+    #[test]
+    fn bug_proto_03_end_not_group_tag_and_reserved_delimiters_rejected() {
+        assert!(!tags::is_group_tag(tags::END));
+        for t in 0x00u8..=0x0f {
+            assert!(tags::is_delimiter_tag(t));
+        }
+        assert!(!tags::is_delimiter_tag(0x10));
+        for t in 0x0bu8..=0x0f {
+            assert!(!tags::is_group_tag(t));
+        }
+
+        // Encoding a Group with tag END (0x03) must fail.
+        let mut bad_end_group = IppMessage::new(ops::status::OK);
+        let mut g = Group::new(tags::END);
+        g.attributes
+            .push(op_attr("a", tags::INTEGER, vec![Value::Integer(1)]));
+        bad_end_group.groups.push(g);
+        assert!(encode(&bad_end_group).is_err());
+
+        // Decoding reserved delimiter tags 0x0b..=0x0f must fail at top-level and inside collections.
+        for reserved in 0x0bu8..=0x0f {
+            let top = vec![
+                2,
+                0,
+                0,
+                0x0b,
+                0,
+                0,
+                0,
+                1,
+                tags::JOB,
+                reserved,
+                0,
+                1,
+                b'a',
+                0,
+                1,
+                b'x',
+                tags::END,
+            ];
+            assert!(matches!(
+                decode(&top),
+                Err(CodecError::InvalidGroupTag { tag, .. }) if tag == reserved
+            ));
+
+            let in_col = vec![
+                2,
+                0,
+                0,
+                0x0b,
+                0,
+                0,
+                0,
+                1,
+                tags::JOB,
+                tags::BEGIN_COLLECTION,
+                0,
+                1,
+                b'c',
+                0,
+                0,
+                reserved,
+                0,
+                0,
+                0,
+                1,
+                b'x',
+                tags::END,
+            ];
+            assert!(matches!(
+                decode(&in_col),
+                Err(CodecError::InvalidGroupTag { tag, .. }) if tag == reserved
+            ));
+
+            // Encoding 0x0b..=0x0f as a value tag must also fail.
+            let mut m = IppMessage::new(ops::status::OK);
+            m.push(
+                tags::JOB,
+                op_attr(
+                    "x",
+                    reserved,
+                    vec![Value::UnknownValue {
+                        tag: reserved,
+                        data: vec![1],
+                    }],
+                ),
+            );
+            assert!(encode(&m).is_err());
+        }
+    }
+
+    #[test]
+    fn bug_proto_04_valueless_members_and_attributes_rejected() {
+        fn col_pkt(tail: &[&[u8]]) -> Vec<u8> {
+            let mut v = vec![2, 0, 0, 0x0b, 0, 0, 0, 1];
+            v.extend_from_slice(&[tags::JOB, tags::BEGIN_COLLECTION, 0, 1, b'c', 0, 0]);
+            for chunk in tail {
+                v.extend_from_slice(chunk);
+            }
+            v
+        }
+
+        // Valueless memberAttrName followed by END_COLLECTION.
+        let orphan_end_col = col_pkt(&[
+            &[tags::MEMBERNAME, 0, 0, 0, 6],
+            b"orphan",
+            &[tags::END_COLLECTION, 0, 0, 0, 0, tags::END],
+        ]);
+        assert!(matches!(
+            decode(&orphan_end_col),
+            Err(CodecError::MemberWithoutValue { .. })
+        ));
+
+        // Valueless memberAttrName followed by another MEMBERNAME.
+        let orphan_next_mem = col_pkt(&[
+            &[tags::MEMBERNAME, 0, 0, 0, 1, b'a'],
+            &[tags::MEMBERNAME, 0, 0, 0, 1, b'b'],
+            &[tags::INTEGER, 0, 0, 0, 4, 0, 0, 0, 1],
+            &[tags::END_COLLECTION, 0, 0, 0, 0, tags::END],
+        ]);
+        assert!(matches!(
+            decode(&orphan_next_mem),
+            Err(CodecError::MemberWithoutValue { .. })
+        ));
+
+        // Valueless memberAttrName followed by END (0x03).
+        let orphan_end = col_pkt(&[&[tags::MEMBERNAME, 0, 0, 0, 1, b'a', tags::END]]);
+        assert!(matches!(
+            decode(&orphan_end),
+            Err(CodecError::MemberWithoutValue { .. })
+        ));
+        assert!(CodecError::MemberWithoutValue { at: 42 }
+            .to_string()
+            .contains("without a value"));
+
+        // Valueless top-level attribute rejected on encode().
+        let mut empty_attr = IppMessage::new(ops::status::OK);
+        empty_attr.push(tags::JOB, op_attr("x", tags::INTEGER, vec![]));
+        assert!(encode(&empty_attr).is_err());
+
+        // Valueless collection member rejected on encode().
+        let mut empty_mem = IppMessage::new(ops::status::OK);
+        empty_mem.push(
+            tags::JOB,
+            op_attr(
+                "col",
+                tags::BEGIN_COLLECTION,
+                vec![Value::Collection(vec![op_attr(
+                    "orphan",
+                    tags::INTEGER,
+                    vec![],
+                )])],
+            ),
+        );
+        assert!(encode(&empty_mem).is_err());
+    }
+
+    #[test]
+    fn bug_proto_05_textlang_exact_len_encode_depth_and_ops_value() {
+        fn nested_collection(levels: usize) -> Value {
+            let mut val = Value::Collection(vec![]);
+            for _ in 1..levels {
+                val =
+                    Value::Collection(vec![Attribute::new("m", tags::BEGIN_COLLECTION, vec![val])]);
+            }
+            val
+        }
+
+        // TEXTLANG / NAMELANG with trailing bytes must fail with BadValueLength.
+        for tag in [tags::TEXTLANG, tags::NAMELANG] {
+            let pkt = vec![
+                2,
+                0,
+                0,
+                0x0b,
+                0,
+                0,
+                0,
+                1,
+                tags::JOB,
+                tag,
+                0,
+                1,
+                b'a',
+                0,
+                12, // vallen = 12, but 2+2+2+2 = 8 (4 trailing garbage bytes)
+                0,
+                2,
+                b'e',
+                b'n',
+                0,
+                2,
+                b'h',
+                b'i',
+                0xde,
+                0xad,
+                0xbe,
+                0xef,
+                tags::END,
+            ];
+            assert!(matches!(
+                decode(&pkt),
+                Err(CodecError::BadValueLength {
+                    expected: 8,
+                    got: 12,
+                    ..
+                })
+            ));
+        }
+
+        // Depth == MAX_COLLECTION_DEPTH (10) succeeds on both encode and decode.
+        let mut ok_deep = IppMessage::new(ops::op::PRINT_JOB);
+        ok_deep.push(
+            tags::JOB,
+            op_attr(
+                "c",
+                tags::BEGIN_COLLECTION,
+                vec![nested_collection(MAX_COLLECTION_DEPTH)],
+            ),
+        );
+        let ok_bytes = encode(&ok_deep).unwrap();
+        let (ok_back, off) = decode(&ok_bytes).unwrap();
+        assert_eq!(off, ok_bytes.len());
+        assert_eq!(ok_back, ok_deep);
+
+        // Depth == MAX_COLLECTION_DEPTH + 1 (11) rejected on encode().
+        let mut too_deep = IppMessage::new(ops::op::PRINT_JOB);
+        too_deep.push(
+            tags::JOB,
+            op_attr(
+                "c",
+                tags::BEGIN_COLLECTION,
+                vec![nested_collection(MAX_COLLECTION_DEPTH + 1)],
+            ),
+        );
+        assert!(encode(&too_deep).is_err());
+
+        // ops::op::value hex parsing and previously missing op names.
+        assert_eq!(ops::op::value("0X4001"), Some(ops::op::CUPS_GET_DEFAULT));
+        assert_eq!(
+            ops::op::value("0x000B"),
+            Some(ops::op::GET_PRINTER_ATTRIBUTES)
+        );
+        assert_eq!(ops::op::value("0x+1"), None);
+        assert_eq!(ops::op::value("0X+1"), None);
+        assert_eq!(ops::op::value("0x-1"), None);
+        assert_eq!(ops::op::value("0x"), None);
+        assert_eq!(
+            ops::op::value("Send-Notifications"),
+            Some(ops::op::SEND_NOTIFICATIONS)
+        );
+        assert_eq!(
+            ops::op::value("Get-Resource-Data"),
+            Some(ops::op::GET_RESOURCE_DATA)
+        );
+        assert_eq!(
+            ops::op::value("Get-Printer-Support-Files"),
+            Some(ops::op::GET_PRINT_SUPPORT_FILES)
+        );
+        assert_eq!(
+            ops::op::value("Get-Print-Support-Files"),
+            Some(ops::op::GET_PRINT_SUPPORT_FILES)
+        );
+    }
 }
