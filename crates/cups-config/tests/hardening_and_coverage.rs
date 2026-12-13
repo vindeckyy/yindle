@@ -2351,3 +2351,523 @@ fn bug51_bug52_bug53_bug54_bug55_bug56_bug62_bug90_bug115_regressions() {
     assert!(exp_files.state_dir_explicit);
     assert!(exp_files.cache_dir_explicit);
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn coverage_config_acl_audit_vars_lexer_and_lib_paths() {
+    use std::io::BufReader;
+    use std::net::{IpAddr, Ipv4Addr};
+
+    struct ErrReader;
+    impl std::io::Read for ErrReader {
+        fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "injected io error",
+            ))
+        }
+    }
+
+    struct PrefixErrReader {
+        prefix: &'static [u8],
+        sent: bool,
+    }
+    impl std::io::Read for PrefixErrReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.sent {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "eof err",
+                ))
+            } else {
+                self.sent = true;
+                let n = self.prefix.len().min(buf.len());
+                buf[..n].copy_from_slice(&self.prefix[..n]);
+                Ok(n)
+            }
+        }
+    }
+
+    // 1. lib.rs: parse_cupsd_conf_with_resolver, load() fatal cupsd error + User resolution + unreadable file.
+    let (cfg_res, d_res) = parse_cupsd_conf_with_resolver(
+        b"Listen emptyhost.local:631\nListen 192.0.2.5:8631\n".as_slice(),
+        "cupsd.conf",
+        FatalErrors::NONE,
+        &|_| Ok(Vec::new()),
+    );
+    assert!(d_res.has_errors());
+    assert_eq!(cfg_res.remote_port, 8631);
+
+    let tmp_dir = std::env::temp_dir().join(format!("pw-cov-lib-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let paths = Paths::resolve(Some(&tmp_dir));
+    std::fs::write(&paths.cups_files_conf, b"User root\n").unwrap();
+    std::fs::write(&paths.cupsd_conf, b"DefaultAuthType Bogus\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(
+            &paths.cups_files_conf,
+            std::fs::Permissions::from_mode(0o640),
+        )
+        .unwrap();
+        std::fs::set_permissions(&paths.cupsd_conf, std::fs::Permissions::from_mode(0o640))
+            .unwrap();
+    }
+    let bad_load = load(&paths);
+    assert!(!bad_load.ok);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if sys::euid() != 0 {
+            let unrd = tmp_dir.join("unreadable.conf");
+            std::fs::write(&unrd, b"LogLevel warn\n").unwrap();
+            std::fs::set_permissions(&unrd, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let p_unrd = Paths {
+                server_root: tmp_dir.clone(),
+                cupsd_conf: unrd.clone(),
+                cups_files_conf: tmp_dir.join("absent.conf"),
+            };
+            assert!(!load(&p_unrd).ok);
+            std::fs::set_permissions(&unrd, std::fs::Permissions::from_mode(0o640)).unwrap();
+        }
+    }
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    // 2. lexer.rs: I/O error, 4-byte UTF-8, `<Location >` empty value, bare `<Location`.
+    assert!(conf_lines(ErrReader).next().unwrap().is_err());
+
+    let lex_edge: Vec<_> =
+        conf_lines(b"Info \xF0\x9F\x96\xA8\n<Location >\n<Location\n".as_slice())
+            .map(Result::unwrap)
+            .collect();
+    assert_eq!(lex_edge.len(), 3);
+    assert_eq!(lex_edge[0].value.as_deref(), Some("\u{1F5A8}"));
+    assert_eq!(lex_edge[1].value, None);
+    assert_eq!(lex_edge[2].value, None);
+
+    // 3. vars.rs: Perm octal overflow, fractional Time & Size, Time syntax error.
+    let (_f_ov, _, d_ov) = parse_cups_files_conf(
+        b"ConfigFilePerm 7777777777777777\n".as_slice(),
+        "cups-files.conf",
+        "/etc/cups",
+    );
+    assert!(d_ov.has_errors());
+
+    let (c_frac, d_frac) = parse_cupsd_conf_no_dns(
+        b"Timeout 1.5m\nMaxRequestSize 1.5k\n".as_slice(),
+        "cupsd.conf",
+    );
+    assert!(!d_frac.has_errors());
+    assert_eq!(c_frac.timeout, 90);
+    assert_eq!(c_frac.max_request_size, 1536);
+
+    let (_c_syn, d_syn) = parse_cupsd_conf_no_dns(b"Timeout 1.2.3s\n".as_slice(), "cupsd.conf");
+    assert!(d_syn.has_errors());
+
+    // 4. config.rs (cups-files.conf): I/O error, unknown FatalErrors, FatalErrors none missing values,
+    //    u32::MAX from resolve_group / resolve_user, PassEnv empty commas.
+    let mut fcfg = CupsFilesConfig::defaults();
+    let mut ffatal = FatalErrors::CONFIG;
+    let mut fdiags = Diagnostics::default();
+    assert!(!read_cups_files_conf(
+        BufReader::new(ErrReader),
+        "cups-files.conf",
+        &mut fcfg,
+        "/etc/cups",
+        &mut ffatal,
+        &mut fdiags,
+        &|_| None,
+        &|_| None,
+    ));
+
+    let nonfatal_files = br"
+FatalErrors none unknown_flag
+FileDevice
+Group
+Group maxgid
+LogFileGroup
+LogFileGroup maxgid
+OAuthGroup
+PassEnv
+PassEnv ,,,
+PeerCred
+PrintcapFormat
+Sandboxing
+SetEnv
+SystemGroup
+User
+User maxuid
+";
+    let mut fcfg2 = CupsFilesConfig::defaults();
+    let mut ffatal2 = FatalErrors::CONFIG;
+    let mut fdiags2 = Diagnostics::default();
+    assert!(read_cups_files_conf(
+        nonfatal_files.as_slice(),
+        "cups-files.conf",
+        &mut fcfg2,
+        "/etc/cups",
+        &mut ffatal2,
+        &mut fdiags2,
+        &|name| (name == "maxgid").then_some(u32::MAX),
+        &|name| (name == "maxuid").then_some(u32::MAX),
+    ));
+    assert!(fdiags2.has_errors());
+
+    // Also hit fatal u32::MAX on Group/LogFileGroup/User and PassEnv empty commas,
+    // plus full cups-files.conf happy/error directive matrix using `&[u8]` slice reader.
+    let full_files_slice = br#"
+FileDevice No
+FileDevice Yes
+FileDevice ^/dev/lp[0-9]+$
+FileDevice /bad/no/caret
+Group 10
+Group badgrp
+LogFileGroup 12
+LogFileGroup badlfg
+OAuthGroup g1 /nonexistent/file
+OAuthGroup g2 relative/missing
+PassEnv SAFE_A,SAFE_B
+PeerCred off
+PeerCred on
+PeerCred root-only
+PeerCred bogus
+PrintcapFormat bsd
+PrintcapFormat plist
+PrintcapFormat solaris
+PrintcapFormat bogus
+Sandboxing off
+Sandboxing relaxed
+Sandboxing strict
+Sandboxing bogus
+SetEnv APP_KEY value1
+SetEnv APP_ONLY_KEY
+SystemGroup "lpadmin" wheel
+User 7
+User 0
+User baduser
+ServerCertificate /etc/cups/ssl/server.crt
+ServerKey /etc/cups/ssl/server.key
+"#;
+    let mut full_files_cfg = CupsFilesConfig::defaults();
+    let mut full_files_fatal = FatalErrors::NONE;
+    let mut full_files_diags = Diagnostics::default();
+    assert!(read_cups_files_conf(
+        full_files_slice.as_slice(),
+        "cups-files.conf",
+        &mut full_files_cfg,
+        "/etc/cups",
+        &mut full_files_fatal,
+        &mut full_files_diags,
+        &|g| (g == "wheel").then_some(10),
+        &|u| (u == "lp").then_some(7),
+    ));
+
+    // Also cover all audit_config findings in integration crate rlib instantiation.
+    let mut all_bad = Config {
+        cupsd: CupsdConfig::defaults(),
+        files: CupsFilesConfig::defaults(),
+    };
+    all_bad.files.file_device = Some("^/dev/lp0$".into());
+    all_bad.files.system_group_names.clear();
+    all_bad.files.user = 0;
+    all_bad.files.sandboxing = Sandboxing::Off;
+    all_bad.cupsd.listeners = vec![
+        Listener {
+            addr: ListenAddr::Tcp("0.0.0.0:631".parse().unwrap()),
+            ssl: false,
+        },
+        Listener {
+            addr: ListenAddr::Tcp("[::]:8631".parse().unwrap()),
+            ssl: true,
+        },
+        Listener {
+            addr: ListenAddr::Tcp("192.0.2.5:631".parse().unwrap()),
+            ssl: false,
+        },
+    ];
+    all_bad.cupsd.web_interface = true;
+    all_bad.cupsd.default_auth_type = AuthType::None;
+    all_bad.cupsd.max_request_size = 0;
+    all_bad.cupsd.max_clients = 0;
+    all_bad.cupsd.tls_options.allow_rc4 = true;
+    all_bad.cupsd.tls_options.allow_dh = true;
+    let rep_all_bad = audit_config(&all_bad);
+    assert!(rep_all_bad.has_high_findings());
+    let _ = rep_all_bad.summary();
+
+    for line in [
+        "Group maxgid\n",
+        "LogFileGroup maxgid\n",
+        "User maxuid\n",
+        "PassEnv ,,,\n",
+    ] {
+        let mut fc = CupsFilesConfig::defaults();
+        let mut ff = FatalErrors::CONFIG;
+        let mut fd = Diagnostics::default();
+        assert!(!read_cups_files_conf(
+            line.as_bytes(),
+            "cups-files.conf",
+            &mut fc,
+            "/etc/cups",
+            &mut ff,
+            &mut fd,
+            &|_| Some(u32::MAX),
+            &|_| Some(u32::MAX),
+        ));
+    }
+
+    // 5. config.rs (cupsd.conf): I/O errors (top-level, inside Location, inside Policy),
+    //    non-fatal missing values, split_host_port edges, Unix+TCP SSL conflict check,
+    //    nested Limits, unexpected </Limit>, `<Limit \n>`, 101 policy ops, Policy fatal errors.
+    let mut c_io = CupsdConfig::defaults();
+    let mut d_io = Diagnostics::default();
+    assert!(!read_cupsd_conf_no_dns(
+        BufReader::new(ErrReader),
+        "cupsd.conf",
+        &mut c_io,
+        &mut d_io
+    ));
+
+    for prefix in [b"<Location /io>\n".as_slice(), b"<Policy io>\n".as_slice()] {
+        let mut c = CupsdConfig::defaults();
+        let mut d = Diagnostics::default();
+        assert!(!read_cupsd_conf_no_dns(
+            BufReader::new(PrefixErrReader {
+                prefix,
+                sent: false
+            }),
+            "cupsd.conf",
+            &mut c,
+            &mut d
+        ));
+    }
+
+    // Non-fatal missing values & split_host_port / Location / Policy edge cases.
+    let mut many_ops = String::from("<Limit ");
+    for _ in 0..105 {
+        many_ops.push_str("Print-Job ");
+    }
+    many_ops.push_str(">\nOrder deny,allow\n</Limit>\n");
+
+    let nonfatal_cupsd = format!(
+        "\
+<Location>
+<Policy>
+Listen
+DefaultAuthType
+HostNameLookups
+AccessLogLevel
+LogLevel
+LogTimeFormat
+ReadyPaperSizes
+ServerTokens
+ServerAlias
+FilterNice
+Listen /run/cups/cups.sock
+Listen 127.0.0.1:631
+SSLListen 127.0.0.1:631
+Listen foo bar
+Listen ::1]
+Listen [::1
+Listen [notipv6]:631
+Listen [::1]
+Listen bad:v6:addr
+Listen :632
+Listen localhost
+<Location relative/path>
+  </Limit>
+  <Limit POST>
+    <Limit GET>
+    </Limit>
+  </Limit>
+  <Limit \\n>
+  </Limit>
+</Location>
+<Policy edge>
+  <Limit Print-Job>
+    <Limit Validate-Job>
+    </Limit>
+  </Limit>
+  <Limit \\n>
+  </Limit>
+  {many_ops}
+</Policy>
+"
+    );
+    let mut c_nf = CupsdConfig::defaults();
+    c_nf.fatal_errors = FatalErrors::NONE;
+    let mut d_nf = Diagnostics::default();
+    assert!(read_cupsd_conf_no_dns(
+        nonfatal_cupsd.as_bytes(),
+        "cupsd.conf",
+        &mut c_nf,
+        &mut d_nf
+    ));
+    assert!(d_nf.has_errors());
+
+    // Fatal config error branches inside <Location> and <Policy> plus missing values under CONFIG.
+    let fatal_many_ops = format!("<Policy p>\n{many_ops}</Policy>\n");
+    let fatal_cases = [
+        "HostNameLookups\n",
+        "AccessLogLevel\n",
+        "LogTimeFormat\n",
+        "ReadyPaperSizes\n",
+        "ServerTokens\n",
+        "<Location /x>\n</Limit>\n</Location>\n",
+        "<Location /x>\nOrder\n</Location>\n",
+        "<Location /x>\nUnknownLocDir foo\n</Location>\n",
+        "<Policy p>\n<Limit Print-Job>\n<Limit Validate-Job>\n</Limit>\n</Limit>\n</Policy>\n",
+        "<Policy p>\n<Limit All>\nOrder\n</Limit>\n</Policy>\n",
+        "<Policy p>\n<Limit All>\nJobPrivateAccess default\n</Limit>\n</Policy>\n",
+        "<Policy p>\n<Limit All>\nUnknownPolDir foo\n</Limit>\n</Policy>\n",
+        "<Policy p>\n<Limit All>\nOrder bogus\n</Limit>\n</Policy>\n",
+        "<Policy p>\nOrder allow,deny\n</Policy>\n",
+        fatal_many_ops.as_str(),
+    ];
+    for case in fatal_cases {
+        let mut c = CupsdConfig::defaults();
+        let mut d = Diagnostics::default();
+        assert!(
+            !read_cupsd_conf_no_dns(case.as_bytes(), "cupsd.conf", &mut c, &mut d),
+            "expected fatal error for {case:?}"
+        );
+        assert!(d.has_errors());
+    }
+
+    // 6. acl.rs: HostMask::parse_list, AuthClass group/system from AuthType None,
+    //    AuthGroupName / Require valid-user / Require group with AuthType None, empty Require.
+    let list1: Vec<HostMask> = HostMask::parse_list("from 127.0.0.1 all")
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(list1.len(), 2);
+    let list2: Vec<HostMask> = HostMask::parse_list("10.0.0.0/8")
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(list2.len(), 1);
+    assert!(list2[0].matches(&IpAddr::V4(Ipv4Addr::new(10, 1, 2, 3))));
+
+    let acl_ok_conf = br"
+<Location /g>
+  AuthType None
+  AuthClass group
+</Location>
+<Location /s>
+  AuthType None
+  AuthClass system
+</Location>
+";
+    let (c_acl, d_acl) = parse_cupsd_conf_no_dns(acl_ok_conf.as_slice(), "cupsd.conf");
+    assert!(!d_acl.has_errors());
+    assert_eq!(c_acl.locations[0].auth_type, AuthType::Default);
+    assert_eq!(c_acl.locations[1].auth_type, AuthType::Default);
+
+    for bad_acl in [
+        "<Location /x>\nAuthType None\nAuthGroupName lpadmin\n</Location>\n",
+        "<Location /x>\nAuthType None\nRequire valid-user\n</Location>\n",
+        "<Location /x>\nAuthType None\nRequire group lpadmin\n</Location>\n",
+        "<Location /x>\nRequire \\n\n</Location>\n",
+    ] {
+        let mut c = CupsdConfig::defaults();
+        let mut d = Diagnostics::default();
+        assert!(
+            !read_cupsd_conf_no_dns(bad_acl.as_bytes(), "cupsd.conf", &mut c, &mut d),
+            "expected error for {bad_acl:?}"
+        );
+    }
+
+    // 7. audit.rs: active_location_for method-mask skip, policy with both Satisfy Any variants + 3rd,
+    //    audit_readers with User directive, fatal cups-files/cupsd, and reader I/O errors.
+    let audit_conf = br"
+<Location /admin>
+  <Limit POST>
+    AuthType Default
+    Require user @SYSTEM
+    Order allow,deny
+  </Limit>
+  Order allow,deny
+</Location>
+<Policy default>
+  <Limit Print-Job>
+    Require user @SYSTEM
+    Satisfy Any
+  </Limit>
+  <Limit Validate-Job>
+    Satisfy Any
+  </Limit>
+  <Limit Create-Job>
+    Satisfy Any
+  </Limit>
+</Policy>
+DefaultPolicy default
+";
+    let (_acfg, arep) = audit_readers(
+        audit_conf.as_slice(),
+        "cupsd.conf",
+        Some((b"User root\n".as_slice(), "cups-files.conf")),
+        "/etc/cups",
+    );
+    assert!(!arep.ok);
+    assert!(arep.findings.iter().any(|f| f.code == "POLICY_SATISFY_ANY"));
+    assert!(arep
+        .findings
+        .iter()
+        .any(|f| f.code == "POLICY_SATISFY_ANY_NO_REQUIRE"));
+
+    let (_c_bad_f, r_bad_f) = audit_readers_no_dns(
+        b"DefaultAuthType Bogus\n".as_slice(),
+        "cupsd.conf",
+        Some((
+            b"FatalErrors config\nSandboxing Bogus\n".as_slice(),
+            "cups-files.conf",
+        )),
+        "/etc/cups",
+    );
+    assert!(!r_bad_f.ok);
+
+    let (_c_io_e, r_io_e) = audit_readers_no_dns(
+        BufReader::new(ErrReader),
+        "cupsd.conf",
+        Some((BufReader::new(ErrReader), "cups-files.conf")),
+        "/etc/cups",
+    );
+    assert!(!r_io_e.ok);
+
+    // Exercise public ConfigAuditReport & HostMask methods in integration-test rlib crate as well.
+    let _ = arep.summary();
+    assert!(arep.has_warnings());
+    let _ = arep.directive_count(DirectiveStatus::Supported);
+    let _ = arep.directive_count(DirectiveStatus::Deprecated);
+    let _ = arep.directive_count(DirectiveStatus::Moved);
+    let _ = arep.directive_count(DirectiveStatus::Unknown);
+
+    let hm_ip = HostMask::from_ip(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    assert!(hm_ip.matches(&IpAddr::V4(Ipv4Addr::LOCALHOST)));
+    assert!(!hm_ip.matches_name("localhost"));
+    let hm_dom = HostMask::parse_one(".example.com").unwrap();
+    assert!(hm_dom.matches_name("printer.example.com"));
+    assert!(!hm_dom.matches_name(""));
+    let hm_host = HostMask::parse_one("printer.local").unwrap();
+    assert!(hm_host.matches_name("PRINTER.LOCAL"));
+    let resolved = HostMask::parse_and_resolve("localhost").unwrap();
+    assert_ne!(resolved, Vec::<HostMask>::new());
+    assert!(HostMask::parse_and_resolve("@LOCAL").is_ok());
+    assert!(HostMask::parse_and_resolve("@IF(lo0)").is_ok());
+    #[cfg(unix)]
+    {
+        let ifaces = vec![sys::LocalInterface {
+            name: "eth0".into(),
+            addr: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+            netmask: Some(IpAddr::V4(Ipv4Addr::new(255, 255, 255, 0))),
+            is_up: true,
+            is_loopback: false,
+        }];
+        let hm_local = HostMask::parse_one("@LOCAL").unwrap();
+        assert!(hm_local.matches_with_interfaces(&IpAddr::V4(Ipv4Addr::LOCALHOST), &ifaces));
+        assert!(hm_local.matches_with_interfaces(&IpAddr::V4(Ipv4Addr::new(10, 0, 0, 42)), &ifaces));
+        let if_mask = HostMask::parse_one("@IF(eth0)").unwrap();
+        assert!(if_mask.matches_with_interfaces(&IpAddr::V4(Ipv4Addr::new(10, 0, 0, 42)), &ifaces));
+    }
+}

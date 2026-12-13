@@ -1589,3 +1589,65 @@ fn apply_process_group(cmd: &mut Command, enabled: bool, existing_pgid: Option<i
 pub fn backend_for_uri(device_uri: &str) -> String {
     try_backend_for_uri(device_uri).unwrap_or_default()
 }
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+
+    #[test]
+    fn build_stage_command_for_root_ids_covers_uid_gid_selection() {
+        let mut opts = SpawnOptions::default();
+        opts.sandbox.mode = cups_config::Sandboxing::Strict;
+        opts.sandbox.uid = Some(7);
+        opts.sandbox.gid = Some(7);
+        let env = HashMap::new();
+        let mut temps = Vec::new();
+        let cmd = build_stage_command_for_ids(
+            Path::new("/usr/lib/cups/filter/f"),
+            "lp0",
+            &["1".into()],
+            &env,
+            false,
+            false,
+            &opts,
+            Some(Path::new("/usr/lib/cups/daemon/cups-exec")),
+            0,
+            0,
+            &mut temps,
+        )
+        .expect("root filter with cups-exec and uid/gid");
+        let args: Vec<_> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(args[1], "7");
+        assert_eq!(args[2], "7");
+
+        // Root backend with uid=None keeps eff_user/eff_group (0, 0).
+        let mut b_opts = SpawnOptions::default();
+        b_opts.sandbox.mode = cups_config::Sandboxing::Strict;
+        b_opts.sandbox.uid = None;
+        b_opts.sandbox.gid = None;
+        let bcmd = build_stage_command_for_ids(
+            Path::new("/usr/lib/cups/backend/ipp"),
+            "lp0",
+            &["1".into()],
+            &env,
+            true,
+            true,
+            &b_opts,
+            Some(Path::new("/usr/lib/cups/daemon/cups-exec")),
+            0,
+            0,
+            &mut temps,
+        )
+        .expect("root backend with cups-exec and no drop");
+        let bargs: Vec<_> = bcmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(bargs[0], "strict-net-backend");
+        assert_eq!(bargs[1], "0");
+        assert_eq!(bargs[2], "0");
+    }
+}

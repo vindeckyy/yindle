@@ -970,4 +970,78 @@ mod tests {
         let bad_san = tlv(TAG_SEQUENCE, &tlv(SAN_TAG_IP, &[127, 0, 1]));
         assert!(parse_subject_alt_names(&bad_san).is_err());
     }
+
+    #[test]
+    fn coverage_crl_dn_string_types_oids_and_san_variants() {
+        // validate_crl_der trailing bytes outside and inside CertificateList SEQUENCE.
+        let mut crl_body = Vec::new();
+        crl_body.extend_from_slice(&tlv(TAG_SEQUENCE, &[]));
+        crl_body.extend_from_slice(&tlv(TAG_SEQUENCE, &[]));
+        crl_body.extend_from_slice(&tlv(TAG_BIT_STRING, &[0x00]));
+        let mut crl_outer_trail = tlv(TAG_SEQUENCE, &crl_body);
+        crl_outer_trail.push(0x00);
+        assert!(validate_crl_der(&crl_outer_trail).is_err());
+
+        let mut crl_inner_trail = crl_body.clone();
+        crl_inner_trail.extend_from_slice(&[0x05, 0x00]);
+        assert!(validate_crl_der(&tlv(TAG_SEQUENCE, &crl_inner_trail)).is_err());
+
+        // decode_asn1_string: TeletexString, BMPString (valid UTF-16BE + odd length), unknown tag.
+        let t61 = tlv(TAG_TELETEX_STRING, b"Teletex");
+        assert_eq!(
+            decode_asn1_string(&read_tlv(&t61).unwrap()).as_deref(),
+            Some("Teletex")
+        );
+        let bmp_ok = tlv(TAG_BMP_STRING, &[0x00, b'H', 0x00, b'i']);
+        assert_eq!(
+            decode_asn1_string(&read_tlv(&bmp_ok).unwrap()).as_deref(),
+            Some("Hi")
+        );
+        let bmp_odd = tlv(TAG_BMP_STRING, &[0x00, b'H', 0x00]);
+        assert_eq!(decode_asn1_string(&read_tlv(&bmp_odd).unwrap()), None);
+        let non_str = tlv(TAG_INTEGER, &[0x01]);
+        assert_eq!(decode_asn1_string(&read_tlv(&non_str).unwrap()), None);
+
+        // parse_subject_dn with all known OIDs, escaped DN chars, unknown OID, and >=128 byte TLV.
+        let mut dn_body = Vec::new();
+        let attrs: &[(&[u8], u8, &[u8])] = &[
+            (OID_COMMON_NAME, TAG_UTF8_STRING, b"a,b=c\\d+e\"f<g>h;i"),
+            (OID_ORG_UNIT, TAG_UTF8_STRING, b"Engineering"),
+            (OID_COUNTRY, TAG_PRINTABLE_STRING, b"US"),
+            (OID_LOCALITY, TAG_UTF8_STRING, b"Seattle"),
+            (OID_STATE, TAG_UTF8_STRING, b"WA"),
+            (OID_EMAIL_ADDRESS, TAG_IA5_STRING, b"ops@example.com"),
+            (OID_UID, TAG_UTF8_STRING, b"cups-svc"),
+            (&[0x2a, 0x03, 0x04], TAG_UTF8_STRING, b"ignored-oid"),
+            (OID_ORGANIZATION, TAG_INTEGER, &[0x01]),
+        ];
+        for &(oid, tag, val) in attrs {
+            let mut atv = tlv(TAG_OID, oid);
+            atv.extend_from_slice(&tlv(tag, val));
+            dn_body.extend_from_slice(&tlv(TAG_SET, &tlv(TAG_SEQUENCE, &atv)));
+        }
+        // Long TLV body (>= 128 bytes) exercises multi-byte length encoding in helper `tlv`.
+        let wrapped_dn = tlv(TAG_SEQUENCE, &dn_body);
+        assert!(dn_body.len() >= 128);
+        let parsed = parse_subject_dn(read_tlv(&wrapped_dn).unwrap().value).unwrap();
+        assert!(!parsed.has_only_common_name);
+        assert!(parsed.formatted_dn.contains("OU=Engineering"));
+        assert!(parsed.formatted_dn.contains("C=US"));
+        assert!(parsed.formatted_dn.contains("L=Seattle"));
+        assert!(parsed.formatted_dn.contains("ST=WA"));
+        assert!(parsed.formatted_dn.contains("emailAddress=ops@example.com"));
+        assert!(parsed.formatted_dn.contains("UID=cups-svc"));
+        assert!(parsed.formatted_dn.contains(r"CN=a\,b\=c\\d\+e"));
+
+        // parse_subject_alt_names: URI, unknown tag skipped, and trailing bytes after SEQUENCE rejected.
+        let mut san_items = Vec::new();
+        san_items.extend_from_slice(&tlv(SAN_TAG_URI, b"https://printer.local/ipp"));
+        san_items.extend_from_slice(&tlv(0x80, b"other-name"));
+        let san_seq = tlv(TAG_SEQUENCE, &san_items);
+        let parsed_sans = parse_subject_alt_names(&san_seq).unwrap();
+        assert_eq!(parsed_sans, vec!["URI:https://printer.local/ipp"]);
+        let mut san_trail = san_seq;
+        san_trail.push(0x00);
+        assert!(parse_subject_alt_names(&san_trail).is_err());
+    }
 }

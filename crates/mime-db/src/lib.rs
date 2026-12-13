@@ -947,3 +947,50 @@ impl std::fmt::Display for MimeDb {
         f.write_str(&s)
     }
 }
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+    use std::io::Read;
+
+    #[test]
+    fn internal_helpers_and_edge_branches() {
+        struct EintrReader {
+            step: usize,
+        }
+        impl Read for EintrReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.step += 1;
+                match self.step {
+                    1 => Err(std::io::Error::new(
+                        std::io::ErrorKind::Interrupted,
+                        "retry",
+                    )),
+                    2 => {
+                        let data = b"abcdef\n";
+                        let n = data.len().min(buf.len());
+                        buf[..n].copy_from_slice(&data[..n]);
+                        Ok(n)
+                    }
+                    _ => Ok(0),
+                }
+            }
+        }
+
+        // truncate_utf8 on multibyte UTF-8 boundary and shorter-than-max.
+        assert_eq!(truncate_utf8("hello", 10), "hello");
+        assert_eq!(truncate_utf8("éé", 3), "é");
+        assert_eq!(truncate_utf8("🦀", 2), "");
+
+        // read_capped_line retries EINTR and drains excess bytes cleanly.
+        let mut r = BufReader::new(EintrReader { step: 0 });
+        let mut out = Vec::new();
+        let total = read_capped_line(&mut r, &mut out, 3).unwrap();
+        assert_eq!(total, 7);
+        assert_eq!(out, b"abc");
+
+        // Defensive parse_rule("") and eval_rule(Priority).
+        assert!(parse_rule("").is_none());
+        assert!(eval_rule(&Rule::Priority { n: 50 }, "f", b""));
+    }
+}

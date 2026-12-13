@@ -2919,4 +2919,11 @@ mod tests {
         }
         assert!(!is_prohibited_env("MY_SAFE_APP_VAR"));
     }
+
+    #[test]
+    fn split_groups_trailing_whitespace_and_empty_env_name() {
+        assert_eq!(split_groups("lpadmin wheel   "), vec!["lpadmin", "wheel"]);
+        assert_eq!(split_groups("   "), Vec::<String>::new());
+        assert!(!is_valid_env_name(""));
+    }
 }

@@ -1548,5 +1548,59 @@ mod tests {
             parse_aaa(&mut l3, &line("AuthGroupName", Some("   ")), &mut d, "f"),
             AaaResult::Error
         ));
+
+        // AuthClass group/system starting from AuthType None upgrades to Default;
+        // AuthGroupName / Require valid-user / Require group with AuthType None error;
+        // whitespace-only Require errors.
+        let mut l4 = Location::new("/g4");
+        l4.auth_type = AuthType::None;
+        assert!(matches!(
+            parse_aaa(&mut l4, &line("AuthClass", Some("group")), &mut d, "f"),
+            AaaResult::Ok
+        ));
+        assert_eq!(l4.auth_type, AuthType::Default);
+        let mut l5 = Location::new("/g5");
+        l5.auth_type = AuthType::None;
+        assert!(matches!(
+            parse_aaa(&mut l5, &line("AuthClass", Some("system")), &mut d, "f"),
+            AaaResult::Ok
+        ));
+        assert_eq!(l5.auth_type, AuthType::Default);
+        for (dir, val) in [
+            ("AuthGroupName", "lpadmin"),
+            ("Require", "valid-user"),
+            ("Require", "group lpadmin"),
+            ("Require", "   "),
+        ] {
+            let mut lx = Location::new("/gx");
+            lx.auth_type = AuthType::None;
+            assert!(matches!(
+                parse_aaa(&mut lx, &line(dir, Some(val)), &mut d, "f"),
+                AaaResult::Error
+            ));
+        }
+
+        // Mismatched interface address/netmask family and mismatched ip_match net/mask families.
+        #[cfg(unix)]
+        {
+            let mismatch_if = sys::LocalInterface {
+                name: "eth0".into(),
+                addr: IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 1)),
+                netmask: Some(IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)),
+                is_up: true,
+                is_loopback: false,
+            };
+            assert!(!addr_in_interface_subnet(
+                &IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 2)),
+                &mismatch_if
+            ));
+        }
+        assert!(!ip_match(
+            &IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            &IpNet::V4([127, 0, 0, 1]),
+            &IpNet::V6([0xff; 16])
+        ));
+        assert_eq!(extract_if_name("@IF()"), None);
+        assert_eq!(extract_if_name("@IF(eth0)"), Some("eth0"));
     }
 }
