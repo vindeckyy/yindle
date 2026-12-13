@@ -5,9 +5,65 @@
 use ipp_codec::{ops::op, IppMessage};
 use job::Jobs;
 use printer::{ptype, Printer, Registry};
+use std::fmt;
+use std::fs::File;
+use std::io;
 use std::path::PathBuf;
-use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Duration;
+
+/// Process-wide server boot epoch (seconds since Unix epoch, biased by -1s so
+/// RFC 8011 `*-up-time` is always `>= 1`). Avoids Y2038 `i32` wrap (`BUG-108`).
+static SERVER_START_EPOCH: OnceLock<i64> = OnceLock::new();
+
+fn default_server_start_epoch() -> i64 {
+    *SERVER_START_EPOCH.get_or_init(|| printer::now().saturating_sub(1))
+}
+
+/// Document payload input for streaming IPP dispatch (`BUG-22`).
+///
+/// Allows `cupsd` to pass either an in-memory byte slice or a sub-range of an
+/// already-opened spooled request file so uncompressed document payloads stream
+/// directly to spool storage without loading the entire file into heap RAM.
+pub enum DocumentInput<'a> {
+    /// In-memory document bytes (backward-compatible default matching `Ctx::document`).
+    Bytes(&'a [u8]),
+    /// Sub-range `(offset, len)` inside an already-opened regular file.
+    File { file: File, offset: u64, len: u64 },
+}
+
+impl fmt::Debug for DocumentInput<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Bytes(b) => f
+                .debug_struct("DocumentInput::Bytes")
+                .field("len", &b.len())
+                .finish(),
+            Self::File { offset, len, .. } => f
+                .debug_struct("DocumentInput::File")
+                .field("offset", offset)
+                .field("len", len)
+                .finish(),
+        }
+    }
+}
+
+impl DocumentInput<'_> {
+    /// Total byte length of this document input.
+    #[must_use]
+    pub fn len(&self) -> u64 {
+        match self {
+            Self::Bytes(b) => u64::try_from(b.len()).unwrap_or(u64::MAX),
+            Self::File { len, .. } => *len,
+        }
+    }
+
+    /// True when the document payload is empty.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
 
 /// Structured outcome returned by [`crate::dispatch_outcome`] and
 /// [`crate::dispatch_async`].
@@ -77,6 +133,16 @@ pub struct EventSignal {
 /// Callback invoked when a job is canceled or purged so the daemon can kill
 /// running filter/backend child PIDs.
 pub type CancelJobHook = Arc<dyn Fn(u32) + Send + Sync>;
+
+/// Callback invoked on `Suspend-Current-Job` to actually pause/stop an active
+/// pipeline for `job_id`. Returns `true` if suspension succeeded or `false` if
+/// suspension is unsupported (`BUG-67`).
+pub type SuspendJobHook = Arc<dyn Fn(u32) -> bool + Send + Sync>;
+
+/// Callback invoked when persisting state files (`printers.conf`,
+/// `classes.conf`, `subscriptions.conf`, `c<id>`) encounters an I/O error
+/// so the daemon can log/mark state dirty for retry (`BUG-108`).
+pub type PersistErrorHook = Arc<dyn Fn(&str, &io::Error) + Send + Sync>;
 
 /// Callback invoked for enterprise audit trail records.
 pub type AuditHook = Arc<dyn Fn(&AuditRecord) + Send + Sync>;
@@ -208,9 +274,24 @@ pub struct Ctx<'a> {
     pub helper_timeout: Duration,
     /// Maximum decompressed payload size for `compression=gzip`.
     pub max_decompressed_size: usize,
+    /// Optional canonical HTTP request path (e.g. `"/"`, `"/admin/"`,
+    /// `"/printers/lp"`). When `Some`, administrative IPP operations require
+    /// `/admin` or `/admin/` (`CRYPTO-03`). Defaults to `None` for legacy
+    /// in-process callers.
+    pub request_path: Option<String>,
+    /// Server startup Unix epoch seconds used as the timebase for RFC 8011
+    /// `*-up-time` and `time-at-*` attributes (`BUG-108`, avoids Y2038 `i32` wrap).
+    pub server_start_time: i64,
     /// Optional callback invoked on job cancellation/purge so `cupsd` can kill
     /// active filter/backend child PIDs.
     pub on_cancel_job: Option<CancelJobHook>,
+    /// Optional callback invoked on `Suspend-Current-Job` (`BUG-67`). When
+    /// `None`, `Suspend-Current-Job` fails cleanly with
+    /// `ERROR_OPERATION_NOT_SUPPORTED` instead of returning `OK` while leaving
+    /// the pipeline running.
+    pub on_suspend_job: Option<SuspendJobHook>,
+    /// Optional callback invoked on state persistence failures (`BUG-108`).
+    pub on_persist_error: Option<PersistErrorHook>,
     /// Optional enterprise audit trail callback.
     pub on_audit: Option<AuditHook>,
     /// Optional event signal callback (e.g. `cups_dbus::Notifier`).
@@ -260,6 +341,50 @@ impl Ctx<'_> {
         self.subscriptions
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Builder helper setting the canonical HTTP request path (`CRYPTO-03`).
+    #[must_use]
+    pub fn with_request_path(mut self, path: impl Into<String>) -> Self {
+        self.request_path = Some(path.into());
+        self
+    }
+
+    /// True if `job-name` on `printer` is explicitly public to anonymous /
+    /// system-wide observers (e.g. system D-Bus) under the destination's
+    /// effective `<Policy>` (`CRYPTO-18`, `CRYPTO-20`).
+    #[must_use]
+    pub fn is_job_name_public_for_dest(&self, printer: Option<&str>) -> bool {
+        let policy = self.effective_policy_for_dest(printer);
+        crate::security::is_job_name_public(self.policy_defs, &policy)
+    }
+
+    /// Current RFC 8011 `*-up-time` value (`integer(1:MAX)` seconds since
+    /// `self.server_start_time`, avoiding Y2038 `i32` wrap, `BUG-108`).
+    #[must_use]
+    #[allow(clippy::cast_possible_truncation)]
+    pub fn ipp_uptime_now(&self) -> i32 {
+        printer::now()
+            .saturating_sub(self.server_start_time)
+            .clamp(1, i64::from(i32::MAX)) as i32
+    }
+
+    /// Convert a Unix epoch timestamp `unix_ts` onto the same `server_start_time`
+    /// timebase as [`Self::ipp_uptime_now`] (`integer(MIN:MAX)`, `BUG-108`).
+    #[must_use]
+    #[allow(clippy::cast_possible_truncation)]
+    pub fn ipp_time_at(&self, unix_ts: i64) -> i32 {
+        unix_ts
+            .saturating_sub(self.server_start_time)
+            .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+    }
+
+    /// Record and log a state persistence error (`BUG-108`).
+    pub(crate) fn report_persist_error(&self, target: &str, err: &io::Error) {
+        tracing::error!(target, error = %err, "failed to persist state file");
+        if let Some(hook) = &self.on_persist_error {
+            hook(target, err);
+        }
     }
 
     /// Peer hostname for authorization host masks — NEVER falls back to HTTP
@@ -336,7 +461,7 @@ impl Ctx<'_> {
         self.subs_write()
             .push(ev, printer, job_id, job_state, &text);
         if let Some(hook) = &self.on_event {
-            let (printer_uri, printer_state, printer_state_reasons, printer_accepting) =
+            let (printer_uri, printer_state, printer_state_reasons, printer_accepting, policy_name) =
                 if let Some(pname) = printer {
                     let reg = self.reg();
                     if let Some(p) = reg.find(pname) {
@@ -345,18 +470,44 @@ impl Ctx<'_> {
                         } else {
                             p.reasons.join(",")
                         };
+                        let pol = self.effective_policy_name(Some(p)).to_string();
                         (
                             Some(crate::common::queue_uri(self, p.is_class(), &p.name)),
                             Some(p.state),
                             Some(reasons),
                             Some(p.accepting),
+                            pol,
                         )
                     } else {
-                        (None, None, None, None)
+                        (
+                            None,
+                            None,
+                            None,
+                            None,
+                            self.effective_policy_name(None).to_string(),
+                        )
                     }
                 } else {
-                    (None, None, None, None)
+                    (
+                        None,
+                        None,
+                        None,
+                        None,
+                        self.effective_policy_name(None).to_string(),
+                    )
                 };
+            // CRYPTO-18: Redact `job_name` to `""` before emitting system-wide
+            // events (D-Bus) unless the destination policy explicitly exposes
+            // `job-name` to anonymous/public observers.
+            let safe_job_name = match job_name {
+                Some(name)
+                    if crate::security::is_job_name_public(self.policy_defs, &policy_name) =>
+                {
+                    Some(name)
+                }
+                Some(_) => Some(String::new()),
+                None => None,
+            };
             hook(&EventSignal {
                 event: ev,
                 printer: printer.map(str::to_string),
@@ -366,7 +517,7 @@ impl Ctx<'_> {
                 printer_accepting,
                 job_id,
                 job_state,
-                job_name,
+                job_name: safe_job_name,
                 text,
             });
         }
@@ -404,15 +555,13 @@ impl Ctx<'_> {
     }
 
     /// Notify the daemon that job `job_id` was canceled/purged so active
-    /// filter/backend PIDs can be terminated. Also drops the job's
-    /// subscriptions: stock cupsd deletes them when the job leaves the
-    /// active list (`cupsdExpireSubscriptions(NULL, job)`), and the
-    /// scheduler does this for backend-driven terminal states — but an
-    /// ops-layer cancel terminalizes the job without touching its subs,
-    /// so a canceled job's subscriptions leaked forever and kept consuming
-    /// `MaxSubscriptions` slots (4.3's job sub survived into 4.4).
+    /// filter/backend PIDs can be terminated, and schedule its job subscriptions
+    /// to expire after the configured `ippget-event-life` grace window (`BUG-33`)
+    /// so `ippget` pull clients can retrieve the final `JobCompleted` event.
+    ///
+    /// Callers MUST emit `Event::JobCompleted` BEFORE calling this method.
     pub fn notify_cancel_job(&self, job_id: i32) {
-        self.subs_write().expire_job(job_id);
+        self.subs_write().expire_job_with_grace(job_id);
         if let (Some(hook), Ok(id)) = (&self.on_cancel_job, u32::try_from(job_id)) {
             hook(id);
         }
@@ -453,37 +602,69 @@ impl Ctx<'_> {
         ]
     }
 
-    /// Persist `printers.conf` atomically using Wave-1 `Registry` API.
-    pub fn save_printers(&self) {
+    /// Fallibly persist `printers.conf` atomically (`BUG-108`).
+    pub fn try_save_printers(&self) -> io::Result<()> {
         let reg = self.reg();
-        let _ = reg.save_printers_file_with_mode(
+        reg.save_printers_file_with_mode(
             &self.server_root.join("printers.conf"),
             self.config_file_perm,
-        );
+        )
     }
 
-    /// Persist `classes.conf` atomically using Wave-1 `Registry` API.
-    pub fn save_classes(&self) {
+    /// Persist `printers.conf` atomically using Wave-1 `Registry` API,
+    /// logging and reporting any I/O failure (`BUG-108`).
+    pub fn save_printers(&self) {
+        if let Err(e) = self.try_save_printers() {
+            self.report_persist_error("printers.conf", &e);
+        }
+    }
+
+    /// Fallibly persist `classes.conf` atomically (`BUG-108`).
+    pub fn try_save_classes(&self) -> io::Result<()> {
         let reg = self.reg();
-        let _ = reg.save_classes_file_with_mode(
+        reg.save_classes_file_with_mode(
             &self.server_root.join("classes.conf"),
             self.config_file_perm,
-        );
+        )
     }
 
-    /// Persist both `printers.conf` and `classes.conf` atomically.
-    pub fn save_all_destinations(&self) {
+    /// Persist `classes.conf` atomically using Wave-1 `Registry` API,
+    /// logging and reporting any I/O failure (`BUG-108`).
+    pub fn save_classes(&self) {
+        if let Err(e) = self.try_save_classes() {
+            self.report_persist_error("classes.conf", &e);
+        }
+    }
+
+    /// Fallibly persist both `printers.conf` and `classes.conf` atomically (`BUG-108`).
+    pub fn try_save_all_destinations(&self) -> io::Result<()> {
         let reg = self.reg();
-        let _ = reg.save_all(&self.server_root, self.config_file_perm);
+        reg.save_all(&self.server_root, self.config_file_perm)
     }
 
-    /// Persist `subscriptions.conf` atomically using Wave-1 `Subscriptions` API.
-    pub fn save_subscriptions(&self) {
+    /// Persist both `printers.conf` and `classes.conf` atomically,
+    /// logging and reporting any I/O failure (`BUG-108`).
+    pub fn save_all_destinations(&self) {
+        if let Err(e) = self.try_save_all_destinations() {
+            self.report_persist_error("printers.conf/classes.conf", &e);
+        }
+    }
+
+    /// Fallibly persist `subscriptions.conf` atomically (`BUG-108`).
+    pub fn try_save_subscriptions(&self) -> io::Result<()> {
         let subs = self.subs();
-        let _ = subs.save_file_with_mode(
+        subs.save_file_with_mode(
             &self.server_root.join("subscriptions.conf"),
             printer::clamp_config_mode(self.config_file_perm),
-        );
+        )
+    }
+
+    /// Persist `subscriptions.conf` atomically using Wave-1 `Subscriptions` API,
+    /// logging and reporting any I/O failure (`BUG-108`).
+    pub fn save_subscriptions(&self) {
+        if let Err(e) = self.try_save_subscriptions() {
+            self.report_persist_error("subscriptions.conf", &e);
+        }
     }
 
     /// Build the DNS-SD [`dnssd::SharedPrinter`] descriptor for `p`, resolving
@@ -703,7 +884,11 @@ impl<'a> Ctx<'a> {
             notify_wait_timeout: Duration::from_secs(15),
             helper_timeout: Duration::from_secs(15),
             max_decompressed_size: crate::gzip::DEFAULT_MAX_DECOMPRESSED,
+            request_path: None,
+            server_start_time: default_server_start_epoch(),
             on_cancel_job: None,
+            on_suspend_job: None,
+            on_persist_error: None,
             on_audit: None,
             on_event: None,
             on_fetch_uri: None,

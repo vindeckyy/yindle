@@ -12,10 +12,12 @@ use ipp_codec::{ops::op, ops::status, tags, Attribute, IppMessage, Value};
 use job::JobState;
 use printer::{pstate, Printer};
 use std::fmt::Write as _;
+use std::io::{Read, Seek, SeekFrom};
+use std::time::Duration;
 
 use crate::async_exec::{run_helper_async, run_helper_sync, HelperOutput, HelperSpec};
 use crate::common::send_status;
-use crate::ctx::{Ctx, DispatchOutcome};
+use crate::ctx::{Ctx, DispatchOutcome, DocumentInput};
 use crate::dispatch::{attr_int, attr_text, dest_name, int_attr};
 use crate::ppd::{
     atomic_write_ppd, file_ppd_queue_candidate, patch_ppd_cups_attrs, read_file_nofollow_bounded,
@@ -26,6 +28,26 @@ use crate::security::{authorize_op, enforce_printer_user_allowed, validate_devic
 
 /// Maximum stdout accepted from `cups-deviced` / `cups-driverd` (16 MiB).
 const MAX_HELPER_STDOUT: usize = 16 * 1024 * 1024;
+
+/// Attributes settable via RFC 3380 `Set-Printer-Attributes` (`BUG-32`),
+/// matching `printer-settable-attributes-supported` in [`crate::common`].
+const PRINTER_SETTABLE_ATTRS: &[&str] = &[
+    "printer-geo-location",
+    "printer-info",
+    "printer-location",
+    "printer-organization",
+    "printer-organizational-unit",
+];
+
+/// Standard operation attributes allowed in the `OPERATION` group of
+/// `Set-Printer-Attributes` without being flagged as not-settable.
+const SET_PRINTER_OP_ATTRS: &[&str] = &[
+    "attributes-charset",
+    "attributes-natural-language",
+    "printer-uri",
+    "requesting-user-name",
+    "document-format",
+];
 
 /// Extract, validate, and authorize a queue name from `printer-uri`.
 fn prepare_admin_dest(
@@ -105,7 +127,11 @@ fn collect_cups_patches(req: &IppMessage) -> Vec<(String, String)> {
 
 /// Apply common printer/class metadata attributes (`info`, `location`, quotas,
 /// `AllowUser`/`DenyUser`, policies, banners, shared/accepting/state).
-fn apply_common_dest_attrs(p: &mut Printer, req: &IppMessage) -> Result<(), (u16, String)> {
+fn apply_common_dest_attrs(
+    p: &mut Printer,
+    req: &IppMessage,
+    ctx: &Ctx<'_>,
+) -> Result<(), (u16, String)> {
     for g in &req.groups {
         if g.tag != tags::PRINTER && g.tag != tags::OPERATION {
             continue;
@@ -158,27 +184,79 @@ fn apply_common_dest_attrs(p: &mut Printer, req: &IppMessage) -> Result<(), (u16
                     }
                 }
                 "printer-state" => {
-                    if let Some(v) = attr_int(a) {
-                        if matches!(v, 3..=5) {
-                            p.state = v as i32;
-                            p.state_time = printer::now();
-                        } else {
-                            return Err((
-                                status::ERROR_ATTRIBUTES_OR_VALUES,
-                                format!("Bad printer-state value {v}."),
-                            ));
-                        }
+                    let Some(v) = attr_int(a) else {
+                        return Err((
+                            status::ERROR_ATTRIBUTES_OR_VALUES,
+                            "Bad printer-state value.".into(),
+                        ));
+                    };
+                    if matches!(v, 3..=5) {
+                        p.state = v as i32;
+                        p.state_time = printer::now();
+                    } else {
+                        return Err((
+                            status::ERROR_ATTRIBUTES_OR_VALUES,
+                            format!("Bad printer-state value {v}."),
+                        ));
                     }
                 }
                 "printer-op-policy" => {
-                    if let Some(v) = attr_text(a) {
-                        p.op_policy = Some(v);
-                    }
+                    let Some(v) = attr_text(a) else {
+                        return Err((
+                            status::ERROR_ATTRIBUTES_OR_VALUES,
+                            "Bad printer-op-policy value.".into(),
+                        ));
+                    };
+                    // Validate `printer-op-policy` against defined `<Policy>`
+                    // blocks so unknown names never silently fall back (`BUG-32`).
+                    let resolved = ctx
+                        .policy_defs
+                        .iter()
+                        .find(|pol| pol.name.eq_ignore_ascii_case(&v))
+                        .map(|pol| pol.name.clone())
+                        .or_else(|| {
+                            ctx.policy_defs
+                                .is_empty()
+                                .then(|| {
+                                    ctx.policies
+                                        .iter()
+                                        .find(|pol| pol.eq_ignore_ascii_case(&v))
+                                        .cloned()
+                                })
+                                .flatten()
+                        });
+                    let Some(canonical) = resolved else {
+                        return Err((
+                            status::ERROR_ATTRIBUTES_OR_VALUES,
+                            format!("Unknown printer-op-policy \"{v}\"."),
+                        ));
+                    };
+                    p.op_policy = Some(canonical);
                 }
                 "printer-error-policy" => {
-                    if let Some(v) = attr_text(a) {
-                        p.error_policy = Some(v);
+                    let Some(v) = attr_text(a) else {
+                        return Err((
+                            status::ERROR_ATTRIBUTES_OR_VALUES,
+                            "Bad printer-error-policy value.".into(),
+                        ));
+                    };
+                    // Validate `printer-error-policy` against advertised
+                    // `printer-error-policy-supported` values (`BUG-32`).
+                    let valid = if p.is_class() {
+                        v == "retry-current-job"
+                    } else {
+                        matches!(
+                            v.as_str(),
+                            "abort-job" | "retry-current-job" | "retry-job" | "stop-printer"
+                        )
+                    };
+                    if !valid {
+                        return Err((
+                            status::ERROR_ATTRIBUTES_OR_VALUES,
+                            format!("Unsupported printer-error-policy \"{v}\"."),
+                        ));
                     }
+                    p.error_policy = Some(v);
                 }
                 "job-quota-period" => {
                     if let Some(v) = attr_int(a) {
@@ -271,43 +349,148 @@ fn apply_common_dest_attrs(p: &mut Printer, req: &IppMessage) -> Result<(), (u16
     Ok(())
 }
 
-/// Apply uploaded PPD bytes or `ppd-name` fetch + validated `cups*` patches
-/// atomically to `{ServerRoot}/ppd/{name}.ppd`.
-fn install_and_patch_ppd(
+/// Validated PPD bytes and `cups*` attribute patches ready to be committed
+/// atomically while holding the registry write lock (`BUG-69`).
+struct PreparedPpd {
+    raw_ppd: Option<Vec<u8>>,
+    patches: Vec<(String, String)>,
+}
+
+/// Read an uploaded PPD payload from [`DocumentInput`] bounded by `max_bytes`
+/// (`BUG-22`).
+fn read_doc_input_bounded(
+    doc: DocumentInput<'_>,
+    max_bytes: usize,
+) -> Result<Option<Vec<u8>>, (u16, String)> {
+    if doc.is_empty() {
+        return Ok(None);
+    }
+    if doc.len() > max_bytes as u64 {
+        return Err((
+            status::ERROR_BAD_REQUEST,
+            format!("PPD exceeds maximum size of {max_bytes} bytes."),
+        ));
+    }
+    match doc {
+        DocumentInput::Bytes(b) => Ok(Some(b.to_vec())),
+        DocumentInput::File {
+            mut file,
+            offset,
+            len,
+        } => {
+            file.seek(SeekFrom::Start(offset)).map_err(|e| {
+                (
+                    status::ERROR_INTERNAL,
+                    format!("Failed to seek uploaded PPD: {e}"),
+                )
+            })?;
+            let cap = usize::try_from(len).unwrap_or(max_bytes).min(max_bytes);
+            let mut buf = Vec::with_capacity(cap);
+            file.take(len).read_to_end(&mut buf).map_err(|e| {
+                (
+                    status::ERROR_INTERNAL,
+                    format!("Failed to read uploaded PPD: {e}"),
+                )
+            })?;
+            if buf.len() > max_bytes {
+                return Err((
+                    status::ERROR_BAD_REQUEST,
+                    format!("PPD exceeds maximum size of {max_bytes} bytes."),
+                ));
+            }
+            Ok(Some(buf))
+        }
+    }
+}
+
+/// Validate `cups*` patches and uploaded PPD bytes, returning either an
+/// already-ready `PreparedPpd` or the validated `ppd-name` to fetch via
+/// `cups-driverd cat` (`BUG-69`).
+enum PpdPrepStage {
+    Ready(PreparedPpd),
+    FetchDriverd {
+        ppd_name: String,
+        patches: Vec<(String, String)>,
+    },
+}
+
+fn prepare_ppd_stage(
     req: &IppMessage,
-    ctx: &Ctx<'_>,
-    name: &str,
+    doc: DocumentInput<'_>,
     ppd_name_opt: Option<&str>,
-) -> Result<(), (u16, String)> {
-    // 1. Uploaded PPD in request document body or resolved `ppd-name`.
-    let raw_ppd: Option<Vec<u8>> = if !ctx.document.is_empty() {
-        Some(ctx.document.to_vec())
-    } else if let Some(ppd_name) = ppd_name_opt {
-        fetch_ppd_sync(ctx, ppd_name)
-    } else {
-        None
-    };
-    if let Some(bytes) = raw_ppd {
+) -> Result<PpdPrepStage, (u16, String)> {
+    let patches = collect_cups_patches(req);
+    for (k, v) in &patches {
+        crate::ppd::validate_cups_patch_attr(k, v).map_err(|e| (status::ERROR_BAD_REQUEST, e))?;
+    }
+    if let Some(bytes) = read_doc_input_bounded(doc, MAX_PPD_BYTES)? {
         validate_ppd_bytes(&bytes)
             .map_err(|e| (status::ERROR_BAD_REQUEST, format!("Invalid PPD: {e}")))?;
-        atomic_write_ppd(&ctx.server_root, name, &bytes)
-            .map_err(|e| (status::ERROR_INTERNAL, format!("Failed to save PPD: {e}")))?;
+        return Ok(PpdPrepStage::Ready(PreparedPpd {
+            raw_ppd: Some(bytes),
+            patches,
+        }));
     }
-
-    // 2. Patch validated `cups*` IPP attributes into the queue PPD (rejecting
-    // `cupsFilter*` and CR/LF/NUL injection!).
-    let patches = collect_cups_patches(req);
-    if !patches.is_empty() {
-        // Validate patches even if no PPD file exists yet so injection attempts
-        // are ALWAYS rejected loudly!
-        for (k, v) in &patches {
-            crate::ppd::validate_cups_patch_attr(k, v)
-                .map_err(|e| (status::ERROR_BAD_REQUEST, e))?;
+    if let Some(ppd_name) = ppd_name_opt {
+        if !ppd_name.eq_ignore_ascii_case("raw") {
+            return Ok(PpdPrepStage::FetchDriverd {
+                ppd_name: ppd_name.to_string(),
+                patches,
+            });
         }
+    }
+    Ok(PpdPrepStage::Ready(PreparedPpd {
+        raw_ppd: None,
+        patches,
+    }))
+}
+
+fn finish_fetched_ppd(
+    ppd_name: &str,
+    fetched: Option<Vec<u8>>,
+    patches: Vec<(String, String)>,
+) -> Result<PreparedPpd, (u16, String)> {
+    let Some(bytes) = fetched else {
+        return Err((
+            status::ERROR_NOT_FOUND,
+            format!("PPD \"{ppd_name}\" not found."),
+        ));
+    };
+    validate_ppd_bytes(&bytes)
+        .map_err(|e| (status::ERROR_BAD_REQUEST, format!("Invalid PPD: {e}")))?;
+    Ok(PreparedPpd {
+        raw_ppd: Some(bytes),
+        patches,
+    })
+}
+
+/// Write prepared PPD bytes and apply validated `cups*` patches atomically to
+/// `{ServerRoot}/ppd/{name}.ppd`. Must be called ONLY after collision checks
+/// under `reg_write()` so a failing request never clobbers another queue's PPD
+/// (`BUG-69`).
+fn commit_prepared_ppd(
+    ctx: &Ctx<'_>,
+    name: &str,
+    prepared: PreparedPpd,
+) -> Result<(), (u16, String)> {
+    if let Some(bytes) = prepared.raw_ppd {
+        if prepared.patches.is_empty() {
+            atomic_write_ppd(&ctx.server_root, name, &bytes)
+                .map_err(|e| (status::ERROR_INTERNAL, format!("Failed to save PPD: {e}")))?;
+        } else {
+            let text = String::from_utf8_lossy(&bytes);
+            let updated_ppd = patch_ppd_cups_attrs(&text, &prepared.patches)
+                .map_err(|e| (status::ERROR_BAD_REQUEST, e))?;
+            atomic_write_ppd(&ctx.server_root, name, updated_ppd.as_bytes())
+                .map_err(|e| (status::ERROR_INTERNAL, format!("Failed to save PPD: {e}")))?;
+        }
+        return Ok(());
+    }
+    if !prepared.patches.is_empty() {
         let ppd_path = ctx.server_root.join("ppd").join(format!("{name}.ppd"));
         if let Ok(raw) = read_file_nofollow_bounded(&ppd_path, MAX_PPD_BYTES) {
             let text = String::from_utf8_lossy(&raw);
-            let updated_ppd = patch_ppd_cups_attrs(&text, &patches)
+            let updated_ppd = patch_ppd_cups_attrs(&text, &prepared.patches)
                 .map_err(|e| (status::ERROR_BAD_REQUEST, e))?;
             atomic_write_ppd(&ctx.server_root, name, updated_ppd.as_bytes())
                 .map_err(|e| (status::ERROR_INTERNAL, format!("Failed to update PPD: {e}")))?;
@@ -316,22 +499,27 @@ fn install_and_patch_ppd(
     Ok(())
 }
 
-/// `CUPS-Add-Modify-Printer` (0x4003).
-pub fn add_modify_printer(
+struct PreparedAddModifyPrinter {
+    name: String,
+    explicit_device_uri: Option<String>,
+    ppd_name: Option<String>,
+    ppd_stage: PpdPrepStage,
+}
+
+fn prevalidate_add_modify_printer(
     req: &IppMessage,
     outcome: &mut DispatchOutcome,
     ctx: &Ctx<'_>,
     uri_attr: Option<&Attribute>,
-) {
-    let Some(name) = prepare_admin_dest(
+    doc: DocumentInput<'_>,
+) -> Option<PreparedAddModifyPrinter> {
+    let name = prepare_admin_dest(
         outcome,
         ctx,
         uri_attr,
         Some(false),
         op::CUPS_ADD_MODIFY_PRINTER,
-    ) else {
-        return;
-    };
+    )?;
 
     let pg = req.groups.iter().find(|g| g.tag == tags::PRINTER);
     let attr = |n: &str| -> Option<&Attribute> {
@@ -339,50 +527,74 @@ pub fn add_modify_printer(
             .or_else(|| req.find(tags::OPERATION, n))
     };
 
-    // Validate device-uri if supplied.
     let explicit_device_uri = attr("device-uri").and_then(attr_text);
     if let Some(ref uri) = explicit_device_uri {
         if let Err((code, msg)) = validate_device_uri_for_ctx(uri, ctx) {
             send_status(&mut outcome.response, code, msg);
-            return;
+            return None;
         }
     }
 
-    // Validate ppd-name if supplied.
     let ppd_name = attr("ppd-name").and_then(attr_text);
     if let Some(ref pn) = ppd_name {
         if let Err(e) = validate_driverd_ppd_name(pn) {
             send_status(&mut outcome.response, status::ERROR_BAD_REQUEST, e);
-            return;
+            return None;
         }
     }
 
     // Reject class name collisions and validate common attributes BEFORE
-    // writing any PPD file to disk.
+    // spawning `cups-driverd` or writing any PPD file to disk.
     if ctx.reg().printers.get(&name).is_some_and(Printer::is_class) {
         send_status(
             &mut outcome.response,
             status::ERROR_NOT_POSSIBLE,
             "A class with that name already exists.",
         );
-        return;
+        return None;
     }
     {
-        let mut scratch = Printer::new(name.clone(), String::new());
-        if let Err((code, msg)) = apply_common_dest_attrs(&mut scratch, req) {
+        let Ok(mut scratch) = Printer::try_new(name.clone(), String::new()) else {
+            send_status(
+                &mut outcome.response,
+                status::ERROR_INTERNAL,
+                "Failed to initialize printer state.",
+            );
+            return None;
+        };
+        if let Err((code, msg)) = apply_common_dest_attrs(&mut scratch, req, ctx) {
             send_status(&mut outcome.response, code, msg);
-            return;
+            return None;
         }
     }
 
-    // Validate/install PPD before mutating the registry so invalid uploads fail cleanly.
-    if let Err((code, msg)) = install_and_patch_ppd(req, ctx, &name, ppd_name.as_deref()) {
-        send_status(&mut outcome.response, code, msg);
-        return;
-    }
+    let ppd_stage = match prepare_ppd_stage(req, doc, ppd_name.as_deref()) {
+        Ok(stage) => stage,
+        Err((code, msg)) => {
+            send_status(&mut outcome.response, code, msg);
+            return None;
+        }
+    };
 
+    Some(PreparedAddModifyPrinter {
+        name,
+        explicit_device_uri,
+        ppd_name,
+        ppd_stage,
+    })
+}
+
+fn commit_add_modify_printer(
+    req: &IppMessage,
+    outcome: &mut DispatchOutcome,
+    ctx: &Ctx<'_>,
+    name: &str,
+    explicit_device_uri: Option<String>,
+    ppd_name: Option<String>,
+    prepared_ppd: PreparedPpd,
+) {
     let mut registry = ctx.reg_write();
-    if let Some(existing) = registry.printers.get(&name) {
+    if let Some(existing) = registry.printers.get(name) {
         if existing.is_class() {
             send_status(
                 &mut outcome.response,
@@ -392,12 +604,19 @@ pub fn add_modify_printer(
             return;
         }
     }
-    let exists = registry.printers.contains_key(&name);
-    let mut p = if let Some(existing) = registry.printers.get(&name) {
+    let exists = registry.printers.contains_key(name);
+    let mut p = if let Some(existing) = registry.printers.get(name) {
         existing.clone()
     } else {
         let initial_uri = explicit_device_uri.clone().unwrap_or_default();
-        let mut created = Printer::new(name.clone(), initial_uri);
+        let Ok(mut created) = Printer::try_new(name.to_string(), initial_uri) else {
+            send_status(
+                &mut outcome.response,
+                status::ERROR_INTERNAL,
+                "Failed to initialize printer state.",
+            );
+            return;
+        };
         created.shared = ctx.default_shared;
         created.state = pstate::IDLE;
         created.accepting = true;
@@ -407,7 +626,7 @@ pub fn add_modify_printer(
     if let Some(uri) = explicit_device_uri {
         p.set_device_uri(uri);
     }
-    if let Err((code, msg)) = apply_common_dest_attrs(&mut p, req) {
+    if let Err((code, msg)) = apply_common_dest_attrs(&mut p, req, ctx) {
         send_status(&mut outcome.response, code, msg);
         return;
     }
@@ -417,8 +636,21 @@ pub fn add_modify_printer(
         p.options.push(("ppd-name".into(), ppd));
     }
 
+    // Write/patch PPD only after collision & attribute checks under `reg_write()`.
+    if let Err((code, msg)) = commit_prepared_ppd(ctx, name, prepared_ppd) {
+        send_status(&mut outcome.response, code, msg);
+        return;
+    }
+
     let shared = p.shared;
-    registry.add(p.clone());
+    if let Err(e) = registry.try_add(p.clone()) {
+        send_status(
+            &mut outcome.response,
+            status::ERROR_INTERNAL,
+            format!("Failed to register printer: {e}"),
+        );
+        return;
+    }
     drop(registry);
 
     ctx.save_printers();
@@ -428,7 +660,7 @@ pub fn add_modify_printer(
         } else {
             events::Event::PrinterAdded
         },
-        Some(&name),
+        Some(name),
         None,
         format!(
             "Printer {name} {}.",
@@ -437,20 +669,101 @@ pub fn add_modify_printer(
     );
     ctx.audit(
         "CUPS-Add-Modify-Printer",
-        Some(&name),
+        Some(name),
         "allowed",
         if exists { "modified" } else { "added" },
     );
     if shared {
         ctx.dnssd_publish(&p);
     } else {
-        ctx.dnssd_unpublish(&name);
+        ctx.dnssd_unpublish(name);
     }
     outcome.response.code = status::OK;
 }
 
-/// `CUPS-Create-Local-Printer` (0x4028).
-pub fn create_local_printer(req: &IppMessage, outcome: &mut DispatchOutcome, ctx: &Ctx<'_>) {
+/// Sync `CUPS-Add-Modify-Printer` (0x4003).
+pub fn add_modify_printer(
+    req: &IppMessage,
+    outcome: &mut DispatchOutcome,
+    ctx: &Ctx<'_>,
+    uri_attr: Option<&Attribute>,
+    doc: DocumentInput<'_>,
+) {
+    let Some(prep) = prevalidate_add_modify_printer(req, outcome, ctx, uri_attr, doc) else {
+        return;
+    };
+    let prepared_ppd = match prep.ppd_stage {
+        PpdPrepStage::Ready(p) => p,
+        PpdPrepStage::FetchDriverd { ppd_name, patches } => {
+            let fetched = fetch_ppd_sync(ctx, &ppd_name);
+            match finish_fetched_ppd(&ppd_name, fetched, patches) {
+                Ok(p) => p,
+                Err((code, msg)) => {
+                    send_status(&mut outcome.response, code, msg);
+                    return;
+                }
+            }
+        }
+    };
+    commit_add_modify_printer(
+        req,
+        outcome,
+        ctx,
+        &prep.name,
+        prep.explicit_device_uri,
+        prep.ppd_name,
+        prepared_ppd,
+    );
+}
+
+/// Async `CUPS-Add-Modify-Printer` (0x4003) — runs `cups-driverd cat` without
+/// blocking Tokio worker threads (`BUG-69`).
+pub async fn add_modify_printer_async(
+    req: &IppMessage,
+    outcome: &mut DispatchOutcome,
+    ctx: &Ctx<'_>,
+    uri_attr: Option<&Attribute>,
+    doc: DocumentInput<'_>,
+) {
+    let Some(prep) = prevalidate_add_modify_printer(req, outcome, ctx, uri_attr, doc) else {
+        return;
+    };
+    let prepared_ppd = match prep.ppd_stage {
+        PpdPrepStage::Ready(p) => p,
+        PpdPrepStage::FetchDriverd { ppd_name, patches } => {
+            let fetched = fetch_ppd_async(ctx, &ppd_name).await;
+            match finish_fetched_ppd(&ppd_name, fetched, patches) {
+                Ok(p) => p,
+                Err((code, msg)) => {
+                    send_status(&mut outcome.response, code, msg);
+                    return;
+                }
+            }
+        }
+    };
+    commit_add_modify_printer(
+        req,
+        outcome,
+        ctx,
+        &prep.name,
+        prep.explicit_device_uri,
+        prep.ppd_name,
+        prepared_ppd,
+    );
+}
+
+struct PreparedCreateLocalPrinter {
+    name: String,
+    printer: Printer,
+    ppd_stage: PpdPrepStage,
+}
+
+fn prevalidate_create_local_printer(
+    req: &IppMessage,
+    outcome: &mut DispatchOutcome,
+    ctx: &Ctx<'_>,
+    doc: DocumentInput<'_>,
+) -> Option<PreparedCreateLocalPrinter> {
     let pg = req.groups.iter().find(|g| g.tag == tags::PRINTER);
     let attr = |n: &str| -> Option<&Attribute> {
         pg.and_then(|g| g.find(n))
@@ -462,7 +775,7 @@ pub fn create_local_printer(req: &IppMessage, outcome: &mut DispatchOutcome, ctx
             status::ERROR_BAD_REQUEST,
             "Missing printer-name.",
         );
-        return;
+        return None;
     };
     if let Err(e) = printer::validate_printer_name(&name) {
         send_status(
@@ -470,7 +783,7 @@ pub fn create_local_printer(req: &IppMessage, outcome: &mut DispatchOutcome, ctx
             status::ERROR_BAD_REQUEST,
             format!("Bad printer-name: {e}"),
         );
-        return;
+        return None;
     }
 
     let policy = ctx.effective_policy_for_dest(Some(&name));
@@ -482,14 +795,14 @@ pub fn create_local_printer(req: &IppMessage, outcome: &mut DispatchOutcome, ctx
         None,
         Some(&name),
     ) {
-        return;
+        return None;
     }
 
     let explicit_device_uri = attr("device-uri").and_then(attr_text);
     if let Some(ref uri) = explicit_device_uri {
         if let Err((code, msg)) = validate_device_uri_for_ctx(uri, ctx) {
             send_status(&mut outcome.response, code, msg);
-            return;
+            return None;
         }
     }
 
@@ -497,21 +810,28 @@ pub fn create_local_printer(req: &IppMessage, outcome: &mut DispatchOutcome, ctx
     if let Some(ref pn) = ppd_name {
         if let Err(e) = validate_driverd_ppd_name(pn) {
             send_status(&mut outcome.response, status::ERROR_BAD_REQUEST, e);
-            return;
+            return None;
         }
     }
 
-    // Reject colliding existing printer or class BEFORE writing any PPD file.
+    // Reject colliding existing printer or class BEFORE fetching/writing PPD.
     if ctx.reg().printers.contains_key(&name) {
         send_status(
             &mut outcome.response,
             status::ERROR_NOT_POSSIBLE,
             "A printer or class with that name already exists.",
         );
-        return;
+        return None;
     }
 
-    let mut p = Printer::new(name.clone(), explicit_device_uri.unwrap_or_default());
+    let Ok(mut p) = Printer::try_new(name.clone(), explicit_device_uri.unwrap_or_default()) else {
+        send_status(
+            &mut outcome.response,
+            status::ERROR_INTERNAL,
+            "Failed to initialize printer state.",
+        );
+        return None;
+    };
     p.shared = ctx.default_shared;
     p.accepting = true;
     p.state = pstate::IDLE;
@@ -530,20 +850,37 @@ pub fn create_local_printer(req: &IppMessage, outcome: &mut DispatchOutcome, ctx
             p.make_model = Some(mk);
         }
     }
-    if let Err((code, msg)) = apply_common_dest_attrs(&mut p, req) {
+    if let Err((code, msg)) = apply_common_dest_attrs(&mut p, req, ctx) {
         send_status(&mut outcome.response, code, msg);
-        return;
+        return None;
     }
 
-    if let Err((code, msg)) = install_and_patch_ppd(req, ctx, &name, ppd_name.as_deref()) {
-        send_status(&mut outcome.response, code, msg);
-        return;
-    }
+    let ppd_stage = match prepare_ppd_stage(req, doc, ppd_name.as_deref()) {
+        Ok(stage) => stage,
+        Err((code, msg)) => {
+            send_status(&mut outcome.response, code, msg);
+            return None;
+        }
+    };
 
+    Some(PreparedCreateLocalPrinter {
+        name,
+        printer: p,
+        ppd_stage,
+    })
+}
+
+fn commit_create_local_printer(
+    outcome: &mut DispatchOutcome,
+    ctx: &Ctx<'_>,
+    name: &str,
+    p: Printer,
+    prepared_ppd: PreparedPpd,
+) {
     let saved_p = p.clone();
     {
         let mut registry = ctx.reg_write();
-        if registry.printers.contains_key(&name) {
+        if registry.printers.contains_key(name) {
             send_status(
                 &mut outcome.response,
                 status::ERROR_NOT_POSSIBLE,
@@ -551,16 +888,28 @@ pub fn create_local_printer(req: &IppMessage, outcome: &mut DispatchOutcome, ctx
             );
             return;
         }
-        registry.add(p);
+        // Commit PPD ONLY after re-checking name reservation under `reg_write()` (`BUG-69`).
+        if let Err((code, msg)) = commit_prepared_ppd(ctx, name, prepared_ppd) {
+            send_status(&mut outcome.response, code, msg);
+            return;
+        }
+        if let Err(e) = registry.try_add(p) {
+            send_status(
+                &mut outcome.response,
+                status::ERROR_INTERNAL,
+                format!("Failed to register printer: {e}"),
+            );
+            return;
+        }
     }
     ctx.save_printers();
     ctx.event(
         events::Event::PrinterAdded,
-        Some(&name),
+        Some(name),
         None,
         format!("Printer {name} added."),
     );
-    ctx.audit("CUPS-Create-Local-Printer", Some(&name), "allowed", "added");
+    ctx.audit("CUPS-Create-Local-Printer", Some(name), "allowed", "added");
     if saved_p.shared {
         ctx.dnssd_publish(&saved_p);
     }
@@ -595,6 +944,117 @@ pub fn create_local_printer(req: &IppMessage, outcome: &mut DispatchOutcome, ctx
     );
 }
 
+/// Sync `CUPS-Create-Local-Printer` (0x4028).
+pub fn create_local_printer(
+    req: &IppMessage,
+    outcome: &mut DispatchOutcome,
+    ctx: &Ctx<'_>,
+    doc: DocumentInput<'_>,
+) {
+    let Some(prep) = prevalidate_create_local_printer(req, outcome, ctx, doc) else {
+        return;
+    };
+    let prepared_ppd = match prep.ppd_stage {
+        PpdPrepStage::Ready(p) => p,
+        PpdPrepStage::FetchDriverd { ppd_name, patches } => {
+            let fetched = fetch_ppd_sync(ctx, &ppd_name);
+            match finish_fetched_ppd(&ppd_name, fetched, patches) {
+                Ok(p) => p,
+                Err((code, msg)) => {
+                    send_status(&mut outcome.response, code, msg);
+                    return;
+                }
+            }
+        }
+    };
+    commit_create_local_printer(outcome, ctx, &prep.name, prep.printer, prepared_ppd);
+}
+
+/// Async `CUPS-Create-Local-Printer` (0x4028) — runs `cups-driverd cat`
+/// without blocking Tokio worker threads (`BUG-69`).
+pub async fn create_local_printer_async(
+    req: &IppMessage,
+    outcome: &mut DispatchOutcome,
+    ctx: &Ctx<'_>,
+    doc: DocumentInput<'_>,
+) {
+    let Some(prep) = prevalidate_create_local_printer(req, outcome, ctx, doc) else {
+        return;
+    };
+    let prepared_ppd = match prep.ppd_stage {
+        PpdPrepStage::Ready(p) => p,
+        PpdPrepStage::FetchDriverd { ppd_name, patches } => {
+            let fetched = fetch_ppd_async(ctx, &ppd_name).await;
+            match finish_fetched_ppd(&ppd_name, fetched, patches) {
+                Ok(p) => p,
+                Err((code, msg)) => {
+                    send_status(&mut outcome.response, code, msg);
+                    return;
+                }
+            }
+        }
+    };
+    commit_create_local_printer(outcome, ctx, &prep.name, prep.printer, prepared_ppd);
+}
+
+/// Cancel all active (non-final) jobs targeting a deleted printer or class,
+/// emit `JobCompleted` BEFORE `notify_cancel_job` (`BUG-33`), and remove
+/// orphaned printer-scoped subscriptions (`BUG-69`).
+fn cleanup_deleted_dest_jobs_and_subs(ctx: &Ctx<'_>, name: &str, is_class: bool) {
+    let now = printer::now();
+    let mut canceled = Vec::new();
+    {
+        let mut jobs = ctx.jobs_write();
+        for j in jobs.by_id.values_mut() {
+            if j.dest == name && !j.state.is_final() {
+                j.state = JobState::Canceled;
+                j.reasons = vec!["job-canceled-by-operator".into()];
+                j.completed_at = Some(now);
+                if let Err(e) = j.save(&ctx.request_root) {
+                    ctx.report_persist_error(&format!("c{:05}", j.id), &e);
+                }
+                canceled.push((j.id, j.title.clone()));
+            }
+        }
+    }
+    let kind = if is_class { "Class" } else { "Printer" };
+    for (jid, jname) in canceled {
+        ctx.event_with_state(
+            events::Event::JobCompleted,
+            Some(name),
+            Some(jid),
+            Some(JobState::Canceled as i32),
+            Some(jname),
+            format!("Job {jid} canceled because {kind} {name} was deleted."),
+        );
+        ctx.notify_cancel_job(jid);
+    }
+
+    ctx.event(
+        events::Event::PrinterDeleted,
+        Some(name),
+        None,
+        format!("{kind} {name} deleted."),
+    );
+
+    let removed_subs = {
+        let mut subs = ctx.subs_write();
+        let ids: Vec<i32> = subs
+            .list(Some(name), None)
+            .into_iter()
+            .filter(|s| s.job_id.is_none())
+            .map(|s| s.id)
+            .collect();
+        for sid in &ids {
+            subs.remove(*sid);
+        }
+        !ids.is_empty()
+    };
+    if removed_subs {
+        ctx.save_subscriptions();
+    }
+}
+
 /// `CUPS-Delete-Printer` (0x4004).
 pub fn delete_printer(
     _req: &IppMessage,
@@ -622,12 +1082,7 @@ pub fn delete_printer(
     let _ = std::fs::remove_file(ctx.server_root.join("ppd").join(format!("{name}.ppd")));
     ctx.save_all_destinations();
     ctx.dnssd_unpublish(&name);
-    ctx.event(
-        events::Event::PrinterDeleted,
-        Some(&name),
-        None,
-        format!("Printer {name} deleted."),
-    );
+    cleanup_deleted_dest_jobs_and_subs(ctx, &name, false);
     ctx.audit("CUPS-Delete-Printer", Some(&name), "allowed", "deleted");
     outcome.response.code = status::OK;
 }
@@ -670,7 +1125,14 @@ pub fn add_modify_class(
     let mut class = if let Some(existing) = registry.printers.get(&name) {
         existing.clone()
     } else {
-        let mut c = Printer::new_class(name.clone());
+        let Ok(mut c) = Printer::try_new_class(name.clone()) else {
+            send_status(
+                &mut outcome.response,
+                status::ERROR_INTERNAL,
+                "Failed to initialize class state.",
+            );
+            return;
+        };
         c.shared = ctx.default_shared;
         c.accepting = true;
         c.state = pstate::IDLE;
@@ -700,11 +1162,19 @@ pub fn add_modify_class(
                 );
                 return;
             }
-            if !registry.printers.contains_key(&m_name) {
+            let Some(member) = registry.printers.get(&m_name) else {
                 send_status(
                     &mut outcome.response,
                     status::ERROR_NOT_FOUND,
                     format!("Member printer \"{m_name}\" does not exist."),
+                );
+                return;
+            };
+            if member.is_class() {
+                send_status(
+                    &mut outcome.response,
+                    status::ERROR_NOT_POSSIBLE,
+                    "A class cannot contain another class.",
                 );
                 return;
             }
@@ -715,13 +1185,20 @@ pub fn add_modify_class(
         class.members = new_members;
     }
 
-    if let Err((code, msg)) = apply_common_dest_attrs(&mut class, req) {
+    if let Err((code, msg)) = apply_common_dest_attrs(&mut class, req, ctx) {
         send_status(&mut outcome.response, code, msg);
         return;
     }
 
     let shared = class.shared;
-    registry.add(class.clone());
+    if let Err(e) = registry.try_add(class.clone()) {
+        send_status(
+            &mut outcome.response,
+            status::ERROR_INTERNAL,
+            format!("Failed to register class: {e}"),
+        );
+        return;
+    }
     drop(registry);
 
     ctx.save_classes();
@@ -777,12 +1254,7 @@ pub fn delete_class(
 
     ctx.save_all_destinations();
     ctx.dnssd_unpublish(&name);
-    ctx.event(
-        events::Event::PrinterDeleted,
-        Some(&name),
-        None,
-        format!("Class {name} deleted."),
-    );
+    cleanup_deleted_dest_jobs_and_subs(ctx, &name, true);
     ctx.audit("CUPS-Delete-Class", Some(&name), "allowed", "deleted");
     outcome.response.code = status::OK;
 }
@@ -904,7 +1376,19 @@ pub fn set_accepting(
     };
     p.accepting = accepting;
     if accepting {
-        p.reasons.clear();
+        // Remove only rejection-related state reasons so unrelated reasons such
+        // as `hold-new-jobs`, `paused`, or hardware faults are preserved (`BUG-69`).
+        p.reasons.retain(|r| {
+            !matches!(
+                r.as_str(),
+                "none"
+                    | "rejecting-jobs"
+                    | "spool-area-full"
+                    | "moving-to-paused"
+                    | "shutdown"
+                    | "stopping"
+            ) && !r.starts_with("cups-reject")
+        });
     } else {
         if let Some(r) = req
             .find(tags::OPERATION, "printer-state-message")
@@ -913,14 +1397,14 @@ pub fn set_accepting(
             p.state_message = r;
         }
         if let Some(reasons) = req.find(tags::OPERATION, "printer-state-reasons") {
-            p.reasons = reasons
-                .values
-                .iter()
-                .filter_map(|v| match v {
-                    Value::Keyword(t) | Value::Text(t) => Some(t.to_string()),
-                    _ => None,
-                })
-                .collect();
+            for v in &reasons.values {
+                if let Value::Keyword(t) | Value::Text(t) = v {
+                    let s = t.as_str();
+                    if !s.is_empty() && s != "none" && !p.reasons.iter().any(|r| r == s.as_ref()) {
+                        p.reasons.push(s.into_owned());
+                    }
+                }
+            }
         }
     }
     let is_class = p.is_class();
@@ -1032,7 +1516,9 @@ pub fn release_held_new_jobs(
                 j.state = JobState::Pending;
                 j.hold_until = None;
                 j.reasons = vec!["none".into()];
-                let _ = j.save(&ctx.request_root);
+                if let Err(e) = j.save(&ctx.request_root) {
+                    ctx.report_persist_error(&format!("c{:05}", j.id), &e);
+                }
                 released_ids.push(j.id);
             }
         }
@@ -1071,7 +1557,8 @@ pub fn release_held_new_jobs(
     outcome.response.code = status::OK;
 }
 
-/// `Set-Printer-Attributes` (0x0013).
+/// `Set-Printer-Attributes` (0x0013) — RFC 3380 strictly restricted to
+/// `printer-settable-attributes-supported` (`BUG-32`).
 pub fn set_printer_attributes(
     req: &IppMessage,
     outcome: &mut DispatchOutcome,
@@ -1083,18 +1570,6 @@ pub fn set_printer_attributes(
         return;
     };
 
-    let pg = req.groups.iter().find(|g| g.tag == tags::PRINTER);
-    let explicit_device_uri = pg
-        .and_then(|g| g.find("device-uri"))
-        .or_else(|| req.find(tags::OPERATION, "device-uri"))
-        .and_then(attr_text);
-    if let Some(ref uri) = explicit_device_uri {
-        if let Err((code, msg)) = validate_device_uri_for_ctx(uri, ctx) {
-            send_status(&mut outcome.response, code, msg);
-            return;
-        }
-    }
-
     let mut registry = ctx.reg_write();
     let Some(existing) = registry.printers.get(&name) else {
         send_status(
@@ -1104,16 +1579,87 @@ pub fn set_printer_attributes(
         );
         return;
     };
-    // Mutate and validate a clone first so a later validation error never
-    // leaves partial mutations (`device-uri`, metadata) in the live registry (`PO-06`).
-    let mut candidate = existing.clone();
-    if let Some(uri) = explicit_device_uri {
-        candidate.set_device_uri(uri);
+
+    // Enforce RFC 3380 settable allowlist strictly (`BUG-32`): reject any
+    // non-settable attribute (e.g. `device-uri`, `printer-op-policy`,
+    // `printer-state`, `printer-is-shared`, ACLs) with
+    // `ERROR_ATTRIBUTES_NOT_SETTABLE` and `tags::NOTSETTABLE` in
+    // `tags::UNSUPPORTED_GROUP`.
+    let mut not_settable: Vec<String> = Vec::new();
+    for g in &req.groups {
+        if g.tag == tags::PRINTER {
+            for a in &g.attributes {
+                let aname = a.name.as_str();
+                if !PRINTER_SETTABLE_ATTRS.contains(&aname.as_ref()) {
+                    not_settable.push(aname.into_owned());
+                }
+            }
+        } else if g.tag == tags::OPERATION {
+            for a in &g.attributes {
+                let aname = a.name.as_str();
+                if !SET_PRINTER_OP_ATTRS.contains(&aname.as_ref())
+                    && !PRINTER_SETTABLE_ATTRS.contains(&aname.as_ref())
+                {
+                    not_settable.push(aname.into_owned());
+                }
+            }
+        }
     }
-    if let Err((code, msg)) = apply_common_dest_attrs(&mut candidate, req) {
-        send_status(&mut outcome.response, code, msg);
+    if !not_settable.is_empty() {
+        let ug = outcome.response.group_mut(tags::UNSUPPORTED_GROUP);
+        for attr_name in &not_settable {
+            ug.attributes.push(Attribute::new(
+                attr_name.as_str(),
+                tags::NOTSETTABLE,
+                vec![Value::NotSettable],
+            ));
+        }
+        send_status(
+            &mut outcome.response,
+            status::ERROR_ATTRIBUTES_NOT_SETTABLE,
+            format!("Attribute(s) not settable: {}.", not_settable.join(", ")),
+        );
         return;
     }
+
+    // Mutate and validate a clone first so a validation error never leaves
+    // partial mutations in the live registry.
+    let mut candidate = existing.clone();
+    for g in &req.groups {
+        if g.tag != tags::PRINTER && g.tag != tags::OPERATION {
+            continue;
+        }
+        for a in &g.attributes {
+            let aname = a.name.as_str();
+            if !PRINTER_SETTABLE_ATTRS.contains(&aname.as_ref()) {
+                continue;
+            }
+            let val_opt = if matches!(
+                a.values.first(),
+                Some(Value::NoValue | Value::Unknown | Value::DeleteAttr)
+            ) {
+                None
+            } else if let Some(v) = attr_text(a) {
+                Some(v)
+            } else {
+                send_status(
+                    &mut outcome.response,
+                    status::ERROR_ATTRIBUTES_OR_VALUES,
+                    format!("Bad value for \"{aname}\"."),
+                );
+                return;
+            };
+            match aname.as_ref() {
+                "printer-geo-location" => candidate.geo_location = val_opt,
+                "printer-info" => candidate.info = val_opt,
+                "printer-location" => candidate.location = val_opt,
+                "printer-organization" => candidate.organization = val_opt,
+                "printer-organizational-unit" => candidate.organizational_unit = val_opt,
+                _ => {}
+            }
+        }
+    }
+    candidate.config_time = printer::now();
     let is_class = candidate.is_class();
     let shared = candidate.shared;
     let saved_p = candidate.clone();
@@ -1182,26 +1728,97 @@ pub fn identify_printer(
 
 // ==================== Helpers: cups-deviced & cups-driverd ====================
 
-fn deviced_spec(ctx: &Ctx<'_>) -> HelperSpec {
-    let timeout_secs = ctx.helper_timeout.as_secs().clamp(1, 60);
-    HelperSpec {
+struct DeviceFilters {
+    limit: usize,
+    include_schemes: Vec<String>,
+    exclude_schemes: Vec<String>,
+}
+
+fn collect_scheme_list(req: &IppMessage, name: &str) -> Vec<String> {
+    let Some(attr) = req.find(tags::OPERATION, name) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for v in &attr.values {
+        if let Value::Keyword(t) | Value::Name(t) | Value::Text(t) | Value::UriScheme(t) = v {
+            for part in t.as_str().split(',') {
+                let s = part.trim();
+                if !s.is_empty() && !s.bytes().any(|b| b < 0x20 || b == 0x7f) {
+                    out.push(s.to_ascii_lowercase());
+                }
+            }
+        }
+    }
+    out
+}
+
+fn deviced_spec_and_filters(
+    req: &IppMessage,
+    ctx: &Ctx<'_>,
+) -> Result<(HelperSpec, DeviceFilters), (u16, String)> {
+    let limit = match int_attr(req, "limit") {
+        Some(v) if v < 0 => {
+            return Err((
+                status::ERROR_ATTRIBUTES_OR_VALUES,
+                format!("Bad limit {v}."),
+            ));
+        }
+        Some(v) => usize::try_from(v).unwrap_or(0),
+        None => 0,
+    };
+    let max_timeout_secs = ctx.helper_timeout.as_secs().clamp(1, 60);
+    let (timeout_arg, helper_timeout) = match int_attr(req, "timeout") {
+        Some(v) if v <= 0 => {
+            return Err((
+                status::ERROR_ATTRIBUTES_OR_VALUES,
+                format!("Bad timeout {v}."),
+            ));
+        }
+        Some(v) => {
+            let secs = u64::try_from(v).unwrap_or(1).clamp(1, max_timeout_secs);
+            (secs, Duration::from_secs(secs).min(ctx.helper_timeout))
+        }
+        None => (max_timeout_secs, ctx.helper_timeout),
+    };
+    let include_schemes = collect_scheme_list(req, "include-schemes");
+    let exclude_schemes = collect_scheme_list(req, "exclude-schemes");
+    // Only pass `limit` to `cups-deviced` when no scheme filtering is needed so
+    // the helper does not truncate matching entries before scheme filtering.
+    let helper_limit = if include_schemes.is_empty() && exclude_schemes.is_empty() {
+        limit
+    } else {
+        0
+    };
+    let spec = HelperSpec {
         program: ctx.server_bin.join("daemon").join("cups-deviced"),
         args: vec![
-            "0".into(),
-            "0".into(),
-            timeout_secs.to_string(),
+            req.request_id.to_string(),
+            helper_limit.to_string(),
+            timeout_arg.to_string(),
             ctx.server_bin
                 .join("backend")
                 .to_string_lossy()
                 .into_owned(),
         ],
         env: Vec::new(),
-        timeout: ctx.helper_timeout,
+        timeout: helper_timeout,
         max_stdout: MAX_HELPER_STDOUT,
-    }
+    };
+    Ok((
+        spec,
+        DeviceFilters {
+            limit,
+            include_schemes,
+            exclude_schemes,
+        },
+    ))
 }
 
-fn emit_devices_output(outcome: &mut DispatchOutcome, out: Option<HelperOutput>) {
+fn emit_devices_output(
+    outcome: &mut DispatchOutcome,
+    out: Option<HelperOutput>,
+    filters: &DeviceFilters,
+) {
     let Some(out) = out else {
         send_status(
             &mut outcome.response,
@@ -1210,12 +1827,40 @@ fn emit_devices_output(outcome: &mut DispatchOutcome, out: Option<HelperOutput>)
         );
         return;
     };
+    if !out.success {
+        send_status(
+            &mut outcome.response,
+            status::ERROR_INTERNAL,
+            "cups-deviced failed or timed out",
+        );
+        return;
+    }
     outcome.response.code = status::OK;
+    let mut emitted = 0usize;
     for line in String::from_utf8_lossy(&out.stdout).lines() {
         let mut it = line.splitn(3, ' ');
         let (Some(class_), Some(uri), body) = (it.next(), it.next(), it.next()) else {
             continue;
         };
+        let scheme = uri.split_once(':').map_or(uri, |(s, _)| s);
+        if !filters.include_schemes.is_empty()
+            && !filters
+                .include_schemes
+                .iter()
+                .any(|s| s.eq_ignore_ascii_case(scheme))
+        {
+            continue;
+        }
+        if filters
+            .exclude_schemes
+            .iter()
+            .any(|s| s.eq_ignore_ascii_case(scheme))
+        {
+            continue;
+        }
+        if filters.limit > 0 && emitted >= filters.limit {
+            break;
+        }
         let q = quoted_fields(body.unwrap_or(""));
         let (mm, info, devid) = (
             q.first().cloned().unwrap_or_default(),
@@ -1248,30 +1893,74 @@ fn emit_devices_output(outcome: &mut DispatchOutcome, out: Option<HelperOutput>)
             tags::TEXT,
             vec![Value::Text(devid.into())],
         ));
+        emitted += 1;
     }
 }
 
 /// Sync `CUPS-Get-Devices` (0x400b) with authorization enforcement.
-pub fn get_devices_sync(_req: &IppMessage, outcome: &mut DispatchOutcome, ctx: &Ctx<'_>) {
+pub fn get_devices_sync(req: &IppMessage, outcome: &mut DispatchOutcome, ctx: &Ctx<'_>) {
     let policy = ctx.effective_policy_for_dest(None);
     if !authorize_op(ctx, outcome, &policy, op::CUPS_GET_DEVICES, None, None) {
         return;
     }
-    let out = run_helper_sync(&deviced_spec(ctx));
-    emit_devices_output(outcome, out);
+    let (spec, filters) = match deviced_spec_and_filters(req, ctx) {
+        Ok(v) => v,
+        Err((code, msg)) => {
+            send_status(&mut outcome.response, code, msg);
+            return;
+        }
+    };
+    let out = run_helper_sync(&spec);
+    emit_devices_output(outcome, out, &filters);
 }
 
 /// Async `CUPS-Get-Devices` (0x400b) — never blocks Tokio workers.
-pub async fn get_devices_async(_req: &IppMessage, outcome: &mut DispatchOutcome, ctx: &Ctx<'_>) {
+pub async fn get_devices_async(req: &IppMessage, outcome: &mut DispatchOutcome, ctx: &Ctx<'_>) {
     let policy = ctx.effective_policy_for_dest(None);
     if !authorize_op(ctx, outcome, &policy, op::CUPS_GET_DEVICES, None, None) {
         return;
     }
-    let out = run_helper_async(deviced_spec(ctx)).await;
-    emit_devices_output(outcome, out);
+    let (spec, filters) = match deviced_spec_and_filters(req, ctx) {
+        Ok(v) => v,
+        Err((code, msg)) => {
+            send_status(&mut outcome.response, code, msg);
+            return;
+        }
+    };
+    let out = run_helper_async(spec).await;
+    emit_devices_output(outcome, out, &filters);
 }
 
-fn driverd_list_spec(req: &IppMessage, ctx: &Ctx<'_>) -> HelperSpec {
+/// Percent-encode a `cups-driverd list` filter value so whitespace, `=`, `%`,
+/// and special characters cannot inject extra `key=value` filter tokens (`BUG-109`).
+fn percent_encode_driverd_filter_value(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        let safe = b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'-' | b'_' | b'.' | b'~' | b',' | b':' | b';' | b'/' | b'(' | b')'
+            );
+        if safe {
+            out.push(char::from(b));
+        } else {
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
+}
+
+fn driverd_list_spec(req: &IppMessage, ctx: &Ctx<'_>) -> Result<HelperSpec, (u16, String)> {
+    let limit = match int_attr(req, "limit") {
+        Some(v) if v < 0 => {
+            return Err((
+                status::ERROR_ATTRIBUTES_OR_VALUES,
+                format!("Bad limit {v}."),
+            ));
+        }
+        Some(v) => v.to_string(),
+        None => "0".into(),
+    };
     let mut opts = String::new();
     for name in [
         "ppd-device-id",
@@ -1284,20 +1973,43 @@ fn driverd_list_spec(req: &IppMessage, ctx: &Ctx<'_>) -> HelperSpec {
         "include-schemes",
         "exclude-schemes",
     ] {
-        if let Some(v) = req.find(tags::OPERATION, name).and_then(attr_text) {
-            if !v.bytes().any(|b| b < 0x20 || b == 0x7f) {
-                let _ = write!(opts, "{name}={v} ");
-            }
+        let Some(attr) = req.find(tags::OPERATION, name) else {
+            continue;
+        };
+        let vals: Vec<String> = attr
+            .values
+            .iter()
+            .filter_map(|v| match v {
+                Value::Text(t)
+                | Value::Name(t)
+                | Value::Keyword(t)
+                | Value::NaturalLanguage(t)
+                | Value::UriScheme(t) => Some(t.as_str().into_owned()),
+                Value::TextWithLanguage { text, .. } | Value::NameWithLanguage { text, .. } => {
+                    Some(text.as_str().into_owned())
+                }
+                _ => None,
+            })
+            .filter(|v| !v.is_empty() && !v.bytes().any(|b| b < 0x20 || b == 0x7f))
+            .collect();
+        if vals.is_empty() {
+            continue;
         }
+        let joined = if matches!(name, "include-schemes" | "exclude-schemes") {
+            vals.join(",")
+        } else {
+            vals[0].clone()
+        };
+        let encoded = percent_encode_driverd_filter_value(&joined);
+        let _ = write!(opts, "{name}={encoded} ");
     }
-    let limit = int_attr(req, "limit").unwrap_or(0).max(0).to_string();
-    HelperSpec {
+    Ok(HelperSpec {
         program: ctx.server_bin.join("daemon").join("cups-driverd"),
         args: vec!["list".into(), "0".into(), limit, opts.trim().into()],
         env: ctx.driverd_env(),
         timeout: ctx.helper_timeout,
         max_stdout: MAX_HELPER_STDOUT,
-    }
+    })
 }
 
 fn emit_ppds_output(outcome: &mut DispatchOutcome, out: Option<HelperOutput>) {
@@ -1309,6 +2021,14 @@ fn emit_ppds_output(outcome: &mut DispatchOutcome, out: Option<HelperOutput>) {
         );
         return;
     };
+    if !out.success {
+        send_status(
+            &mut outcome.response,
+            status::ERROR_INTERNAL,
+            "cups-driverd failed or timed out",
+        );
+        return;
+    }
     outcome.response.code = status::OK;
     for line in String::from_utf8_lossy(&out.stdout).lines() {
         let Some(body) = line.strip_prefix("ppd ") else {
@@ -1365,7 +2085,14 @@ pub fn get_ppds_sync(req: &IppMessage, outcome: &mut DispatchOutcome, ctx: &Ctx<
     if !authorize_op(ctx, outcome, &policy, op::CUPS_GET_PPDS, None, None) {
         return;
     }
-    let out = run_helper_sync(&driverd_list_spec(req, ctx));
+    let spec = match driverd_list_spec(req, ctx) {
+        Ok(s) => s,
+        Err((code, msg)) => {
+            send_status(&mut outcome.response, code, msg);
+            return;
+        }
+    };
+    let out = run_helper_sync(&spec);
     emit_ppds_output(outcome, out);
 }
 
@@ -1375,7 +2102,14 @@ pub async fn get_ppds_async(req: &IppMessage, outcome: &mut DispatchOutcome, ctx
     if !authorize_op(ctx, outcome, &policy, op::CUPS_GET_PPDS, None, None) {
         return;
     }
-    let out = run_helper_async(driverd_list_spec(req, ctx)).await;
+    let spec = match driverd_list_spec(req, ctx) {
+        Ok(s) => s,
+        Err((code, msg)) => {
+            send_status(&mut outcome.response, code, msg);
+            return;
+        }
+    };
+    let out = run_helper_async(spec).await;
     emit_ppds_output(outcome, out);
 }
 
@@ -1411,7 +2145,10 @@ fn resolve_get_ppd(
                             .join(format!("{}.ppd", p.name))
                             .is_file()
                         {
-                            return format!("file:{}", p.name);
+                            // Include explicit `.ppd` suffix so queue names
+                            // ending in `.ppd` (e.g. `my.ppd`) resolve to
+                            // `my.ppd.ppd` (`BUG-71`).
+                            return format!("file:{}.ppd", p.name);
                         }
                         p.options
                             .iter()
@@ -1498,6 +2235,12 @@ fn driverd_cat_spec(ctx: &Ctx<'_>, name: &str) -> HelperSpec {
 fn fetch_ppd_sync(ctx: &Ctx<'_>, name: &str) -> Option<Vec<u8>> {
     validate_driverd_ppd_name(name).ok()?;
     let out = run_helper_sync(&driverd_cat_spec(ctx, name))?;
+    out.success.then_some(out.stdout)
+}
+
+async fn fetch_ppd_async(ctx: &Ctx<'_>, name: &str) -> Option<Vec<u8>> {
+    validate_driverd_ppd_name(name).ok()?;
+    let out = run_helper_async(driverd_cat_spec(ctx, name)).await?;
     out.success.then_some(out.stdout)
 }
 

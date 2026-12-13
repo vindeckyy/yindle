@@ -9,6 +9,79 @@ use printer::{Printer, ValidationError};
 use crate::common::send_status;
 use crate::ctx::{Ctx, DispatchOutcome};
 
+/// Return `true` if `op_id` is an administrative IPP operation that must
+/// target `/admin` or `/admin/` (`CRYPTO-03`).
+///
+/// Exported so `bins/cupsd/src/server.rs` can enforce `<Location /admin>`
+/// host ACLs, `Encryption Required`, and `AuthType` before dispatching into
+/// `ops::dispatch_async`.
+#[must_use]
+pub const fn is_admin_operation(op_id: u16) -> bool {
+    matches!(
+        op_id,
+        op::CUPS_ADD_MODIFY_PRINTER
+            | op::CUPS_DELETE_PRINTER
+            | op::CUPS_ADD_MODIFY_CLASS
+            | op::CUPS_DELETE_CLASS
+            | op::CUPS_SET_DEFAULT
+            | op::CUPS_CREATE_LOCAL_PRINTER
+            | op::CUPS_GET_DEVICES
+            | op::SET_PRINTER_ATTRIBUTES
+            | op::PAUSE_PRINTER
+            | op::RESUME_PRINTER
+            | op::ENABLE_PRINTER
+            | op::DISABLE_PRINTER
+            | op::PAUSE_PRINTER_AFTER_CURRENT_JOB
+            | op::HOLD_NEW_JOBS
+            | op::RELEASE_HELD_NEW_JOBS
+            | op::DEACTIVATE_PRINTER
+            | op::ACTIVATE_PRINTER
+            | op::RESTART_PRINTER
+            | op::SHUTDOWN_PRINTER
+            | op::STARTUP_PRINTER
+            | op::CUPS_ACCEPT_JOBS
+            | op::CUPS_REJECT_JOBS
+            | op::CANCEL_JOBS
+            | op::PURGE_JOBS
+    )
+}
+
+/// Return `true` if `raw_path` canonicalizes strictly to `/admin` or `/admin/`
+/// (`CRYPTO-03`).
+///
+/// Rejects control characters, backslashes, percent-encoded dot/slash tricks,
+/// `..` escapes above root, and non-`/admin` endpoints such as `/` or
+/// `/printers/<name>`.
+#[must_use]
+pub fn is_admin_request_path(raw_path: &str) -> bool {
+    let path_only = raw_path.split(['?', '#']).next().unwrap_or("");
+    if !path_only.starts_with('/')
+        || path_only.contains('\\')
+        || path_only.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return false;
+    }
+    let mut segs: Vec<&str> = Vec::new();
+    for seg in path_only.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            if segs.pop().is_none() {
+                return false;
+            }
+            continue;
+        }
+        // Reject percent-encoding in the admin path segment so `/%61dmin` or
+        // `/admin/%2e%2e/` can never smuggle past `<Location /admin>` checks.
+        if seg.contains('%') {
+            return false;
+        }
+        segs.push(seg);
+    }
+    segs.len() == 1 && segs[0] == "admin"
+}
+
 /// Default `JobPrivateValues` list when a policy specifies `default`.
 const DEFAULT_JOB_PRIVATE_VALUES: &[&str] = &[
     "job-name",
@@ -242,13 +315,18 @@ fn find_policy<'a>(ctx: &'a Ctx<'_>, policy_name: &str) -> Option<&'a Policy> {
         .or_else(|| ctx.policy_defs.iter().find(|p| p.name == "default"))
 }
 
-/// Evaluate a `JobPrivateAccess` or `SubscriptionPrivateAccess` token list.
+/// Evaluate a `JobPrivateAccess` or `SubscriptionPrivateAccess` token list
+/// (`CRYPTO-30`: case-insensitive `@OWNER`, `@SYSTEM`, and username matching).
 fn has_private_access(ctx: &Ctx<'_>, access_list: &[String], owner: &str) -> bool {
     let tokens: Vec<&str> = if access_list.is_empty() {
         vec!["@OWNER", "@SYSTEM"]
     } else {
         access_list.iter().map(String::as_str).collect()
     };
+    let is_owner = ctx
+        .username
+        .as_deref()
+        .is_some_and(|u| u.eq_ignore_ascii_case(owner));
 
     for tok in tokens {
         if tok.eq_ignore_ascii_case("all") {
@@ -258,19 +336,25 @@ fn has_private_access(ctx: &Ctx<'_>, access_list: &[String], owner: &str) -> boo
             continue;
         }
         if tok.eq_ignore_ascii_case("default") {
-            if ctx.username.as_deref() == Some(owner) || ctx.is_system_admin() {
+            if is_owner || ctx.is_system_admin() {
                 return true;
             }
             continue;
         }
-        if tok == "@OWNER" {
-            if ctx.username.as_deref() == Some(owner) {
+        if tok.eq_ignore_ascii_case("@OWNER") {
+            if is_owner {
                 return true;
             }
             continue;
         }
-        if tok == "@SYSTEM" {
+        if tok.eq_ignore_ascii_case("@SYSTEM") {
             if ctx.is_system_admin() {
+                return true;
+            }
+            continue;
+        }
+        if tok.eq_ignore_ascii_case("valid-user") {
+            if ctx.username.is_some() {
                 return true;
             }
             continue;
@@ -284,11 +368,42 @@ fn has_private_access(ctx: &Ctx<'_>, access_list: &[String], owner: &str) -> boo
             }
             continue;
         }
-        if ctx.username.as_deref() == Some(tok) {
+        if ctx
+            .username
+            .as_deref()
+            .is_some_and(|u| u.eq_ignore_ascii_case(tok))
+        {
             return true;
         }
     }
     false
+}
+
+/// Return `true` ONLY when `policy_name` explicitly exposes `job-name` to
+/// anonymous / system-wide observers such as the system D-Bus (`CRYPTO-18`,
+/// `CRYPTO-20`).
+///
+/// Fails closed (`false`) if `policy_name` (and fallback `"default"`) is
+/// missing, or if `JobPrivateValues` is omitted/empty (which defaults to
+/// `"default"` covering `"job-name"`).
+#[must_use]
+pub fn is_job_name_public(policies: &[Policy], policy_name: &str) -> bool {
+    let Some(pol) = policies
+        .iter()
+        .find(|p| p.name == policy_name)
+        .or_else(|| policies.iter().find(|p| p.name == "default"))
+    else {
+        return false;
+    };
+    if pol.job_access.iter().any(|t| t.eq_ignore_ascii_case("all")) {
+        return true;
+    }
+    !matches_private_value_list(
+        &pol.job_values,
+        "job-name",
+        DEFAULT_JOB_PRIVATE_VALUES,
+        CORE_PUBLIC_JOB_ATTRS,
+    )
 }
 
 /// True if `attr_name` should be redacted from a job response for this caller.
@@ -301,7 +416,12 @@ pub fn should_redact_job_attr(
 ) -> bool {
     let Some(pol) = find_policy(ctx, policy_name) else {
         // Fail closed on private attributes if policy missing.
-        if ctx.username.as_deref() == Some(job_owner) || ctx.is_system_admin() {
+        if ctx
+            .username
+            .as_deref()
+            .is_some_and(|u| u.eq_ignore_ascii_case(job_owner))
+            || ctx.is_system_admin()
+        {
             return false;
         }
         return DEFAULT_JOB_PRIVATE_VALUES
@@ -328,7 +448,12 @@ pub fn should_redact_sub_attr(
     attr_name: &str,
 ) -> bool {
     let Some(pol) = find_policy(ctx, policy_name) else {
-        if ctx.username.as_deref() == Some(sub_owner) || ctx.is_system_admin() {
+        if ctx
+            .username
+            .as_deref()
+            .is_some_and(|u| u.eq_ignore_ascii_case(sub_owner))
+            || ctx.is_system_admin()
+        {
             return false;
         }
         return DEFAULT_SUB_PRIVATE_VALUES
@@ -352,8 +477,10 @@ fn matches_private_value_list(
     defaults: &[&str],
     core_public: &[&str],
 ) -> bool {
+    // CRYPTO-20: Custom `<Policy>` blocks omitting `JobPrivateValues` or
+    // `SubscriptionPrivateValues` must fail closed like `"default"`, never open.
     if values.is_empty() {
-        return false;
+        return defaults.iter().any(|d| d.eq_ignore_ascii_case(attr_name));
     }
     for v in values {
         if v.eq_ignore_ascii_case("none") {
@@ -427,6 +554,12 @@ pub fn enforce_printer_user_allowed(
     printer: &Printer,
     op_code: u16,
 ) -> bool {
+    // BUG-63: `@SYSTEM` administrators (and unrestricted queues) bypass
+    // per-printer `AllowUser`/`DenyUser` BEFORE checking `DefaultAuthType None`.
+    if printer.users.is_empty() || ctx.is_system_admin() {
+        return true;
+    }
+
     let effective_default = authz::resolve_auth_type(AuthType::Default, ctx.default_auth_type);
     let allow_all = !printer.deny_users
         && printer
@@ -434,7 +567,7 @@ pub fn enforce_printer_user_allowed(
             .iter()
             .any(|u| u.eq_ignore_ascii_case("@ALL") || u.eq_ignore_ascii_case("all"));
 
-    if !printer.users.is_empty() && !allow_all && ctx.username.is_some() {
+    if !allow_all && ctx.username.is_some() {
         if matches!(effective_default, AuthType::Negotiate | AuthType::None) {
             send_status(
                 &mut outcome.response,
@@ -533,9 +666,466 @@ pub fn originating_user(req: &IppMessage, ctx: &Ctx<'_>) -> String {
         .unwrap_or_else(|| "anonymous".into())
 }
 
-/// Validate a `device-uri` against `printer::validate_device_uri` and `FileDevice`.
+/// Extract and normalize the filesystem path from a `file:` URI (`CRYPTO-37`).
+fn extract_file_device_path(uri: &str) -> Option<String> {
+    let (scheme, rest) = uri.split_once(':')?;
+    if !scheme.eq_ignore_ascii_case("file") {
+        return None;
+    }
+    let path_only = rest.split(['?', '#']).next().unwrap_or(rest);
+    let raw_path = if path_only.len() >= 11 && path_only[..11].eq_ignore_ascii_case("//localhost") {
+        &path_only[11..]
+    } else if let Some(after) = path_only.strip_prefix("//") {
+        after
+    } else {
+        path_only
+    };
+    if !raw_path.starts_with('/') {
+        return None;
+    }
+
+    // Percent-decode while rejecting NUL, control chars, or encoded path separators.
+    let bytes = raw_path.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(h), Some(l)) = (hi, lo) {
+                let Ok(b) = u8::try_from((h << 4) | l) else {
+                    return None;
+                };
+                if b < 0x20 || b == 0x7f || matches!(b, b'/' | b'\\') {
+                    return None;
+                }
+                decoded.push(b);
+                i += 3;
+                continue;
+            }
+            return None;
+        }
+        decoded.push(bytes[i]);
+        i += 1;
+    }
+    let text = String::from_utf8(decoded).ok()?;
+    // Collapse redundant slashes and reject traversal components after decoding.
+    let mut parts = Vec::new();
+    for seg in text.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            return None;
+        }
+        parts.push(seg);
+    }
+    Some(format!("/{}", parts.join("/")))
+}
+
+// ---------- Fail-closed linear-time ERE matcher for `FileDevice` (`CRYPTO-37`) ----------
+
+const FILE_REGEX_MAX_STATES: usize = 512;
+const FILE_REGEX_MAX_DEPTH: usize = 16;
+
+#[derive(Clone)]
+enum FdInst {
+    Char(char),
+    Any,
+    Class {
+        ranges: Vec<(char, char)>,
+        neg: bool,
+    },
+    Start,
+    End,
+    Jmp(usize),
+    Split(usize, usize),
+    Match,
+}
+
+enum FdAst {
+    Empty,
+    Char(char),
+    Any,
+    Class {
+        ranges: Vec<(char, char)>,
+        neg: bool,
+    },
+    Start,
+    End,
+    Seq(Vec<FdAst>),
+    Alt(Vec<FdAst>),
+    Star(Box<FdAst>),
+    Plus(Box<FdAst>),
+    Quest(Box<FdAst>),
+}
+
+struct FdRegexParser<'a> {
+    chars: &'a [char],
+    pos: usize,
+    nodes: usize,
+}
+
+impl FdRegexParser<'_> {
+    fn bump_node(&mut self) -> Option<()> {
+        self.nodes = self.nodes.checked_add(1)?;
+        (self.nodes <= FILE_REGEX_MAX_STATES).then_some(())
+    }
+
+    fn parse_alt(&mut self, depth: usize) -> Option<FdAst> {
+        if depth > FILE_REGEX_MAX_DEPTH {
+            return None;
+        }
+        let mut branches = vec![self.parse_seq(depth)?];
+        while self.chars.get(self.pos) == Some(&'|') {
+            self.pos += 1;
+            branches.push(self.parse_seq(depth)?);
+        }
+        if branches.len() == 1 {
+            branches.pop()
+        } else {
+            self.bump_node()?;
+            Some(FdAst::Alt(branches))
+        }
+    }
+
+    fn parse_seq(&mut self, depth: usize) -> Option<FdAst> {
+        let mut items = Vec::new();
+        while let Some(&c) = self.chars.get(self.pos) {
+            if c == ')' || c == '|' {
+                break;
+            }
+            let atom = self.parse_atom(depth)?;
+            let quantified = match self.chars.get(self.pos) {
+                Some('*') => {
+                    self.pos += 1;
+                    self.bump_node()?;
+                    FdAst::Star(Box::new(atom))
+                }
+                Some('+') => {
+                    self.pos += 1;
+                    self.bump_node()?;
+                    FdAst::Plus(Box::new(atom))
+                }
+                Some('?') => {
+                    self.pos += 1;
+                    self.bump_node()?;
+                    FdAst::Quest(Box::new(atom))
+                }
+                _ => atom,
+            };
+            // Reject stacked quantifiers or unsupported `{m,n}` intervals fail-closed.
+            if matches!(self.chars.get(self.pos), Some('*' | '+' | '?' | '{' | '}')) {
+                return None;
+            }
+            items.push(quantified);
+        }
+        match items.len() {
+            0 => Some(FdAst::Empty),
+            1 => items.pop(),
+            _ => {
+                self.bump_node()?;
+                Some(FdAst::Seq(items))
+            }
+        }
+    }
+
+    fn parse_atom(&mut self, depth: usize) -> Option<FdAst> {
+        let c = *self.chars.get(self.pos)?;
+        match c {
+            '^' => {
+                self.pos += 1;
+                self.bump_node()?;
+                Some(FdAst::Start)
+            }
+            '$' => {
+                self.pos += 1;
+                self.bump_node()?;
+                Some(FdAst::End)
+            }
+            '.' => {
+                self.pos += 1;
+                self.bump_node()?;
+                Some(FdAst::Any)
+            }
+            '(' => {
+                self.pos += 1;
+                let inner = self.parse_alt(depth + 1)?;
+                if self.chars.get(self.pos) != Some(&')') {
+                    return None;
+                }
+                self.pos += 1;
+                Some(inner)
+            }
+            '[' => {
+                self.pos += 1;
+                self.parse_class()
+            }
+            '\\' => {
+                self.pos += 1;
+                let esc = *self.chars.get(self.pos)?;
+                self.pos += 1;
+                self.bump_node()?;
+                Some(FdAst::Char(esc))
+            }
+            '*' | '+' | '?' | '{' | '}' | ')' | '|' => None,
+            lit => {
+                self.pos += 1;
+                self.bump_node()?;
+                Some(FdAst::Char(lit))
+            }
+        }
+    }
+
+    fn parse_class(&mut self) -> Option<FdAst> {
+        let neg = self.chars.get(self.pos) == Some(&'^');
+        if neg {
+            self.pos += 1;
+        }
+        let mut ranges = Vec::new();
+        while let Some(&c) = self.chars.get(self.pos) {
+            if c == ']' && !ranges.is_empty() {
+                self.pos += 1;
+                self.bump_node()?;
+                return Some(FdAst::Class { ranges, neg });
+            }
+            let lo = if c == '\\' {
+                self.pos += 1;
+                let esc = *self.chars.get(self.pos)?;
+                self.pos += 1;
+                esc
+            } else {
+                self.pos += 1;
+                c
+            };
+            if self.chars.get(self.pos) == Some(&'-')
+                && self.chars.get(self.pos + 1).is_some_and(|&n| n != ']')
+            {
+                self.pos += 1;
+                let hi = if self.chars.get(self.pos) == Some(&'\\') {
+                    self.pos += 1;
+                    let esc = *self.chars.get(self.pos)?;
+                    self.pos += 1;
+                    esc
+                } else {
+                    let ch = *self.chars.get(self.pos)?;
+                    self.pos += 1;
+                    ch
+                };
+                if lo > hi {
+                    return None;
+                }
+                ranges.push((lo, hi));
+            } else {
+                ranges.push((lo, lo));
+            }
+        }
+        None
+    }
+}
+
+fn compile_fd_ast(ast: &FdAst, prog: &mut Vec<FdInst>) -> Option<()> {
+    if prog.len() >= FILE_REGEX_MAX_STATES {
+        return None;
+    }
+    match ast {
+        FdAst::Empty => {}
+        FdAst::Char(c) => prog.push(FdInst::Char(*c)),
+        FdAst::Any => prog.push(FdInst::Any),
+        FdAst::Class { ranges, neg } => prog.push(FdInst::Class {
+            ranges: ranges.clone(),
+            neg: *neg,
+        }),
+        FdAst::Start => prog.push(FdInst::Start),
+        FdAst::End => prog.push(FdInst::End),
+        FdAst::Seq(items) => {
+            for item in items {
+                compile_fd_ast(item, prog)?;
+            }
+        }
+        FdAst::Alt(branches) => {
+            let mut jmps = Vec::with_capacity(branches.len());
+            for (idx, br) in branches.iter().enumerate() {
+                if idx + 1 < branches.len() {
+                    let split_pos = prog.len();
+                    prog.push(FdInst::Split(split_pos + 1, 0));
+                    compile_fd_ast(br, prog)?;
+                    let jmp_pos = prog.len();
+                    prog.push(FdInst::Jmp(0));
+                    jmps.push(jmp_pos);
+                    let next_br = prog.len();
+                    prog[split_pos] = FdInst::Split(split_pos + 1, next_br);
+                } else {
+                    compile_fd_ast(br, prog)?;
+                }
+            }
+            let end_pos = prog.len();
+            for j in jmps {
+                prog[j] = FdInst::Jmp(end_pos);
+            }
+        }
+        FdAst::Star(inner) => {
+            let split_pos = prog.len();
+            prog.push(FdInst::Split(split_pos + 1, 0));
+            compile_fd_ast(inner, prog)?;
+            prog.push(FdInst::Jmp(split_pos));
+            let after = prog.len();
+            prog[split_pos] = FdInst::Split(split_pos + 1, after);
+        }
+        FdAst::Plus(inner) => {
+            let start = prog.len();
+            compile_fd_ast(inner, prog)?;
+            let split_pos = prog.len();
+            prog.push(FdInst::Split(start, split_pos + 1));
+        }
+        FdAst::Quest(inner) => {
+            let split_pos = prog.len();
+            prog.push(FdInst::Split(split_pos + 1, 0));
+            compile_fd_ast(inner, prog)?;
+            let after = prog.len();
+            prog[split_pos] = FdInst::Split(split_pos + 1, after);
+        }
+    }
+    (prog.len() <= FILE_REGEX_MAX_STATES).then_some(())
+}
+
+/// Fail-closed linear-time Thompson NFA regex matcher for `FileDevice` rules
+/// (`CRYPTO-37`). Returns `false` on any malformed or over-complex pattern.
+fn file_device_regex_matches(pattern: &str, text: &str) -> bool {
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut parser = FdRegexParser {
+        chars: &chars,
+        pos: 0,
+        nodes: 0,
+    };
+    let Some(ast) = parser.parse_alt(0) else {
+        return false;
+    };
+    if parser.pos != chars.len() {
+        return false;
+    }
+    let mut prog = vec![FdInst::Split(3, 1), FdInst::Any, FdInst::Jmp(0)];
+    if compile_fd_ast(&ast, &mut prog).is_none() {
+        return false;
+    }
+    prog.push(FdInst::Match);
+
+    let input: Vec<char> = text.chars().collect();
+    let n = prog.len();
+    let mut cur = vec![false; n];
+    let mut next = vec![false; n];
+    let mut stack = Vec::with_capacity(n);
+
+    let add_eps = |start: usize, pos: usize, states: &mut [bool], stack: &mut Vec<usize>| {
+        if !states[start] {
+            states[start] = true;
+            stack.push(start);
+        }
+        while let Some(pc) = stack.pop() {
+            match prog[pc] {
+                FdInst::Jmp(t) => {
+                    if !states[t] {
+                        states[t] = true;
+                        stack.push(t);
+                    }
+                }
+                FdInst::Split(a, b) => {
+                    if !states[a] {
+                        states[a] = true;
+                        stack.push(a);
+                    }
+                    if !states[b] {
+                        states[b] = true;
+                        stack.push(b);
+                    }
+                }
+                FdInst::Start if pos == 0 && !states[pc + 1] => {
+                    states[pc + 1] = true;
+                    stack.push(pc + 1);
+                }
+                FdInst::End if pos == input.len() && !states[pc + 1] => {
+                    states[pc + 1] = true;
+                    stack.push(pc + 1);
+                }
+                _ => {}
+            }
+        }
+    };
+
+    add_eps(0, 0, &mut cur, &mut stack);
+    for (idx, &ch) in input.iter().enumerate() {
+        if cur[n - 1] {
+            return true;
+        }
+        next.fill(false);
+        for (pc, &active) in cur.iter().enumerate() {
+            if !active {
+                continue;
+            }
+            let matched = match &prog[pc] {
+                FdInst::Char(c) => *c == ch,
+                FdInst::Any => true,
+                FdInst::Class { ranges, neg } => {
+                    let hit = ranges.iter().any(|&(lo, hi)| ch >= lo && ch <= hi);
+                    if *neg {
+                        !hit
+                    } else {
+                        hit
+                    }
+                }
+                _ => false,
+            };
+            if matched {
+                add_eps(pc + 1, idx + 1, &mut next, &mut stack);
+            }
+        }
+        std::mem::swap(&mut cur, &mut next);
+    }
+    cur[n - 1]
+}
+
+/// Evaluate whether `ctx.file_device` allows a validated `file:` URI (`CRYPTO-37`).
+fn file_device_pattern_allows(raw_policy: &str, uri: &str) -> bool {
+    let trimmed = raw_policy.trim();
+    if trimmed.is_empty()
+        || matches!(
+            trimmed.to_ascii_lowercase().as_str(),
+            "no" | "false" | "off" | "0"
+        )
+    {
+        return false;
+    }
+    let Some(path) = extract_file_device_path(uri) else {
+        return false;
+    };
+    if trimmed == ".*" {
+        return true;
+    }
+    let effective_pat = if matches!(
+        trimmed.to_ascii_lowercase().as_str(),
+        "yes" | "true" | "on" | "1"
+    ) {
+        "^/dev/tty[A-Za-z0-9._]+$"
+    } else if trimmed.starts_with('^') || trimmed.starts_with('/') {
+        trimmed
+    } else {
+        return false;
+    };
+    file_device_regex_matches(effective_pat, &path)
+}
+
+/// Validate a `device-uri` against `printer::validate_device_uri` and the
+/// configured `FileDevice` regex pattern (`CRYPTO-37`).
 pub fn validate_device_uri_for_ctx(uri: &str, ctx: &Ctx<'_>) -> Result<(), (u16, String)> {
-    let allow_file = ctx.file_device.is_some();
+    let file_policy = ctx.file_device.as_deref().filter(|s| {
+        let t = s.trim();
+        !t.is_empty()
+            && !matches!(
+                t.to_ascii_lowercase().as_str(),
+                "no" | "false" | "off" | "0"
+            )
+    });
+    let allow_file = file_policy.is_some();
     printer::validate_device_uri(uri, allow_file).map_err(|e| match e {
         ValidationError::FileDeviceDisallowed => (
             status::ERROR_NOT_POSSIBLE,
@@ -545,13 +1135,33 @@ pub fn validate_device_uri_for_ctx(uri: &str, ctx: &Ctx<'_>) -> Result<(), (u16,
             status::ERROR_BAD_REQUEST,
             format!("Bad device-uri: {other}"),
         ),
-    })
+    })?;
+    if uri
+        .split_once(':')
+        .is_some_and(|(s, _)| s.eq_ignore_ascii_case("file"))
+    {
+        let Some(pat) = file_policy else {
+            return Err((
+                status::ERROR_NOT_POSSIBLE,
+                "File device URIs have been disabled by FileDevice policy.".into(),
+            ));
+        };
+        if !file_device_pattern_allows(pat, uri) {
+            return Err((
+                status::ERROR_NOT_POSSIBLE,
+                "File device URI does not match configured FileDevice policy.".into(),
+            ));
+        }
+    }
+    Ok(())
 }
 
-/// Enforce `MaxJobs`, `MaxJobsPerPrinter`, `MaxJobsPerUser`, `MaxCopies`, and
-/// per-printer `job-quota-period` / `job-k-limit` / `job-page-limit`.
-pub fn check_job_limits_and_quotas(
+/// Lock-held implementation of job limits and quotas (`BUG-63` — called inside
+/// the same `ctx.jobs_write()` critical section as job insertion to prevent
+/// TOCTOU quota/limit races).
+pub(crate) fn check_job_limits_and_quotas_locked(
     ctx: &Ctx<'_>,
+    jobs: &job::Jobs,
     printer: &Printer,
     user: &str,
     incoming_bytes: u64,
@@ -564,7 +1174,6 @@ pub fn check_job_limits_and_quotas(
         ));
     }
 
-    let jobs = ctx.jobs_read();
     let mut total_active = 0i32;
     let mut printer_active = 0i32;
     let mut user_active = 0i32;
@@ -642,10 +1251,22 @@ pub fn check_job_limits_and_quotas(
     Ok(())
 }
 
-/// Enforce ONLY incremental `job-k-limit` for `Send-Document` / `Send-URI` on
-/// an already-created job so pages are not double-counted against `job-page-limit`.
-pub fn check_document_k_quota(
+/// Enforce `MaxJobs`, `MaxJobsPerPrinter`, `MaxJobsPerUser`, `MaxCopies`, and
+/// per-printer `job-quota-period` / `job-k-limit` / `job-page-limit`.
+pub fn check_job_limits_and_quotas(
     ctx: &Ctx<'_>,
+    printer: &Printer,
+    user: &str,
+    incoming_bytes: u64,
+    copies: i32,
+) -> Result<(), (u16, String)> {
+    let jobs = ctx.jobs_read();
+    check_job_limits_and_quotas_locked(ctx, &jobs, printer, user, incoming_bytes, copies)
+}
+
+/// Lock-held incremental `job-k-limit` check (`BUG-63`).
+pub(crate) fn check_document_k_quota_locked(
+    jobs: &job::Jobs,
     printer: &Printer,
     user: &str,
     incoming_bytes: u64,
@@ -653,7 +1274,6 @@ pub fn check_document_k_quota(
     if printer.k_limit <= 0 {
         return Ok(());
     }
-    let jobs = ctx.jobs_read();
     let now_s = printer::now();
     let window_start = if printer.quota_period > 0 {
         now_s.saturating_sub(i64::from(printer.quota_period))
@@ -677,6 +1297,143 @@ pub fn check_document_k_quota(
             status::ERROR_NOT_POSSIBLE,
             "Quota limit reached (job-k-limit exceeded).".into(),
         ));
+    }
+    Ok(())
+}
+
+/// Enforce incremental `job-page-limit` when `Set-Job-Attributes` increases
+/// `copies` on an existing job (`BUG-31`, `BUG-63`).
+pub(crate) fn check_job_page_limit_increase_locked(
+    jobs: &job::Jobs,
+    printer: &Printer,
+    user: &str,
+    extra_pages: u64,
+) -> Result<(), (u16, String)> {
+    if printer.page_limit <= 0 || extra_pages == 0 {
+        return Ok(());
+    }
+    let now_s = printer::now();
+    let window_start = if printer.quota_period > 0 {
+        now_s.saturating_sub(i64::from(printer.quota_period))
+    } else {
+        i64::MIN
+    };
+    let mut user_pages_used: u64 = 0;
+    for j in jobs.by_id.values() {
+        if j.dest == printer.name
+            && j.username.eq_ignore_ascii_case(user)
+            && j.created_at >= window_start
+        {
+            let pages = u64::try_from(j.copies.max(1)).unwrap_or(1);
+            user_pages_used = user_pages_used.saturating_add(pages);
+        }
+    }
+    let limit = u64::try_from(printer.page_limit).unwrap_or(u64::MAX);
+    if user_pages_used.saturating_add(extra_pages) > limit {
+        return Err((
+            status::ERROR_NOT_POSSIBLE,
+            "Quota limit reached (job-page-limit exceeded).".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Enforce destination `MaxJobsPerPrinter`, `job-k-limit`, and `job-page-limit`
+/// atomically under `jobs_write()` when moving one or more jobs to `target`
+/// (`BUG-66`, `BUG-63`).
+pub(crate) fn check_move_destination_quotas_locked(
+    ctx: &Ctx<'_>,
+    jobs: &job::Jobs,
+    target: &Printer,
+    moving_ids: &[i32],
+) -> Result<(), (u16, String)> {
+    let mut incoming_to_target: Vec<&job::Job> = Vec::new();
+    for &id in moving_ids {
+        if let Some(j) = jobs.by_id.get(&id) {
+            if j.dest != target.name {
+                incoming_to_target.push(j);
+            }
+        }
+    }
+    if incoming_to_target.is_empty() {
+        return Ok(());
+    }
+
+    let current_printer_active = jobs
+        .by_id
+        .values()
+        .filter(|j| !j.state.is_final() && j.dest == target.name)
+        .count();
+    let added_active = incoming_to_target
+        .iter()
+        .filter(|j| !j.state.is_final())
+        .count();
+    if ctx.max_jobs_per_printer > 0 {
+        let cap = usize::try_from(ctx.max_jobs_per_printer).unwrap_or(usize::MAX);
+        if current_printer_active.saturating_add(added_active) > cap {
+            return Err((
+                status::ERROR_TOO_MANY_JOBS,
+                format!("Too many jobs on printer \"{}\".", target.name),
+            ));
+        }
+    }
+
+    if target.k_limit <= 0 && target.page_limit <= 0 {
+        return Ok(());
+    }
+
+    let now_s = printer::now();
+    let window_start = if target.quota_period > 0 {
+        now_s.saturating_sub(i64::from(target.quota_period))
+    } else {
+        i64::MIN
+    };
+
+    // Group incoming jobs per case-folded username so moving multiple jobs by
+    // the same user is checked cumulatively against target's quotas.
+    let mut per_user_added: std::collections::BTreeMap<String, (u64, u64)> =
+        std::collections::BTreeMap::new();
+    for j in &incoming_to_target {
+        let key = j.username.to_ascii_lowercase();
+        let entry = per_user_added.entry(key).or_insert((0, 0));
+        let bytes: u64 = j.files.iter().map(|f| f.size).sum();
+        entry.0 = entry.0.saturating_add(bytes.div_ceil(1024));
+        let pages = u64::try_from(j.copies.max(1)).unwrap_or(1);
+        entry.1 = entry.1.saturating_add(pages);
+    }
+
+    for (user_lower, (inc_k, inc_pages)) in per_user_added {
+        let mut used_k: u64 = 0;
+        let mut used_pages: u64 = 0;
+        for j in jobs.by_id.values() {
+            if j.dest == target.name
+                && j.username.to_ascii_lowercase() == user_lower
+                && j.created_at >= window_start
+            {
+                let bytes: u64 = j.files.iter().map(|f| f.size).sum();
+                used_k = used_k.saturating_add(bytes.div_ceil(1024));
+                let pages = u64::try_from(j.copies.max(1)).unwrap_or(1);
+                used_pages = used_pages.saturating_add(pages);
+            }
+        }
+        if target.k_limit > 0 {
+            let limit = u64::try_from(target.k_limit).unwrap_or(u64::MAX);
+            if used_k.saturating_add(inc_k) > limit {
+                return Err((
+                    status::ERROR_NOT_POSSIBLE,
+                    "Quota limit reached (job-k-limit exceeded).".into(),
+                ));
+            }
+        }
+        if target.page_limit > 0 {
+            let limit = u64::try_from(target.page_limit).unwrap_or(u64::MAX);
+            if used_pages.saturating_add(inc_pages) > limit {
+                return Err((
+                    status::ERROR_NOT_POSSIBLE,
+                    "Quota limit reached (job-page-limit exceeded).".into(),
+                ));
+            }
+        }
     }
     Ok(())
 }
