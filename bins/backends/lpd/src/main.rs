@@ -650,9 +650,15 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let srv = thread::spawn(move || {
             let (mut s, _) = listener.accept().unwrap();
-            let mut buf = [0u8; 64];
-            let _ = s.read(&mut buf);
+            let mut r = BufReader::new(s.try_clone().unwrap());
+            let mut line = String::new();
+            let _ = r.read_line(&mut line);
             s.write_all(&[1]).unwrap();
+            let _ = s.flush();
+            // Wait for client to close after reading the NACK byte so TCP RST
+            // never races ahead of `read_ack`.
+            let mut eof = [0u8; 1];
+            let _ = r.read(&mut eof);
         });
         let dir = std::env::temp_dir().join(format!("pw-lpd-nack-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -690,10 +696,23 @@ mod tests {
             MAX_CTRL_FIELD_LEN
         );
 
-        // Unknown format/order values fall back safely.
-        let t_fb = parse_uri("lpd://10.0.0.2/lp?format=z&order=weird").unwrap();
+        // Unknown format/order values, empty format, and bare query flags fall back safely.
+        let t_fb =
+            parse_uri("lpd://10.0.0.2/lp?format=z&order=weird&format=&other=1&bare").unwrap();
         assert_eq!(t_fb.format_code, 'l');
         assert_eq!(t_fb.order, SendOrder::ControlFirst);
+
+        // Direct `read_ack` deterministic checks (OK, NACK, and EOF).
+        assert!(read_ack(&mut io::Cursor::new(&[0u8][..])).is_ok());
+        assert!(read_ack(&mut io::Cursor::new(&[2u8][..])).is_err());
+        assert!(read_ack(&mut io::Cursor::new(&[][..])).is_err());
+
+        // `spool_reader_to_temp` propagates non-EINTR read errors and bad spool dirs cleanly.
+        assert!(spool_reader_to_temp(&mut FailReader, &dir, 1024).is_err());
+        assert!(
+            spool_reader_to_temp(&mut io::Cursor::new(b"x"), &dir.join("no-such-dir"), 1024)
+                .is_err()
+        );
 
         // Closed port connect failure returns RETRY.
         let closed = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -721,6 +740,16 @@ mod tests {
         assert_eq!(sink, b"abc");
         let _ = Config::from_env();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct FailReader;
+    impl Read for FailReader {
+        fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+            Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "synthetic read failure",
+            ))
+        }
     }
 
     struct EintrReader {
