@@ -4,17 +4,18 @@
 //! safe `/dev/` character-device opening.
 //!
 //! A backend is run two ways:
-//!  * `scheme` (`argv.len() < 6`) — *device discovery*: print one
+//!  * `scheme` (`argv.len() <= 1`) — *device discovery*: print one
 //!    `class uri "make-model" "info" ["device-id"]` line per found device, exit 0.
-//!  * `scheme job-id user title copies options [file]` — print the job from
-//!    stdin (or `file`) to `DEVICE_URI`, exit a `CUPS_BACKEND_*` code.
+//!  * `scheme job-id user title copies options [file]` (`argv.len() == 6 || argv.len() == 7`)
+//!    — print the job from stdin (or `file`) to `DEVICE_URI`, exit a `CUPS_BACKEND_*` code.
+//!  * Any other argument count (`2..=5` or `> 7`) fails closed with `CUPS_BACKEND_FAILED`.
 
 use std::env;
 use std::fmt;
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, Path};
 use std::time::Duration;
 
 /// `CUPS_BACKEND_*` exit codes (`cups/backend.h`).
@@ -38,65 +39,12 @@ pub mod code {
 }
 
 /// Platform-accurate `O_NOFOLLOW` flag for `OpenOptionsExt::custom_flags`.
-#[cfg(all(
-    target_os = "linux",
-    any(
-        target_arch = "arm",
-        target_arch = "aarch64",
-        target_arch = "powerpc",
-        target_arch = "powerpc64",
-        target_arch = "m68k"
-    )
-))]
-pub const O_NOFOLLOW: i32 = 0x8000;
-
-/// Platform-accurate `O_NOFOLLOW` flag for `OpenOptionsExt::custom_flags`.
-#[cfg(all(
-    target_os = "linux",
-    not(any(
-        target_arch = "arm",
-        target_arch = "aarch64",
-        target_arch = "powerpc",
-        target_arch = "powerpc64",
-        target_arch = "m68k"
-    ))
-))]
-pub const O_NOFOLLOW: i32 = 0x20000;
-
-/// Platform-accurate `O_NOFOLLOW` flag for BSD/macOS.
-#[cfg(all(unix, not(target_os = "linux")))]
-pub const O_NOFOLLOW: i32 = 0x100;
+#[cfg(unix)]
+pub const O_NOFOLLOW: i32 = libc::O_NOFOLLOW;
 
 /// Platform-accurate `O_NOCTTY` flag for `OpenOptionsExt::custom_flags`.
-#[cfg(all(target_os = "linux", any(target_arch = "mips", target_arch = "mips64")))]
-pub const O_NOCTTY: i32 = 0x800;
-
-/// Platform-accurate `O_NOCTTY` flag for `OpenOptionsExt::custom_flags`.
-#[cfg(all(
-    target_os = "linux",
-    any(target_arch = "sparc", target_arch = "sparc64")
-))]
-pub const O_NOCTTY: i32 = 0x8000;
-
-/// Platform-accurate `O_NOCTTY` flag for `OpenOptionsExt::custom_flags`.
-#[cfg(all(
-    target_os = "linux",
-    not(any(
-        target_arch = "mips",
-        target_arch = "mips64",
-        target_arch = "sparc",
-        target_arch = "sparc64"
-    ))
-))]
-pub const O_NOCTTY: i32 = 0x100;
-
-/// Platform-accurate `O_NOCTTY` flag for macOS.
-#[cfg(target_os = "macos")]
-pub const O_NOCTTY: i32 = 0x20000;
-
-/// Platform-accurate `O_NOCTTY` flag for non-Linux/non-macOS Unix.
-#[cfg(all(unix, not(target_os = "linux"), not(target_os = "macos")))]
-pub const O_NOCTTY: i32 = 0x8000;
+#[cfg(unix)]
+pub const O_NOCTTY: i32 = libc::O_NOCTTY;
 
 /// Parsed backend invocation.
 #[derive(Clone, PartialEq, Eq)]
@@ -131,8 +79,60 @@ impl fmt::Debug for Invocation {
     }
 }
 
-/// Parse argv+env for a print invocation; `None` if run in discovery mode
-/// (fewer than 6 args).
+impl Drop for Invocation {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        sys::zeroize_string(&mut self.device_uri);
+    }
+}
+
+/// Three-way backend invocation mode (`backend(7)`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Mode {
+    /// Device discovery (`argv.len() <= 1`).
+    Discover,
+    /// Print job (`argv.len() == 6 || argv.len() == 7`).
+    Print(Invocation),
+    /// Invalid argument count (`2..=5` or `> 7`).
+    InvalidArgs(usize),
+}
+
+/// Parse argv+env into a three-way [`Mode`].
+#[must_use]
+pub fn parse_mode<I: Iterator<Item = String>>(argv: I) -> Mode {
+    parse_mode_with_uri(argv, env::var("DEVICE_URI").unwrap_or_default())
+}
+
+/// Parse argv with an explicit `device_uri` into a three-way [`Mode`] (test-friendly).
+#[must_use]
+pub fn parse_mode_with_uri<I: Iterator<Item = String>>(argv: I, mut device_uri: String) -> Mode {
+    let a: Vec<String> = argv.collect();
+    match a.len() {
+        0 | 1 => {
+            #[cfg(unix)]
+            sys::zeroize_string(&mut device_uri);
+            Mode::Discover
+        }
+        6 | 7 => Mode::Print(Invocation {
+            job_id: a[1].parse().unwrap_or(0),
+            user: a[2].clone(),
+            title: a[3].clone(),
+            copies: a[4].parse().unwrap_or(1),
+            options: a[5].clone(),
+            file: a.get(6).cloned(),
+            device_uri,
+        }),
+        n => {
+            #[cfg(unix)]
+            sys::zeroize_string(&mut device_uri);
+            Mode::InvalidArgs(n)
+        }
+    }
+}
+
+/// Parse argv+env for a print invocation; `None` if run in discovery mode or
+/// given an invalid argument count. Prefer [`parse_mode`] to distinguish
+/// discovery from invalid arguments.
 #[must_use]
 pub fn parse<I: Iterator<Item = String>>(argv: I) -> Option<Invocation> {
     parse_with_uri(argv, env::var("DEVICE_URI").unwrap_or_default())
@@ -144,19 +144,10 @@ pub fn parse_with_uri<I: Iterator<Item = String>>(
     argv: I,
     device_uri: String,
 ) -> Option<Invocation> {
-    let a: Vec<String> = argv.collect();
-    if a.len() < 6 {
-        return None;
+    match parse_mode_with_uri(argv, device_uri) {
+        Mode::Print(inv) => Some(inv),
+        Mode::Discover | Mode::InvalidArgs(_) => None,
     }
-    Some(Invocation {
-        job_id: a[1].parse().unwrap_or(0),
-        user: a[2].clone(),
-        title: a[3].clone(),
-        copies: a[4].parse().unwrap_or(1),
-        options: a[5].clone(),
-        file: a.get(6).cloned(),
-        device_uri,
-    })
 }
 
 /// Open the job document as a reader — `argv[6]` file or stdin.
@@ -617,14 +608,16 @@ fn has_kv_eq(s: &str) -> bool {
     find_kv_eq(s).is_some()
 }
 
-fn sub_delim_len_at(bytes: &[u8], i: usize) -> Option<usize> {
+fn sub_delim_len_at(bytes: &[u8], i: usize, allow_plus: bool) -> Option<usize> {
     match bytes[i] {
-        b'+' | b';' => Some(1),
+        b';' => Some(1),
+        b'+' if allow_plus => Some(1),
         b'%' if i + 2 < bytes.len() => {
             let (h, l) = (bytes[i + 1], bytes[i + 2]);
-            let is_encoded_delim = (h == b'2' && matches!(l, b'6' | b'b' | b'B' | b'3'))
+            let is_plus = h == b'2' && matches!(l, b'b' | b'B');
+            let is_other_delim = (h == b'2' && matches!(l, b'6' | b'3'))
                 || (h == b'3' && matches!(l, b'b' | b'B' | b'f' | b'F'));
-            is_encoded_delim.then_some(3)
+            (is_other_delim || (allow_plus && is_plus)).then_some(3)
         }
         _ => None,
     }
@@ -635,7 +628,7 @@ fn rfind_sub_delim(s: &str) -> Option<(usize, usize)> {
     let mut last = None;
     let mut i = 0;
     while i < bytes.len() {
-        if let Some(len) = sub_delim_len_at(bytes, i) {
+        if let Some(len) = sub_delim_len_at(bytes, i, true) {
             last = Some((i, len));
             i += len;
         } else {
@@ -647,7 +640,7 @@ fn rfind_sub_delim(s: &str) -> Option<(usize, usize)> {
 
 fn first_sub_delim_offset(s: &str) -> Option<usize> {
     let bytes = s.as_bytes();
-    (0..bytes.len()).find(|&i| sub_delim_len_at(bytes, i).is_some())
+    (0..bytes.len()).find(|&i| sub_delim_len_at(bytes, i, true).is_some())
 }
 
 fn is_valid_param_key(key: &str) -> bool {
@@ -657,11 +650,12 @@ fn is_valid_param_key(key: &str) -> bool {
         })
 }
 
-fn find_next_kv_delim(s: &str, require_simple_value: bool) -> Option<(usize, usize)> {
+fn find_next_kv_delim(s: &str, in_sensitive_value: bool) -> Option<(usize, usize)> {
+    let allow_plus = !in_sensitive_value;
     let bytes = s.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
-        if let Some(dlen) = sub_delim_len_at(bytes, i) {
+        if let Some(dlen) = sub_delim_len_at(bytes, i, allow_plus) {
             let rest = &s[i + dlen..];
             if let Some((eq_pos, eq_len)) = find_kv_eq(rest) {
                 let next_key = &rest[..eq_pos];
@@ -670,7 +664,7 @@ fn find_next_kv_delim(s: &str, require_simple_value: bool) -> Option<(usize, usi
                     i += dlen;
                     continue;
                 }
-                if require_simple_value {
+                if in_sensitive_value {
                     let val_end = first_sub_delim_offset(next_val).unwrap_or(next_val.len());
                     let val_head = &next_val[..val_end];
                     if val_head.is_empty() || has_kv_eq(val_head) {
@@ -774,6 +768,7 @@ fn matches_sensitive_norm(norm: &str) -> bool {
             | "sessionid"
             | "sid"
             | "cookie"
+            | "community"
     ) || norm.ends_with("password")
         || norm.ends_with("passwd")
         || norm.ends_with("pwd")
@@ -791,6 +786,7 @@ fn matches_sensitive_norm(norm: &str) -> bool {
         || norm.ends_with("cred")
         || norm.ends_with("login")
         || norm.ends_with("userinfo")
+        || norm.ends_with("community")
 }
 
 fn is_sensitive_query_key(raw_key: &str) -> bool {
@@ -898,12 +894,29 @@ impl fmt::Debug for NetworkUri {
     }
 }
 
+impl Drop for NetworkUri {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            if let Some(u) = &mut self.username {
+                sys::zeroize_string(u);
+            }
+            if let Some(p) = &mut self.password {
+                sys::zeroize_string(p);
+            }
+            if let Some(q) = &mut self.query {
+                sys::zeroize_string(q);
+            }
+        }
+    }
+}
+
 impl NetworkUri {
-    /// Parse a network URI, rejecting control characters, CRLF injection, empty
-    /// hosts, malformed IPv6 brackets, and port `0`.
+    /// Parse a network URI, rejecting control characters, spaces, CRLF
+    /// injection, empty hosts, malformed IPv6 brackets, and port `0`.
     #[must_use]
     pub fn parse(uri: &str, default_port: u16) -> Option<Self> {
-        if default_port == 0 || uri.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        if default_port == 0 || uri.bytes().any(|b| b.is_ascii_control()) {
             return None;
         }
         let (scheme_raw, rest) = uri.split_once("://")?;
@@ -924,7 +937,13 @@ impl NetworkUri {
             Some((p, q)) => (p, Some(q.to_string())),
             None => (after_auth, None),
         };
-        if path_raw.bytes().any(|b| b.is_ascii_whitespace()) {
+        if path_raw.bytes().any(|b| b.is_ascii_control() || b == b' ') {
+            return None;
+        }
+        if query
+            .as_deref()
+            .is_some_and(|q| q.bytes().any(|b| b.is_ascii_control() || b == b' '))
+        {
             return None;
         }
         let path = if path_raw.is_empty() {
@@ -968,7 +987,7 @@ impl NetworkUri {
 }
 
 fn parse_host_port(hostport: &str, default_port: u16) -> Option<(String, u16)> {
-    if hostport.is_empty() || hostport.bytes().any(|b| b.is_ascii_whitespace()) {
+    if hostport.is_empty() || hostport.bytes().any(|b| b.is_ascii_control() || b == b' ') {
         return None;
     }
     if let Some(rest) = hostport.strip_prefix('[') {
@@ -1110,6 +1129,19 @@ impl SsrfPolicy {
                 "IPv6 loopback address is blocked (set CUPS_ALLOW_LOOPBACK_BACKENDS=yes to allow)",
             ));
         }
+        // RFC 8215 local-use NAT64 (`64:ff9b:1::/48`) embeds IPv4 at arbitrary prefix
+        // lengths; RFC 4380 Teredo (`2001:0000::/32`) tunnels obfuscated IPv4;
+        // deprecated RFC 3879 site-local (`fec0::/10`). Block all three unconditionally.
+        let segs = v6.segments();
+        if segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0x0001 {
+            return Err(ssrf_err("local-use NAT64 IPv6 address is blocked"));
+        }
+        if segs[0] == 0x2001 && segs[1] == 0x0000 {
+            return Err(ssrf_err("Teredo IPv6 address is blocked"));
+        }
+        if (segs[0] & 0xffc0) == 0xfec0 {
+            return Err(ssrf_err("deprecated site-local IPv6 address is blocked"));
+        }
         // Normalize IPv6 transition/embedded IPv4 forms (`::/96` IPv4-compatible,
         // `::ffff:0:0:0/96` IPv4-translated SIIT, `64:ff9b::/96` NAT64, `2002::/16` 6to4)
         // and block private, CGNAT, loopback, link-local, metadata, and 0.0.0.0/8 targets.
@@ -1128,7 +1160,7 @@ impl SsrfPolicy {
             return Err(ssrf_err("IPv6 cloud metadata address is blocked"));
         }
         // IPv6 link-local `fe80::/10` (includes link-local metadata `fe80::a9fe:a9fe`).
-        if (v6.segments()[0] & 0xffc0) == 0xfe80 {
+        if (segs[0] & 0xffc0) == 0xfe80 {
             return Err(ssrf_err("IPv6 link-local/metadata address is blocked"));
         }
         if v6.is_multicast() {
@@ -1240,18 +1272,44 @@ pub fn validate_no_traversal(path: &str) -> io::Result<()> {
     Ok(())
 }
 
-/// Safely open a character device under `/dev/` (prefix check, zero symlinks
-/// across all path components, `O_NOFOLLOW`, optional `O_NOCTTY`, and `fstat`
-/// `S_ISCHR` verification).
+/// Return `true` if `err` represents a transient device unavailability
+/// condition (`ENOENT`, `EBUSY`, `EAGAIN`/`EWOULDBLOCK`) that local device
+/// backends (`usb`, `serial`, `parallel`) should map to `CUPS_BACKEND_RETRY`.
+#[must_use]
+pub fn is_retryable_device_error(err: &io::Error) -> bool {
+    if matches!(
+        err.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::WouldBlock | io::ErrorKind::ResourceBusy
+    ) {
+        return true;
+    }
+    #[cfg(unix)]
+    if let Some(raw) = err.raw_os_error() {
+        if raw == libc::ENOENT
+            || raw == libc::EBUSY
+            || raw == libc::EAGAIN
+            || raw == libc::EWOULDBLOCK
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Safely open a character device under `/dev/` (prefix check, kernel-enforced
+/// zero-symlink traversal via `openat2(RESOLVE_NO_SYMLINKS)` / component-wise
+/// `openat(O_NOFOLLOW)`, `O_NONBLOCK` during open, optional `O_NOCTTY`, `fstat`
+/// `S_ISCHR` verification, and clearing `O_NONBLOCK` afterward).
 pub fn open_char_device(path: &str, read: bool, write: bool, no_ctty: bool) -> io::Result<File> {
     open_char_device_with_prefixes(path, &["/dev/"], read, write, no_ctty)
 }
 
 /// Safely open a character device whose lexical path matches one of
 /// `allowed_prefixes` (each should be an absolute `/dev/...` path prefix)
-/// without following symlinks in any path component (`O_NOFOLLOW` + per-component
-/// `symlink_metadata` check + pre/post-open `S_ISCHR`).
-pub fn open_char_device_with_prefixes(
+/// without following symlinks in any path component, leaving `O_NONBLOCK`
+/// enabled so serial callers can apply `CLOCAL` before calling
+/// `yindle_sys::clear_nonblock`.
+pub fn open_char_device_nonblock_with_prefixes(
     path: &str,
     allowed_prefixes: &[&str],
     read: bool,
@@ -1284,52 +1342,38 @@ pub fn open_char_device_with_prefixes(
         ));
     }
 
-    // Reject symlinks in every path component (never follow symlinks via `canonicalize`),
-    // and check `S_ISCHR` before open to prevent hanging on a FIFO under `/dev/`.
-    let mut cur = PathBuf::from("/");
-    let mut final_meta = None;
-    for seg in path.split('/').skip(1) {
-        cur.push(seg);
-        let meta = std::fs::symlink_metadata(&cur)?;
-        if meta.file_type().is_symlink() {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!(
-                    "symlink component {} is forbidden",
-                    sanitize_field(&cur.to_string_lossy())
-                ),
-            ));
-        }
-        final_meta = Some(meta);
-    }
-
     #[cfg(unix)]
     {
         use std::os::unix::fs::FileTypeExt;
-        let pre_meta = final_meta
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid device path"))?;
-        if !pre_meta.file_type().is_char_device() {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!("{safe_display} is not a character device"),
-            ));
+        let acc = match (read, write) {
+            (true, true) => libc::O_RDWR,
+            (false, true) => libc::O_WRONLY,
+            _ => libc::O_RDONLY,
+        };
+        let mut flags = acc | libc::O_NONBLOCK;
+        if no_ctty {
+            flags |= libc::O_NOCTTY;
         }
-    }
-
-    let mut opts = OpenOptions::new();
-    opts.read(read).write(write);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        let flags = O_NOFOLLOW | if no_ctty { O_NOCTTY } else { 0 };
-        opts.custom_flags(flags);
-    }
-    let file = opts.open(path)?;
-
-    // Post-open `fstat` check closes any TOCTOU window after `symlink_metadata`.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::FileTypeExt;
+        let file = match sys::open_no_symlinks(path, flags) {
+            Ok(f) => f,
+            Err(e) if matches!(e.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("symlink or non-directory component in {safe_display} is forbidden"),
+                ));
+            }
+            Err(e) if e.raw_os_error() == Some(libc::ENXIO) => {
+                // Opening a readerless FIFO with `O_WRONLY | O_NONBLOCK` yields `ENXIO`.
+                if std::fs::symlink_metadata(path).is_ok_and(|m| !m.file_type().is_char_device()) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!("{safe_display} is not a character device"),
+                    ));
+                }
+                return Err(e);
+            }
+            Err(e) => return Err(e),
+        };
         let meta = file.metadata()?;
         if !meta.file_type().is_char_device() {
             return Err(io::Error::new(
@@ -1337,7 +1381,33 @@ pub fn open_char_device_with_prefixes(
                 format!("{safe_display} is not a character device"),
             ));
         }
+        Ok(file)
     }
+    #[cfg(not(unix))]
+    {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(read).write(write);
+        let _ = no_ctty;
+        opts.open(path)
+    }
+}
+
+/// Safely open a character device whose lexical path matches one of
+/// `allowed_prefixes` (each should be an absolute `/dev/...` path prefix)
+/// without following symlinks in any path component (`sys::open_no_symlinks`
+/// with `O_NONBLOCK` + optional `O_NOCTTY` + `fstat` `S_ISCHR`), then clears
+/// `O_NONBLOCK` for blocking I/O.
+pub fn open_char_device_with_prefixes(
+    path: &str,
+    allowed_prefixes: &[&str],
+    read: bool,
+    write: bool,
+    no_ctty: bool,
+) -> io::Result<File> {
+    let file =
+        open_char_device_nonblock_with_prefixes(path, allowed_prefixes, read, write, no_ctty)?;
+    #[cfg(unix)]
+    sys::clear_nonblock(&file)?;
     Ok(file)
 }
 
@@ -1418,14 +1488,20 @@ where
     D: FnOnce() -> i32,
     P: FnOnce(Invocation) -> i32,
 {
-    match parse_with_uri(argv, device_uri) {
-        Some(inv) => print(inv),
-        None => discover(),
+    match parse_mode_with_uri(argv, device_uri) {
+        Mode::Discover => discover(),
+        Mode::Print(inv) => print(inv),
+        Mode::InvalidArgs(count) => {
+            error(format_args!(
+                "backend: invalid argument count ({count}); expected 0 (discover) or 5-6 (print)"
+            ));
+            code::FAILED
+        }
     }
 }
 
-/// Run a backend main: `discover()` when `argv.len() < 6`, else `print(inv)`.
-/// `print` returns a `CUPS_BACKEND_*` code.
+/// Run a backend main: `discover()` when `argv.len() <= 1`, `print(inv)` when
+/// `argv.len()` is 6 or 7, or `CUPS_BACKEND_FAILED` for invalid argument counts.
 pub fn run<D, P>(discover: D, print: P) -> !
 where
     D: FnOnce() -> i32,
@@ -1497,6 +1573,191 @@ mod tests {
             },
         );
         assert_eq!(rc_print, code::RETRY);
+        // Empty argv (argc == 0) also dispatches to discovery.
+        assert_eq!(
+            parse_mode_with_uri(std::iter::empty(), String::new()),
+            Mode::Discover
+        );
+        // BUG-97: invalid argc (2..=5 and > 7) must fail with CUPS_BACKEND_FAILED, never discover!
+        for bad_argc in [2usize, 3, 4, 5, 8, 9] {
+            let argv: Vec<String> = (0..bad_argc).map(|i| format!("arg{i}")).collect();
+            assert_eq!(
+                parse_mode_with_uri(argv.clone().into_iter(), String::new()),
+                Mode::InvalidArgs(bad_argc),
+                "argc={bad_argc}"
+            );
+            assert!(parse_with_uri(argv.clone().into_iter(), String::new()).is_none());
+            let mut ran_discover = false;
+            let mut ran_print = false;
+            let rc = run_with(
+                argv.into_iter(),
+                String::new(),
+                || {
+                    ran_discover = true;
+                    code::OK
+                },
+                |_| {
+                    ran_print = true;
+                    code::OK
+                },
+            );
+            assert_eq!(rc, code::FAILED, "argc={bad_argc}");
+            assert!(!ran_discover, "argc={bad_argc} must not run discovery");
+            assert!(!ran_print, "argc={bad_argc} must not run print");
+        }
+        // `--help` (argc == 2) fails closed instead of running discovery.
+        let rc_help = run_with(
+            ["ipp".to_string(), "--help".to_string()].into_iter(),
+            String::new(),
+            || code::OK,
+            |_| code::OK,
+        );
+        assert_eq!(rc_help, code::FAILED);
+    }
+
+    #[test]
+    fn crypto22_community_and_plus_tail_redaction() {
+        // SNMP community query keys and *community suffixes redacted.
+        for (input, expected) in [
+            (
+                "snmp://printer/?community=private123",
+                "snmp://printer/?community=***",
+            ),
+            (
+                "snmp://printer/?snmp_community=corpSec&waitjob=false",
+                "snmp://printer/?snmp_community=***&waitjob=false",
+            ),
+            (
+                "snmp://printer/?read-community1=secVal",
+                "snmp://printer/?read-community1=***",
+            ),
+            (
+                "ipp://printer/ipp?%63ommunity=hidden",
+                "ipp://printer/ipp?%63ommunity=***",
+            ),
+            // `+` and `%2B` must never terminate an already-sensitive parameter value!
+            (
+                "ipp://printer.local/ipp/print?token=abc+x=SECRET_SUFFIX",
+                "ipp://printer.local/ipp/print?token=***",
+            ),
+            (
+                "ipp://printer.local/ipp/print?token=abc%2Bx=SECRET_SUFFIX&waitjob=false",
+                "ipp://printer.local/ipp/print?token=***&waitjob=false",
+            ),
+            (
+                "ipp://printer.local/ipp/print?password=p1%2bk=SECRET_TAIL",
+                "ipp://printer.local/ipp/print?password=***",
+            ),
+            (
+                "ipp://printer.local/ipp/print?token=abc+x=SECRET+y=MORE&ok=1",
+                "ipp://printer.local/ipp/print?token=***&ok=1",
+            ),
+        ] {
+            let got = redact_uri(input);
+            assert_eq!(got, expected, "input={input}");
+            assert!(!got.contains("SECRET"), "leaked secret for {input}: {got}");
+            assert!(
+                !got.contains("private123") && !got.contains("corpSec"),
+                "leaked community for {input}: {got}"
+            );
+        }
+    }
+
+    #[test]
+    fn bug97_network_uri_controls_and_ssrf_ipv6_ranges() {
+        // Control chars and spaces rejected across hostport, path_raw, and query.
+        for bad in [
+            "ipp://host:631/ipp/print?a=1 HTTP/1.1",
+            "ipp://host:631/ipp/print?a=1\x00b=2",
+            "ipp://host:631/ipp/print?a=1\x07b=2",
+            "ipp://host:631/ipp/print?a=1\x7fb=2",
+            "ipp://host\x07:631/ipp/print",
+            "ipp://host:631/ipp/\x0bprint",
+            "ipp://host:631/ipp/\x7fprint",
+        ] {
+            assert!(
+                NetworkUri::parse(bad, 631).is_none(),
+                "must reject control/space in {bad:?}"
+            );
+        }
+        assert!(parse_host_port("host\x00:631", 631).is_none());
+        assert!(parse_host_port("host\x7f:631", 631).is_none());
+        assert!(parse_host_port("host :631", 631).is_none());
+
+        // SSRF blocks RFC 8215 NAT64 64:ff9b:1::/48, RFC 4380 Teredo 2001:0000::/32, and fec0::/10.
+        let strict = SsrfPolicy {
+            allow_loopback: false,
+        };
+        let allow_lo = SsrfPolicy {
+            allow_loopback: true,
+        };
+        for ip_str in [
+            "64:ff9b:1::169.254.169.254",
+            "64:ff9b:1::127.0.0.1",
+            "64:ff9b:1:ffff::1",
+            "2001:0000:4136:e378:8000:63bf:3fff:fdd2",
+            "2001::1",
+            "fec0::1",
+            "fed0::1",
+            "feff::ffff",
+        ] {
+            let ip: IpAddr = ip_str.parse().unwrap();
+            assert!(strict.check_ip(ip).is_err(), "strict must block {ip_str}");
+            assert!(
+                allow_lo.check_ip(ip).is_err(),
+                "allow_lo must block {ip_str}"
+            );
+        }
+        // Adjacent non-blocked IPv6 prefixes remain allowed (`fe80..=febf` is link-local).
+        for ok in ["64:ff9b:2::1", "2001:db8::1", "fe7f::1"] {
+            let ip: IpAddr = ok.parse().unwrap();
+            assert!(strict.check_ip(ip).is_ok(), "must allow {ok}");
+        }
+
+        // Non-blocking char device open works on `/dev/null` and rejects symlinks/regular files.
+        let nb = open_char_device_nonblock_with_prefixes("/dev/null", &["/dev/"], true, true, true)
+            .unwrap();
+        #[cfg(unix)]
+        sys::clear_nonblock(&nb).unwrap();
+        drop(nb);
+
+        // Intermediate directory symlink pointing to `/dev` rejected atomically by `open_no_symlinks`.
+        #[cfg(unix)]
+        {
+            let tmp = sys::TempDir::new("pw-bc-symdir-").unwrap();
+            let canon_tmp = std::fs::canonicalize(tmp.path()).unwrap();
+            let sym_dev = canon_tmp.join("devlink");
+            std::os::unix::fs::symlink("/dev", &sym_dev).unwrap();
+            let prefix = format!("{}/", canon_tmp.display());
+            let target = sym_dev.join("null");
+            let err = open_char_device_with_prefixes(
+                &target.to_string_lossy(),
+                &[prefix.as_str()],
+                true,
+                true,
+                true,
+            )
+            .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        }
+
+        // Retryable device error classification (BUG-101).
+        assert!(is_retryable_device_error(&io::Error::new(
+            io::ErrorKind::NotFound,
+            "unplugged"
+        )));
+        assert!(is_retryable_device_error(&io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "eagain"
+        )));
+        assert!(is_retryable_device_error(&io::Error::new(
+            io::ErrorKind::ResourceBusy,
+            "ebusy"
+        )));
+        assert!(!is_retryable_device_error(&io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "eacces"
+        )));
     }
 
     #[test]
@@ -1520,16 +1781,12 @@ mod tests {
         r.read_to_string(&mut buf).unwrap();
         assert_eq!(buf, "hello world");
 
-        let inv_stdin = Invocation {
-            file: None,
-            ..inv.clone()
-        };
+        let mut inv_stdin = inv.clone();
+        inv_stdin.file = None;
         assert!(document(&inv_stdin).is_ok());
 
-        let inv_bad = Invocation {
-            file: Some(dir.join("missing").to_string_lossy().into_owned()),
-            ..inv
-        };
+        let mut inv_bad = inv;
+        inv_bad.file = Some(dir.join("missing").to_string_lossy().into_owned());
         assert!(document(&inv_bad).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1605,7 +1862,7 @@ mod tests {
             // `scheme:` without `//`.
             ("parallel:/dev/lp0", "parallel:/dev/lp0"),
             ("serial:/dev/ttyS0?baud=9600+bits=8", "serial:/dev/ttyS0?baud=9600+bits=8"),
-            ("serial:/dev/ttyS0?baud=9600+password=s3cr3t+bits=8", "serial:/dev/ttyS0?baud=9600+password=***+bits=8"),
+            ("serial:/dev/ttyS0?baud=9600+password=s3cr3t+bits=8", "serial:/dev/ttyS0?baud=9600+password=***"),
             ("ipp:alice:s3cr3t@printer.local:631/ipp/print", "ipp:***@printer.local:631/ipp/print"),
             ("ipp:alice:pa/ss@printer.local:631/ipp/print", "ipp:***@printer.local:631/ipp/print"),
             ("ipp:alice:s3cr3t@:631/bob:pw@goodhost/p", "ipp:***@goodhost/p"),

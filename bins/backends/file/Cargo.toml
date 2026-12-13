@@ -14,3 +14,7 @@ path = "src/main.rs"
 
 [dependencies]
 backend-common = { path = "../../../crates/backend-common" }
+sys = { path = "../../../crates/sys", package = "yindle-sys" }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

@@ -16,8 +16,8 @@
 
 use backend_common as bc;
 use std::env;
-use std::fs::{File, OpenOptions};
-use std::io;
+use std::fs::File;
+use std::io::{self, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 /// Effective `FileDevice` policy (LEG-04).
@@ -61,19 +61,110 @@ fn parse_file_device_value(val: &str) -> FileDevicePolicy {
     FileDevicePolicy::Disabled
 }
 
+/// Parse a single `cups-files.conf` line into `(directive, value)` with
+/// quote-aware comment stripping and `\#`/`\\` unescaping consistent with
+/// `cups-config`. Returns `Err(())` on an unclosed quote so callers fail closed.
+fn parse_conf_line(raw: &str) -> Result<Option<(String, Option<String>)>, ()> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return Ok(None);
+    }
+
+    let key_end = trimmed
+        .find(|c: char| c.is_whitespace() || c == '#')
+        .unwrap_or(trimmed.len());
+    let key = &trimmed[..key_end];
+    if key.is_empty() {
+        return Ok(None);
+    }
+    let after_key = trimmed[key_end..].trim_start();
+    if after_key.is_empty() || after_key.starts_with('#') {
+        return Ok(Some((key.to_string(), None)));
+    }
+
+    let mut chars = after_key.chars().peekable();
+    let first = *chars.peek().unwrap_or(&' ');
+    if first == '"' || first == '\'' {
+        let quote = first;
+        chars.next();
+        let mut val = String::new();
+        let mut closed = false;
+        while let Some(c) = chars.next() {
+            if c == quote {
+                closed = true;
+                break;
+            }
+            if quote == '"' && c == '\\' {
+                if let Some(&next) = chars.peek() {
+                    if matches!(next, '"' | '\\' | '#') {
+                        chars.next();
+                        val.push(next);
+                        continue;
+                    }
+                }
+            }
+            val.push(c);
+        }
+        if !closed {
+            return Err(());
+        }
+        let trailing: String = chars.collect();
+        let trailing = trailing.trim();
+        if !trailing.is_empty() && !trailing.starts_with('#') {
+            return Err(());
+        }
+        return Ok(Some((key.to_string(), Some(val))));
+    }
+
+    let mut val = String::new();
+    while let Some(c) = chars.next() {
+        if c == '#' {
+            break;
+        }
+        if c == '\\' {
+            if let Some(&next) = chars.peek() {
+                if matches!(next, '\\' | '#') {
+                    chars.next();
+                    val.push(next);
+                    continue;
+                }
+            }
+        }
+        val.push(c);
+    }
+    let val = val.trim_end().to_string();
+    if val.is_empty() {
+        Ok(Some((key.to_string(), None)))
+    } else {
+        Ok(Some((key.to_string(), Some(val))))
+    }
+}
+
 fn read_conf_policy(server_root: &Path) -> Option<FileDevicePolicy> {
     let conf = server_root.join("cups-files.conf");
     let text = std::fs::read_to_string(conf).ok()?;
     let mut policy = FileDevicePolicy::Disabled;
     for raw in text.lines() {
-        let line = raw.split('#').next().unwrap_or("").trim();
-        let mut parts = line.split_whitespace();
-        if let Some(key) = parts.next() {
-            if key.eq_ignore_ascii_case("FileDevice") {
-                policy = parts
-                    .next()
+        match parse_conf_line(raw) {
+            Ok(Some((key, val))) if key.eq_ignore_ascii_case("FileDevice") => {
+                policy = val
+                    .as_deref()
                     .map_or(FileDevicePolicy::Disabled, parse_file_device_value);
             }
+            Err(()) => {
+                let prefix = raw.trim_start();
+                if prefix.len() >= 10
+                    && prefix.is_char_boundary(10)
+                    && prefix[..10].eq_ignore_ascii_case("FileDevice")
+                    && prefix
+                        .as_bytes()
+                        .get(10)
+                        .is_none_or(u8::is_ascii_whitespace)
+                {
+                    policy = FileDevicePolicy::Disabled;
+                }
+            }
+            _ => {}
         }
     }
     Some(policy)
@@ -220,7 +311,9 @@ fn compile_mini_regex(pattern: &str) -> Option<MiniRegex> {
                 anchored_end = true;
                 break;
             }
-            '*' | '+' | '?' => return None,
+            // Fail closed on unescaped quantifiers, mid-pattern anchors, and
+            // unsupported ERE metacharacters `(`, `)`, `|`, `{`, `}` (BUG-122).
+            '*' | '+' | '?' | '(' | ')' | '|' | '{' | '}' | '^' | '$' => return None,
             '.' => {
                 i += 1;
                 Matcher::Any
@@ -357,10 +450,13 @@ fn parse_file_uri(uri: &str) -> Option<String> {
     Some(decoded)
 }
 
-/// Resolve the target's parent directory, enforce `policy` against both the
-/// requested and resolved paths, and open with `O_NOFOLLOW`, `O_TRUNC`, `0600`
-/// mode, rejecting traversal, symlinks, FIFOs, and non-regular targets (except
-/// `/dev/null`) both before open (prevents FIFO hang) and via post-open `fstat`.
+/// Pin the validated parent directory via `sys::open_no_symlinks` (closing
+/// parent-directory symlink TOCTOU, CRYPTO-17), enforce `policy` against both
+/// requested and canonicalized paths, open the leaf relative to the pinned
+/// directory descriptor with `O_WRONLY | O_CREAT | O_NONBLOCK | O_NOCTTY`
+/// (without `O_TRUNC`, avoiding FIFO hangs and premature truncation), verify
+/// `S_IFREG` (or `/dev/null` char device) via `fstat`, clear `O_NONBLOCK`, and
+/// truncate via `file.set_len(0)`.
 fn open_target(path: &str, policy: &FileDevicePolicy) -> io::Result<File> {
     bc::validate_no_traversal(path)?;
     if path
@@ -395,36 +491,74 @@ fn open_target(path: &str, policy: &FileDevicePolicy) -> io::Result<File> {
         ));
     }
 
-    match std::fs::symlink_metadata(&resolved) {
-        Ok(meta) => {
-            let ft = meta.file_type();
-            if ft.is_symlink() || (!ft.is_file() && resolved_str != "/dev/null") {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt;
+        let dir_fd = sys::open_no_symlinks(
+            &canon_parent,
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NONBLOCK,
+        )
+        .map_err(|e| {
+            if matches!(e.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) {
+                io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("symlink parent component for {safe_display} is forbidden"),
+                )
+            } else {
+                e
+            }
+        })?;
+
+        if resolved_str == "/dev/null" {
+            let file = sys::openat_nofollow(
+                &dir_fd,
+                file_name,
+                libc::O_WRONLY | libc::O_NONBLOCK | libc::O_NOCTTY,
+                0,
+            )?;
+            let meta = file.metadata()?;
+            if !meta.file_type().is_char_device() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("{safe_display} is not a character device"),
+                ));
+            }
+            sys::clear_nonblock(&file)?;
+            return Ok(file);
+        }
+
+        let file = match sys::openat_nofollow(
+            &dir_fd,
+            file_name,
+            libc::O_WRONLY | libc::O_CREAT | libc::O_NONBLOCK | libc::O_NOCTTY,
+            0o600,
+        ) {
+            Ok(f) => f,
+            Err(e) if matches!(e.raw_os_error(), Some(libc::ELOOP | libc::ENXIO)) => {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
                     format!("{safe_display} is not a regular file"),
                 ));
             }
+            Err(e) => return Err(e),
+        };
+        let meta = file.metadata()?;
+        if !meta.file_type().is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("{safe_display} is not a regular file"),
+            ));
         }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e),
+        sys::clear_nonblock(&file)?;
+        file.set_len(0)?;
+        Ok(file)
     }
-
-    let mut opts = OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
+    #[cfg(not(unix))]
     {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600).custom_flags(bc::O_NOFOLLOW);
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        opts.open(&resolved)
     }
-    let file = opts.open(&resolved)?;
-    let meta = file.metadata()?;
-    if !meta.file_type().is_file() && resolved_str != "/dev/null" {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!("{safe_display} is not a regular file"),
-        ));
-    }
-    Ok(file)
 }
 
 fn print_with_policy(
@@ -452,23 +586,50 @@ fn print_with_policy(
             return bc::code::FAILED;
         }
     };
-    let mut doc = match bc::document(inv) {
-        Ok(d) => d,
-        Err(e) => {
-            bc::error(format_args!("file: cannot open document: {e}"));
-            return bc::code::FAILED;
+    let total = if let Some(doc_path) = &inv.file {
+        let mut doc = match File::open(doc_path) {
+            Ok(f) => f,
+            Err(e) => {
+                bc::error(format_args!("file: cannot open document: {e}"));
+                return bc::code::FAILED;
+            }
+        };
+        let copies = inv.copies.max(1);
+        let mut written = 0u64;
+        for copy_idx in 0..copies {
+            if copy_idx > 0 {
+                if let Err(e) = doc.seek(SeekFrom::Start(0)) {
+                    bc::error(format_args!("file: cannot rewind document for copy: {e}"));
+                    return bc::code::FAILED;
+                }
+            }
+            match io::copy(&mut doc, &mut out) {
+                Ok(n) => written = written.saturating_add(n),
+                Err(e) => {
+                    bc::error(format_args!("file: write to {safe_path} failed: {e}"));
+                    return bc::code::FAILED;
+                }
+            }
+        }
+        written
+    } else {
+        let mut doc = io::stdin();
+        match io::copy(&mut doc, &mut out) {
+            Ok(n) => n,
+            Err(e) => {
+                bc::error(format_args!("file: write to {safe_path} failed: {e}"));
+                return bc::code::FAILED;
+            }
         }
     };
-    match io::copy(&mut doc, &mut out) {
-        Ok(n) => {
-            bc::info(format_args!("file: wrote {n} bytes to {safe_path}"));
-            bc::code::OK
-        }
-        Err(e) => {
-            bc::error(format_args!("file: write to {safe_path} failed: {e}"));
-            bc::code::FAILED
-        }
-    }
+    bc::info(format_args!("file: wrote {total} bytes to {safe_path}"));
+    bc::code::OK
+}
+
+fn default_server_root(env_root: Option<&str>) -> PathBuf {
+    env_root
+        .filter(|s| !s.is_empty())
+        .map_or_else(|| PathBuf::from("/etc/cups"), PathBuf::from)
 }
 
 fn main() {
@@ -477,12 +638,13 @@ fn main() {
         |inv| {
             let env_val = env::var("CUPS_FILE_DEVICE").ok();
             let env_pattern = env::var("CUPS_FILE_DEVICE_PATTERN").ok();
-            let server_root = env::var("CUPS_SERVERROOT").ok().map(PathBuf::from);
+            let env_root = env::var("CUPS_SERVERROOT").ok();
+            let server_root = default_server_root(env_root.as_deref());
             print_with_policy(
                 &inv,
                 env_val.as_deref(),
                 env_pattern.as_deref(),
-                server_root.as_deref(),
+                Some(server_root.as_path()),
             )
         },
     );
@@ -576,10 +738,18 @@ mod tests {
         }
     }
 
+    fn with_uri(base: &bc::Invocation, uri: String) -> bc::Invocation {
+        let mut c = base.clone();
+        c.device_uri = uri;
+        c
+    }
+
     #[test]
     #[allow(clippy::too_many_lines)]
     fn truncates_rejects_symlink_traversal_and_enforces_pattern_on_resolved_path() {
-        let dir = env::temp_dir().join(format!("pw-file-test-{}", std::process::id()));
+        let dir = std::fs::canonicalize(env::temp_dir())
+            .unwrap()
+            .join(format!("pw-file-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let allowed_dir = dir.join("allowed");
         let outside_dir = dir.join("outside");
@@ -633,12 +803,21 @@ mod tests {
         );
         assert_eq!(std::fs::read(&dst).unwrap(), b"second-job");
 
+        // BUG-101: honors `inv.copies` in 6-arg mode (file path provided).
+        let mut inv_multi = inv.clone();
+        inv_multi.copies = 3;
+        assert_eq!(
+            print_with_policy(&inv_multi, Some("yes"), Some(&allow_pat), None),
+            bc::code::OK
+        );
+        assert_eq!(
+            std::fs::read(&dst).unwrap(),
+            b"second-jobsecond-jobsecond-job"
+        );
+
         // Outside allowlist -> rejected even with CUPS_FILE_DEVICE=yes!
         let outside_dst = outside_dir.join("escape.txt");
-        let inv_outside = bc::Invocation {
-            device_uri: format!("file://{}", outside_dst.display()),
-            ..inv.clone()
-        };
+        let inv_outside = with_uri(&inv, format!("file://{}", outside_dst.display()));
         assert_eq!(
             print_with_policy(&inv_outside, Some("yes"), Some(&allow_pat), None),
             bc::code::FAILED
@@ -650,10 +829,7 @@ mod tests {
         {
             let sym_dir = allowed_dir.join("escape_dir");
             std::os::unix::fs::symlink(&outside_dir, &sym_dir).unwrap();
-            let inv_sym_parent = bc::Invocation {
-                device_uri: format!("file://{}/pwn.txt", sym_dir.display()),
-                ..inv.clone()
-            };
+            let inv_sym_parent = with_uri(&inv, format!("file://{}/pwn.txt", sym_dir.display()));
             assert_eq!(
                 print_with_policy(&inv_sym_parent, Some("yes"), Some(&allow_pat), None),
                 bc::code::FAILED
@@ -661,46 +837,34 @@ mod tests {
             assert!(!outside_dir.join("pwn.txt").exists());
         }
 
-        let inv_fresh = bc::Invocation {
-            device_uri: format!("file://{}", fresh.display()),
-            ..inv.clone()
-        };
+        let inv_fresh = with_uri(&inv, format!("file://{}", fresh.display()));
         assert_eq!(
             print_with_policy(&inv_fresh, Some("yes"), None, None),
             bc::code::OK
         );
         assert_eq!(std::fs::read(&fresh).unwrap(), b"second-job");
 
-        let inv_single = bc::Invocation {
-            device_uri: format!("file:{}", dst.display()),
-            ..inv.clone()
-        };
+        let inv_single = with_uri(&inv, format!("file:{}", dst.display()));
         assert_eq!(
             print_with_policy(&inv_single, Some("yes"), None, None),
             bc::code::OK
         );
 
         // Parent path is a regular file (`ENOTDIR`) -> fails cleanly.
-        let inv_notdir = bc::Invocation {
-            device_uri: format!("file://{}/child", fresh.display()),
-            ..inv.clone()
-        };
+        let inv_notdir = with_uri(&inv, format!("file://{}/child", fresh.display()));
         assert_eq!(
             print_with_policy(&inv_notdir, Some("yes"), None, None),
             bc::code::FAILED
         );
 
         // Non-canonical `//` and `/./` rejected.
-        let inv_noncanon = bc::Invocation {
-            device_uri: format!("file://{}/./out.txt", allowed_dir.display()),
-            ..inv.clone()
-        };
+        let inv_noncanon = with_uri(&inv, format!("file://{}/./out.txt", allowed_dir.display()));
         assert_eq!(
             print_with_policy(&inv_noncanon, Some("yes"), None, None),
             bc::code::FAILED
         );
 
-        // FIFO target must be rejected before open without blocking!
+        // FIFO target must be rejected immediately without blocking (both readerless & with reader)!
         let fifo = dir.join("pipe.fifo");
         let _ = std::fs::remove_file(&fifo);
         if std::process::Command::new("mkfifo")
@@ -708,21 +872,24 @@ mod tests {
             .status()
             .is_ok_and(|s| s.success())
         {
-            let inv_fifo = bc::Invocation {
-                device_uri: format!("file://{}", fifo.display()),
-                ..inv.clone()
-            };
+            let inv_fifo = with_uri(&inv, format!("file://{}", fifo.display()));
             assert_eq!(
                 print_with_policy(&inv_fifo, Some("yes"), None, None),
                 bc::code::FAILED
             );
+            // Also keep a reader open so `O_WRONLY | O_NONBLOCK` succeeds and `fstat` catches S_IFIFO!
+            #[cfg(unix)]
+            {
+                let _reader = sys::open_no_symlinks(&fifo, libc::O_RDONLY | libc::O_NONBLOCK).ok();
+                assert_eq!(
+                    print_with_policy(&inv_fifo, Some("yes"), None, None),
+                    bc::code::FAILED
+                );
+            }
         }
 
         // `/dev/null` via `file://` empty path works when allowed.
-        let inv_null = bc::Invocation {
-            device_uri: "file://".into(),
-            ..inv.clone()
-        };
+        let inv_null = with_uri(&inv, "file://".into());
         assert_eq!(
             print_with_policy(&inv_null, Some("yes"), None, None),
             bc::code::OK
@@ -751,11 +918,8 @@ mod tests {
         #[cfg(unix)]
         fail_cases.push((format!("file://{}", link.display()), inv.file.clone()));
         for (uri, file_arg) in fail_cases {
-            let case_inv = bc::Invocation {
-                device_uri: uri,
-                file: file_arg,
-                ..inv.clone()
-            };
+            let mut case_inv = with_uri(&inv, uri);
+            case_inv.file = file_arg;
             assert_eq!(
                 print_with_policy(&case_inv, Some("yes"), None, None),
                 bc::code::FAILED
@@ -763,5 +927,67 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bug122_quoted_filedevice_default_root_and_unsupported_ere_metachars() {
+        let tmp = sys::TempDir::new("pw-file-b122-").unwrap();
+        let dir = tmp.path();
+
+        // Quoted `FileDevice "Yes"`, `'Yes'`, quoted pattern with spaces & `#`, and escaped `\#`.
+        std::fs::write(
+            dir.join("cups-files.conf"),
+            "FileDevice \"Yes\" # comment\n",
+        )
+        .unwrap();
+        assert!(resolve_policy(None, None, Some(dir)).is_enabled());
+
+        std::fs::write(dir.join("cups-files.conf"), "FileDevice 'Yes'\n").unwrap();
+        assert!(resolve_policy(None, None, Some(dir)).is_enabled());
+
+        std::fs::write(dir.join("cups-files.conf"), "FileDevice \"No\"\n").unwrap();
+        assert!(!resolve_policy(Some("yes"), None, Some(dir)).is_enabled());
+
+        std::fs::write(
+            dir.join("cups-files.conf"),
+            "FileDevice \"^/var/spool/out/my #1/[^/]+\\.pdf$\" # trailing\n",
+        )
+        .unwrap();
+        let pol = resolve_policy(None, None, Some(dir));
+        assert!(pol.allows_path("/var/spool/out/my #1/doc.pdf"));
+        assert!(!pol.allows_path("/var/spool/out/my #1/docXpdf"));
+        assert!(!pol.allows_path("/tmp/doc.pdf"));
+
+        // Unclosed quote on FileDevice line fails closed!
+        std::fs::write(dir.join("cups-files.conf"), "FileDevice \"Yes\n").unwrap();
+        assert!(!resolve_policy(None, None, Some(dir)).is_enabled());
+
+        // Default server root falls back to `/etc/cups` when `CUPS_SERVERROOT` unset/empty.
+        assert_eq!(default_server_root(None), PathBuf::from("/etc/cups"));
+        assert_eq!(default_server_root(Some("")), PathBuf::from("/etc/cups"));
+        assert_eq!(
+            default_server_root(Some("/custom/cups")),
+            PathBuf::from("/custom/cups")
+        );
+
+        // Unsupported ERE metacharacters `(`, `)`, `|`, `{`, `}` fail closed (`None`),
+        // while escaped literals `\(` / `\)` / `\|` / `\{` / `\}` remain supported.
+        for unsupported in [
+            "^/(tmp|var)/out/",
+            "^/tmp/a|b$",
+            "^/tmp/job[0-9]{1,4}\\.ps$",
+            "^/tmp/(out)/",
+            "^/tmp/a)b",
+            "^/tmp/a}b",
+            "^/tmp/a^b",
+            "^/tmp/a$b",
+        ] {
+            assert!(
+                compile_mini_regex(unsupported).is_none(),
+                "must fail closed on unsupported ERE: {unsupported}"
+            );
+            assert!(!pattern_matches(unsupported, "/tmp/out/"));
+        }
+        assert!(pattern_matches("^/tmp/\\(ok\\)\\{1\\}$", "/tmp/(ok){1}"));
     }
 }

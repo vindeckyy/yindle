@@ -17,14 +17,28 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-/// Percent-encode a resource path while preserving `/` segment separators.
+/// Decode-then-encode each `/` segment of a resource path so already-encoded
+/// segments from `dnssd::format_ipp_uri` (e.g. `Color%20Queue`) are never
+/// double-encoded (`Color%2520Queue`), while unencoded spaces still encode cleanly.
 fn encode_resource_path(rp: &str) -> String {
     rp.trim_start_matches('/')
         .split('/')
         .filter(|s| !s.is_empty())
-        .map(bc::percent_encode)
+        .map(|seg| bc::percent_encode(&bc::percent_decode(seg)))
         .collect::<Vec<_>>()
         .join("/")
+}
+
+fn strip_suffix_ascii_ci<'a>(s: &'a str, suffix: &str) -> Option<&'a str> {
+    let sb = s.as_bytes();
+    let suf = suffix.as_bytes();
+    if sb.len() >= suf.len() {
+        let split = sb.len() - suf.len();
+        if sb[split..].eq_ignore_ascii_case(suf) && s.is_char_boundary(split) {
+            return Some(&s[..split]);
+        }
+    }
+    None
 }
 
 /// Convert a discovered [`dnssd::RemotePrinter`] into a proper `dnssd://` URI
@@ -34,23 +48,24 @@ fn build_dnssd_uri(remote: &dnssd::RemotePrinter) -> Option<String> {
     if raw_name.is_empty() {
         return None;
     }
-    let is_ipps = raw_name.contains("._ipps.")
-        || remote.uri.starts_with("ipps://")
-        || remote.uri.starts_with("IPPS://");
+    let is_ipps = raw_name.to_ascii_lowercase().contains("._ipps.")
+        || remote
+            .uri
+            .split_once("://")
+            .is_some_and(|(s, _)| s.eq_ignore_ascii_case("ipps"));
     let regtype = if is_ipps {
         "_ipps._tcp.local."
     } else {
         "_ipp._tcp.local."
     };
 
-    // Strip known service/domain suffixes to isolate the instance name.
-    let instance = raw_name
-        .strip_suffix("._ipps._tcp.local.")
-        .or_else(|| raw_name.strip_suffix("._ipp._tcp.local."))
-        .or_else(|| raw_name.strip_suffix("._ipps._tcp.local"))
-        .or_else(|| raw_name.strip_suffix("._ipp._tcp.local"))
-        .or_else(|| raw_name.strip_suffix(".local."))
-        .or_else(|| raw_name.strip_suffix(".local"))
+    // Strip known service/domain suffixes case-insensitively to isolate the instance name.
+    let instance = strip_suffix_ascii_ci(raw_name, "._ipps._tcp.local.")
+        .or_else(|| strip_suffix_ascii_ci(raw_name, "._ipp._tcp.local."))
+        .or_else(|| strip_suffix_ascii_ci(raw_name, "._ipps._tcp.local"))
+        .or_else(|| strip_suffix_ascii_ci(raw_name, "._ipp._tcp.local"))
+        .or_else(|| strip_suffix_ascii_ci(raw_name, ".local."))
+        .or_else(|| strip_suffix_ascii_ci(raw_name, ".local"))
         .unwrap_or(raw_name);
     if instance.is_empty() {
         return None;
@@ -128,18 +143,36 @@ fn prepare_resolve_uri(device_uri: &str) -> Option<String> {
     Some(format!("dnssd://{rest}"))
 }
 
-/// Validate a resolved target URI against scheme allowlist (`ipp://`/`ipps://`)
-/// and SSRF policy before handing off to the sibling `ipp` backend.
-fn validate_resolved_uri(real_uri: &str, ssrf: SsrfPolicy) -> Result<NetworkUri, String> {
-    let is_ipp = real_uri.starts_with("ipps://")
-        || real_uri.starts_with("IPPS://")
-        || real_uri.starts_with("ipp://")
-        || real_uri.starts_with("IPP://");
-    if !is_ipp {
+/// Validate a resolved target URI against case-insensitive scheme allowlist
+/// (`ipp://`/`ipps://`), `_ipps._tcp` -> `ipps://` TLS scheme parity, absence
+/// of untrusted userinfo/query/fragment injection, and SSRF policy (BUG-44, BUG-123).
+fn validate_resolved_uri(
+    real_uri: &str,
+    require_tls: bool,
+    ssrf: SsrfPolicy,
+) -> Result<NetworkUri, String> {
+    let Some((scheme, _)) = real_uri.split_once("://") else {
         return Err("resolved URI must use ipp:// or ipps://".into());
+    };
+    let is_ipps = scheme.eq_ignore_ascii_case("ipps");
+    let is_ipp = scheme.eq_ignore_ascii_case("ipp");
+    if !is_ipps && !is_ipp {
+        return Err("resolved URI must use ipp:// or ipps://".into());
+    }
+    if require_tls && !is_ipps {
+        return Err("resolved URI downgraded _ipps._tcp target to cleartext ipp://".into());
+    }
+    if real_uri.contains('#') {
+        return Err("resolved URI must not contain fragment".into());
     }
     let parsed =
         NetworkUri::parse(real_uri, 631).ok_or_else(|| "resolved URI is malformed".to_string())?;
+    if parsed.username.is_some() || parsed.password.is_some() {
+        return Err("resolved URI must not contain userinfo credentials".into());
+    }
+    if parsed.query.is_some() {
+        return Err("resolved URI must not contain query parameters".into());
+    }
     ssrf.resolve_checked(&parsed.host, parsed.port)
         .map_err(|e| format!("resolved target blocked by SSRF policy: {e}"))?;
     Ok(parsed)
@@ -192,12 +225,13 @@ fn print_with(
         bc::error(format_args!("dnssd: bad device-uri {redacted}"));
         return bc::code::FAILED;
     };
+    let require_tls = dnssd::parse_dnssd_uri(&query_uri).is_some_and(|p| p.secure);
     let Some(real_uri) = resolve_fn(&query_uri) else {
         let msg = format!("dnssd: could not resolve {redacted} to an IPP address");
         bc::error(format_args!("{msg}"));
         return bc::code::RETRY;
     };
-    if let Err(reason) = validate_resolved_uri(&real_uri, ssrf) {
+    if let Err(reason) = validate_resolved_uri(&real_uri, require_tls, ssrf) {
         let red_real = bc::redact_uri(&real_uri);
         bc::error(format_args!(
             "dnssd: rejecting resolved target {red_real}: {reason}"
@@ -210,7 +244,11 @@ fn print_with(
 #[cfg(unix)]
 fn forward_to(ipp: &Path, argv: &[String], real_uri: &str) -> i32 {
     use std::os::unix::process::CommandExt;
-    let err = std::process::Command::new(ipp)
+    let mut cmd = std::process::Command::new(ipp);
+    if let Some(arg0) = argv.first() {
+        cmd.arg0(arg0);
+    }
+    let err = cmd
         .args(argv.iter().skip(1))
         .env("DEVICE_URI", real_uri)
         .exec();
@@ -287,6 +325,15 @@ mod tests {
                 Some(
                     "dnssd://Secure%20Printer._ipps._tcp.local./printers/Color%20Queue?uuid=abcd-ef01",
                 ),
+            ),
+            // BUG-44: pre-encoded `%20` in `rp` must NOT be double-encoded to `%2520`,
+            // and uppercase service suffixes are stripped case-insensitively.
+            (
+                "Ipps://secure.local:631/printers/Color%20Queue",
+                "Secure Printer._IPPS._TCP.LOCAL.",
+                "",
+                None,
+                Some("dnssd://Secure%20Printer._ipps._tcp.local./printers/Color%20Queue"),
             ),
             (
                 "ipp://h:631/",
@@ -385,15 +432,43 @@ mod tests {
             allow_loopback: true,
         };
 
-        // Block rogue mDNS redirects to file://, cloud metadata, or loopback.
-        assert!(validate_resolved_uri("file:///etc/passwd", allow_lo).is_err());
-        assert!(validate_resolved_uri("http://192.168.1.5/ipp", allow_lo).is_err());
-        assert!(validate_resolved_uri("ipp://169.254.169.254:631/latest", allow_lo).is_err());
-        assert!(validate_resolved_uri("ipp://127.0.0.1:631/ipp/print", strict).is_err());
-        assert!(validate_resolved_uri("ipp://127.0.0.1:0/ipp/print", allow_lo).is_err());
-        // Valid IPP/IPPS targets succeed.
-        assert!(validate_resolved_uri("ipp://127.0.0.1:631/ipp/print", allow_lo).is_ok());
-        assert!(validate_resolved_uri("ipps://192.168.1.10:631/ipp/print", strict).is_ok());
+        // Block rogue mDNS redirects to file://, cloud metadata, loopback, query/userinfo/fragment,
+        // and `_ipps._tcp` -> `ipp://` cleartext downgrade (BUG-44).
+        assert!(validate_resolved_uri("file:///etc/passwd", false, allow_lo).is_err());
+        assert!(validate_resolved_uri("http://192.168.1.5/ipp", false, allow_lo).is_err());
+        assert!(
+            validate_resolved_uri("ipp://169.254.169.254:631/latest", false, allow_lo).is_err()
+        );
+        assert!(validate_resolved_uri("ipp://127.0.0.1:631/ipp/print", false, strict).is_err());
+        assert!(validate_resolved_uri("ipp://127.0.0.1:0/ipp/print", false, allow_lo).is_err());
+        // Untrusted query, username, password, fragment, and scheme downgrade rejected.
+        assert!(validate_resolved_uri(
+            "ipp://192.168.1.10:631/ipp/print?waitjob=false",
+            false,
+            strict
+        )
+        .is_err());
+        assert!(
+            validate_resolved_uri("ipps://alice:pw@192.168.1.10:631/ipp/print", true, strict)
+                .is_err()
+        );
+        assert!(
+            validate_resolved_uri("ipps://alice@192.168.1.10:631/ipp/print", true, strict).is_err()
+        );
+        assert!(
+            validate_resolved_uri("ipps://192.168.1.10:631/ipp/print#frag", true, strict).is_err()
+        );
+        assert!(validate_resolved_uri("ipp://192.168.1.10:631/ipp/print", true, strict).is_err());
+        // Valid IPP/IPPS targets (including mixed-case schemes, BUG-123, and %20 encoded paths) succeed.
+        assert!(validate_resolved_uri("ipp://127.0.0.1:631/ipp/print", false, allow_lo).is_ok());
+        assert!(validate_resolved_uri("Ipp://127.0.0.1:631/ipp/print", false, allow_lo).is_ok());
+        assert!(validate_resolved_uri(
+            "ipps://192.168.1.10:631/printers/Color%20Queue",
+            true,
+            strict
+        )
+        .is_ok());
+        assert!(validate_resolved_uri("Ipps://192.168.1.10:631/ipp/print", true, strict).is_ok());
     }
 
     #[test]
@@ -459,11 +534,30 @@ mod tests {
         let rc_unres = print_with(&args, &inv, allow_lo, |_| None, |_, _| bc::code::OK);
         assert_eq!(rc_unres, bc::code::RETRY);
 
+        // BUG-44: `_ipps._tcp` downgraded to `ipp://` by rogue responder must fail closed!
+        let mut inv_ipps = inv.clone();
+        inv_ipps.device_uri = "dnssd://Secure%20HP._ipps._tcp.local./printers/Color%20Queue".into();
+        let rc_downgrade = print_with(
+            &args,
+            &inv_ipps,
+            allow_lo,
+            |_| Some("ipp://127.0.0.1:631/printers/Color%20Queue".into()),
+            |_, _| bc::code::OK,
+        );
+        assert_eq!(rc_downgrade, bc::code::FAILED);
+        // Same `_ipps._tcp` resolved to `ipps://` with encoded space succeeds!
+        let rc_ipps_ok = print_with(
+            &args,
+            &inv_ipps,
+            allow_lo,
+            |_| Some("ipps://127.0.0.1:631/printers/Color%20Queue".into()),
+            |_, _| bc::code::OK,
+        );
+        assert_eq!(rc_ipps_ok, bc::code::OK);
+
         // Bad URI returns FAILED.
-        let inv_bad = bc::Invocation {
-            device_uri: "socket://host:9100".into(),
-            ..inv
-        };
+        let mut inv_bad = inv;
+        inv_bad.device_uri = "socket://host:9100".into();
         let rc_bad = print_with(&args, &inv_bad, allow_lo, |_| None, |_, _| bc::code::OK);
         assert_eq!(rc_bad, bc::code::FAILED);
 

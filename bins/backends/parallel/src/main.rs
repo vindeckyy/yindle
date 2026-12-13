@@ -6,7 +6,8 @@
 //! string slicing panics.
 
 use backend_common as bc;
-use std::io::{self, Read, Write};
+use std::fs::File;
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 /// Strict `/dev` parallel device allowlist (LEG-05): refuses dangerous char
@@ -106,6 +107,35 @@ fn stream_to_writer(doc: &mut impl Read, dev: &mut impl Write) -> i32 {
     }
 }
 
+fn stream_inv_to_writer(inv: &bc::Invocation, dev: &mut impl Write) -> i32 {
+    if let Some(doc_path) = &inv.file {
+        let mut file = match File::open(doc_path) {
+            Ok(f) => f,
+            Err(e) => {
+                bc::error(format_args!("parallel: open document: {e}"));
+                return bc::code::FAILED;
+            }
+        };
+        let copies = inv.copies.max(1);
+        for copy_idx in 0..copies {
+            if copy_idx > 0 {
+                if let Err(e) = file.seek(SeekFrom::Start(0)) {
+                    bc::error(format_args!("parallel: rewind document for copy: {e}"));
+                    return bc::code::FAILED;
+                }
+            }
+            let rc = stream_to_writer(&mut file, dev);
+            if rc != bc::code::OK {
+                return rc;
+            }
+        }
+        bc::code::OK
+    } else {
+        let mut stdin = io::stdin();
+        stream_to_writer(&mut stdin, dev)
+    }
+}
+
 fn print_job(inv: &bc::Invocation) -> i32 {
     print_job_with_prefixes(inv, ALLOWED_PARALLEL_PREFIXES)
 }
@@ -122,19 +152,18 @@ fn print_job_with_prefixes(inv: &bc::Invocation, allowed_prefixes: &[&str]) -> i
     let mut dev =
         match bc::open_char_device_with_prefixes(&path, allowed_prefixes, false, true, true) {
             Ok(f) => f,
+            Err(e) if bc::is_retryable_device_error(&e) => {
+                bc::error(format_args!(
+                    "parallel: device {safe_path} unavailable/busy: {e}"
+                ));
+                return bc::code::RETRY;
+            }
             Err(e) => {
                 bc::error(format_args!("parallel: cannot open {safe_path}: {e}"));
                 return bc::code::FAILED;
             }
         };
-    let mut doc = match bc::document(inv) {
-        Ok(d) => d,
-        Err(e) => {
-            bc::error(format_args!("parallel: open document: {e}"));
-            return bc::code::FAILED;
-        }
-    };
-    stream_to_writer(&mut doc, &mut dev)
+    stream_inv_to_writer(inv, &mut dev)
 }
 
 fn main() {
@@ -253,36 +282,45 @@ mod tests {
             "parallel:///dev/port",
             "parallel:///dev/full",
         ] {
-            let inv_dis = bc::Invocation {
-                device_uri: disallowed.into(),
-                ..inv_ok.clone()
-            };
+            let mut inv_dis = inv_ok.clone();
+            inv_dis.device_uri = disallowed.into();
             assert_eq!(
                 print_job(&inv_dis),
                 bc::code::FAILED,
                 "must reject {disallowed}"
             );
         }
+        // BUG-101: missing allowed parallel port returns RETRY (printer unplugged/not ready).
+        let mut inv_missing = inv_ok.clone();
+        inv_missing.device_uri = "parallel:///dev/lp9999".into();
+        assert_eq!(print_job(&inv_missing), bc::code::RETRY);
+
         // Explicitly permitting `/dev/null` exercises the full open + stream path.
         assert_eq!(
             print_job_with_prefixes(&inv_ok, &["/dev/null"]),
             bc::code::OK
         );
 
+        // BUG-101: honors `inv.copies` in 6-arg mode!
+        let mut inv_multi = inv_ok.clone();
+        inv_multi.copies = 3;
+        let mut multi_out = Vec::new();
+        assert_eq!(
+            stream_inv_to_writer(&inv_multi, &mut multi_out),
+            bc::code::OK
+        );
+        assert_eq!(multi_out, b"hello parallelhello parallelhello parallel");
+
         // Regular file outside /dev rejected!
         let target = base.join("notadev");
         std::fs::write(&target, b"").unwrap();
-        let inv_reg = bc::Invocation {
-            device_uri: format!("parallel://{}", target.display()),
-            ..inv_ok.clone()
-        };
+        let mut inv_reg = inv_ok.clone();
+        inv_reg.device_uri = format!("parallel://{}", target.display());
         assert_eq!(print_job(&inv_reg), bc::code::FAILED);
 
         // Bad URI & missing document rejected.
-        let inv_bad = bc::Invocation {
-            device_uri: "usb:///dev/usb/lp0".into(),
-            ..inv_ok.clone()
-        };
+        let mut inv_bad = inv_ok.clone();
+        inv_bad.device_uri = "usb:///dev/usb/lp0".into();
         assert_eq!(print_job(&inv_bad), bc::code::FAILED);
         // Standard single-slash `parallel:/dev/lp0` and triple-slash both accepted.
         assert_eq!(
@@ -299,10 +337,8 @@ mod tests {
         assert!(parse_parallel_uri("parallel:///dev/lp0%0aERROR:%20forged").is_none());
         assert!(parse_parallel_uri("parallel:///dev/lp0%0d%0a").is_none());
 
-        let inv_nf = bc::Invocation {
-            file: Some(base.join("missing").to_string_lossy().into_owned()),
-            ..inv_ok
-        };
+        let mut inv_nf = inv_ok;
+        inv_nf.file = Some(base.join("missing").to_string_lossy().into_owned());
         assert_eq!(
             print_job_with_prefixes(&inv_nf, &["/dev/null"]),
             bc::code::FAILED

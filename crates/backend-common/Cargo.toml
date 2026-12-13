@@ -15,3 +15,7 @@ readme = "../../README.md"
 workspace = true
 
 [dependencies]
+sys = { path = "../sys", package = "yindle-sys" }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
