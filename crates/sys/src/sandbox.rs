@@ -880,7 +880,10 @@ pub fn apply_landlock(rules: &[LandlockRule]) -> io::Result<LandlockStatus> {
 }
 
 #[cfg(target_os = "linux")]
-fn create_landlock_ruleset(handled_fs: u64, handled_net: u64) -> io::Result<Option<OwnedFd>> {
+pub(crate) fn create_landlock_ruleset(
+    handled_fs: u64,
+    handled_net: u64,
+) -> io::Result<Option<OwnedFd>> {
     let ruleset_raw = if handled_net != 0 {
         let attr = LandlockRulesetAttrV4 {
             handled_access_fs: handled_fs,

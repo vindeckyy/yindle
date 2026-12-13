@@ -977,4 +977,188 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn resolve_ids_cups_exec_recheck_and_bounded_reader_edge_cases() {
+        struct EintrThenErr {
+            stage: u8,
+        }
+        impl Read for EintrThenErr {
+            fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+                if self.stage == 0 {
+                    self.stage = 1;
+                    Err(io::Error::new(io::ErrorKind::Interrupted, "eintr"))
+                } else {
+                    Err(io::Error::other("pipe broken"))
+                }
+            }
+        }
+
+        let tmp = sys::TempDir::new("pw-deviced-cov-").unwrap();
+        let root = tmp.path();
+        std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // 1. `resolve_unprivileged_ids`: fallback when `cups-files.conf` is absent.
+        let env_missing = vec![(
+            "CUPS_SERVERROOT".into(),
+            root.to_string_lossy().into_owned(),
+        )];
+        let fallback_ids = resolve_unprivileged_ids(&env_missing);
+        assert!(fallback_ids.is_some_and(|(u, g)| u != 0 && g != 0));
+
+        // 2. `resolve_unprivileged_ids`: explicit User + non-zero Group in `cups-files.conf`.
+        let u_name = ["lp", "_lp", "nobody", "daemon"]
+            .into_iter()
+            .find(|n| sys::resolve_user_by_name(n).is_some_and(|u| u.uid != 0 && u.gid != 0))
+            .unwrap();
+        let g_name = ["lp", "_lp", "nobody", "nogroup", "daemon", "staff"]
+            .into_iter()
+            .find(|g| sys::gid_of(g).is_some_and(|id| id != 0))
+            .unwrap();
+        let zg_name = ["root", "wheel"]
+            .into_iter()
+            .find(|g| sys::gid_of(g) == Some(0))
+            .unwrap();
+
+        std::fs::write(
+            root.join("cups-files.conf"),
+            format!("User {u_name}\nGroup {g_name}\n"),
+        )
+        .unwrap();
+        let got = resolve_unprivileged_ids(&env_missing).unwrap();
+        assert_eq!(got.0, sys::uid_of(u_name).unwrap());
+        assert_eq!(got.1, sys::gid_of(g_name).unwrap());
+
+        // `cfg.group == 0` falls back to `sys::user_primary_gid` of `cfg.user`.
+        std::fs::write(
+            root.join("cups-files.conf"),
+            format!("User {u_name}\nGroup {zg_name}\n"),
+        )
+        .unwrap();
+        let got_zero_grp = resolve_unprivileged_ids(&env_missing).unwrap();
+        assert_eq!(got_zero_grp.0, sys::uid_of(u_name).unwrap());
+        assert_ne!(got_zero_grp.1, 0);
+
+        // `User root` (`cfg.user == 0`) falls back to system unprivileged account lookup.
+        std::fs::write(root.join("cups-files.conf"), "User root\n").unwrap();
+        let got_root_cfg = resolve_unprivileged_ids(&env_missing).unwrap();
+        assert_ne!(got_root_cfg.0, 0);
+
+        // 3. `resolve_cups_exec` via `CUPS_SERVERBIN/daemon/cups-exec`.
+        let sbin = root.join("serverbin");
+        let daemon_dir = sbin.join("daemon");
+        std::fs::create_dir_all(&daemon_dir).unwrap();
+        std::fs::set_permissions(&sbin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&daemon_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let fake_exec = daemon_dir.join("cups-exec");
+        make_exec(&fake_exec, "#!/bin/sh\n", 0o755);
+        let uid = current_uid();
+        let env_sb = vec![("CUPS_SERVERBIN".into(), sbin.to_string_lossy().into_owned())];
+        assert_eq!(
+            resolve_cups_exec(root, &env_sb, uid).as_deref(),
+            Some(fake_exec.as_path())
+        );
+
+        // 4. `build_backend_command`: non-root with `cups-exec`, deleted re-check, and inode swap.
+        let bdir = root.join("backends");
+        std::fs::create_dir_all(&bdir).unwrap();
+        std::fs::set_permissions(&bdir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let b1 = bdir.join("01-b1");
+        make_exec(&b1, "#!/bin/sh\n", 0o755);
+        let pinned1 = open_safe_backend(&b1, uid).unwrap();
+        let safe_env = safe_backend_env(&[]);
+        let nonroot_uid = if uid == 0 { 1000 } else { uid };
+        let cmd_exec =
+            build_backend_command(&pinned1, nonroot_uid, None, Some(&fake_exec), &safe_env)
+                .unwrap();
+        let exec_args: Vec<String> = cmd_exec
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(exec_args[0], "off");
+        assert_eq!(exec_args[1], "-");
+        assert_eq!(exec_args[2], "-");
+
+        // Replace `b1` atomically with a new inode -> `build_backend_command` rejects inode swap.
+        let b1_new = bdir.join("01-b1.new");
+        make_exec(&b1_new, "#!/bin/sh\necho swapped\n", 0o755);
+        std::fs::rename(&b1_new, &b1).unwrap();
+        assert!(build_backend_command(&pinned1, uid, None, None, &safe_env).is_err());
+
+        // Remove `b1` -> `build_backend_command` fails re-validation.
+        std::fs::remove_file(&b1).unwrap();
+        assert!(build_backend_command(&pinned1, uid, None, None, &safe_env).is_err());
+
+        // 5. `read_bounded_line`: EOF without trailing newline, `EINTR` retry, and I/O error.
+        let mut cur_no_nl = BufReader::new(io::Cursor::new(b"network ipp://1.2.3.4/ipp".to_vec()));
+        let mut tot = 0usize;
+        let mut lbuf = Vec::new();
+        assert!(matches!(
+            read_bounded_line(&mut cur_no_nl, &mut tot, &mut lbuf),
+            BoundedLine::Line(ref s) if s == "network ipp://1.2.3.4/ipp"
+        ));
+        assert!(matches!(
+            read_bounded_line(&mut cur_no_nl, &mut tot, &mut lbuf),
+            BoundedLine::Eof
+        ));
+
+        let mut flaky = BufReader::new(EintrThenErr { stage: 0 });
+        assert!(matches!(
+            read_bounded_line(&mut flaky, &mut tot, &mut lbuf),
+            BoundedLine::Eof
+        ));
+
+        // 6. `spawn_stdout_reader`: `None` pipe sends `Eof`, dropped receiver stops cleanly.
+        let (tx_none, rx_none) = mpsc::channel();
+        spawn_stdout_reader(0, None, tx_none).join().unwrap();
+        assert!(matches!(rx_none.recv(), Ok(Event::Eof(0))));
+
+        let mut ch = Command::new("/bin/sh")
+            .args(["-c", "printf 'a b\\nc d\\n'"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let (tx_drop, rx_drop) = mpsc::channel();
+        drop(rx_drop);
+        spawn_stdout_reader(1, ch.stdout.take(), tx_drop)
+            .join()
+            .unwrap();
+        let _ = ch.wait();
+
+        // 6. `run_discovery_with_exec`: oversized single line (`TooLong`), invalid shebang
+        //    spawn failure, multi-line limit disconnect, and zero-timeout immediate break.
+        let run_dir = root.join("run-edge");
+        std::fs::create_dir_all(&run_dir).unwrap();
+        std::fs::set_permissions(&run_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let long_line = "A".repeat(MAX_BACKEND_LINE_BYTES + 64);
+        make_exec(
+            &run_dir.join("01-longline"),
+            &format!("#!/bin/sh\nprintf '%s\\n' '{long_line}'\necho 'network socket://10.0.0.9 \"A\" \"B\"'\n"),
+            0o755,
+        );
+        make_exec(
+            &run_dir.join("02-badinterp"),
+            "#!/nonexistent/yindle-test-interp-xyz\n",
+            0o755,
+        );
+        let mut out_edge = Vec::new();
+        let n_edge = run_discovery_with_exec(
+            &run_dir,
+            0,
+            Duration::from_secs(2),
+            uid,
+            &[],
+            None,
+            &mut out_edge,
+        );
+        assert_eq!(n_edge, 1);
+        assert!(String::from_utf8(out_edge)
+            .unwrap()
+            .contains("socket://10.0.0.9"));
+
+        // Zero timeout breaks immediately on `rem.is_zero()`.
+        let mut out_zero = Vec::new();
+        let _ = run_discovery_with_exec(&run_dir, 0, Duration::ZERO, uid, &[], None, &mut out_zero);
+    }
 }

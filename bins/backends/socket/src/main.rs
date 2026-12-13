@@ -377,4 +377,77 @@ mod tests {
         );
         let _ = FailIo.flush();
     }
+
+    #[test]
+    fn waiteof_timeout_and_nonseekable_multicopy_fail_cleanly() {
+        // 1. waiteof=true with a peer that holds the connection open past waiteof_timeout
+        //    exits cleanly after read timeout instead of hanging.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let srv = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut got = Vec::new();
+            let _ = s.read_to_end(&mut got);
+            assert_eq!(got, b"hello-timeout");
+            let _ = done_rx.recv_timeout(Duration::from_secs(2));
+        });
+
+        let dir = std::env::temp_dir().join(format!("pw-sock-cov-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let doc = dir.join("job.pcl");
+        std::fs::write(&doc, b"hello-timeout").unwrap();
+
+        let mut cfg = test_cfg();
+        cfg.waiteof_timeout = Duration::from_millis(40);
+        let inv = bc::Invocation {
+            job_id: 10,
+            user: "u".into(),
+            title: "t".into(),
+            copies: 1,
+            options: String::new(),
+            file: Some(doc.to_string_lossy().into_owned()),
+            device_uri: format!("socket://127.0.0.1:{port}?waiteof=true"),
+        };
+        assert_eq!(print_with_config(&inv, &cfg), bc::code::OK);
+        let _ = done_tx.send(());
+        srv.join().unwrap();
+
+        // 2. Multi-copy print from a non-seekable FIFO fails cleanly on rewind.
+        let fifo = dir.join("stream.fifo");
+        if std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .is_ok_and(|s| s.success())
+        {
+            let listener2 = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port2 = listener2.local_addr().unwrap().port();
+            let srv2 = thread::spawn(move || {
+                let (mut s, _) = listener2.accept().unwrap();
+                let mut got = Vec::new();
+                let _ = s.read_to_end(&mut got);
+            });
+            let fifo_w = fifo.clone();
+            let writer = thread::spawn(move || {
+                if let Ok(mut f) = std::fs::OpenOptions::new().write(true).open(&fifo_w) {
+                    let _ = f.write_all(b"fifo-bytes");
+                }
+            });
+            let inv_fifo = bc::Invocation {
+                job_id: 11,
+                user: "u".into(),
+                title: "t".into(),
+                copies: 2,
+                options: String::new(),
+                file: Some(fifo.to_string_lossy().into_owned()),
+                device_uri: format!("socket://127.0.0.1:{port2}?waiteof=false"),
+            };
+            assert_eq!(print_with_config(&inv_fifo, &test_cfg()), bc::code::FAILED);
+            writer.join().unwrap();
+            srv2.join().unwrap();
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

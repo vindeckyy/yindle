@@ -63,7 +63,7 @@ pub use systemd::{
     gethostname, sd_listen_fds, sd_notify, sd_notify_to_socket, sd_notify_unset_env,
 };
 #[cfg(unix)]
-pub use termios::Termios;
+pub use termios::{open_pty_pair, Termios};
 
 #[cfg(all(test, unix))]
 mod tests {
@@ -525,6 +525,12 @@ mod tests {
             ));
         }
         assert_eq!(END_CALLS.load(Ordering::SeqCst), 7);
+        // 6. Exercise `set_item` via `run_pam_with_api_and_rhost`.
+        assert_eq!(
+            pam::run_pam_with_api_and_rhost(api, "cups", "alice", "secret", Some("127.0.0.1")),
+            PamOutcome::Authenticated("alice_canonical".into())
+        );
+        assert_eq!(END_CALLS.load(Ordering::SeqCst), 8);
     }
 
     #[test]
@@ -675,9 +681,13 @@ mod tests {
             .is_ok());
         assert_eq!(calls.load(Ordering::SeqCst), 3);
 
-        // Exercise stub function pointers via run_pam_with_api.
+        // Exercise stub function pointers via run_pam_with_api and run_pam_with_api_and_rhost.
         assert_eq!(
             pam::run_pam_with_api(api, "cups", "alice", "secret"),
+            PamOutcome::Authenticated("alice".into())
+        );
+        assert_eq!(
+            pam::run_pam_with_api_and_rhost(api, "cups", "alice", "secret", Some("127.0.0.1")),
             PamOutcome::Authenticated("alice".into())
         );
 
@@ -1420,71 +1430,33 @@ mod tests {
         assert!(Termios::is_dsr_ready(-1).is_none());
         Termios::drain(-1);
 
-        // Open a real PTY master via `/dev/ptmx` to exercise tcgetattr/tcsetattr/drain.
-        // SAFETY: `open("/dev/ptmx", ...)` returns a valid PTY fd or -1.
-        let ptmx_raw = unsafe {
-            libc::open(
-                c"/dev/ptmx".as_ptr(),
-                libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC,
-            )
-        };
-        if ptmx_raw >= 0 {
-            // SAFETY: `ptmx_raw` is a newly opened valid fd.
-            let ptmx = unsafe { OwnedFd::from_raw_fd(ptmx_raw) };
-            // On Linux `tcgetattr` works on the master `/dev/ptmx`; on macOS open the slave PTY.
-            let slave_fd: Option<OwnedFd> = if Termios::get(ptmx.as_raw_fd()).is_some() {
-                None
-            } else {
-                // SAFETY: `grantpt`/`unlockpt`/`ptsname` operate on a live PTY master fd.
-                unsafe {
-                    if libc::grantpt(ptmx.as_raw_fd()) == 0 && libc::unlockpt(ptmx.as_raw_fd()) == 0
-                    {
-                        let name = libc::ptsname(ptmx.as_raw_fd());
-                        if name.is_null() {
-                            None
-                        } else {
-                            let sraw =
-                                libc::open(name, libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC);
-                            if sraw >= 0 {
-                                Some(OwnedFd::from_raw_fd(sraw))
-                            } else {
-                                None
-                            }
-                        }
-                    } else {
-                        None
-                    }
-                }
-            };
-            let tty_fd = slave_fd
-                .as_ref()
-                .map_or_else(|| ptmx.as_raw_fd(), AsRawFd::as_raw_fd);
-            if let Some(mut tio) = Termios::get(tty_fd) {
-                assert!(tio.set_baud(Termios::baud(115_200).unwrap()));
-                for p in ["odd", "even", "space", "mark", "none"] {
-                    tio.set_parity(p);
-                }
-                for b in ["5", "6", "7", "8"] {
-                    tio.set_bits(b);
-                }
-                tio.set_stop_bits("2");
-                tio.set_stop_bits("1");
-                tio.set_flow("soft");
-                assert!(!tio.is_dtrdsr());
-                tio.set_flow("hard");
-                assert!(!tio.is_dtrdsr());
-                tio.set_flow("none");
-                assert!(!tio.is_dtrdsr());
-                // `set()` with DTR/DSR flow off takes the false path of its guard.
-                assert!(tio.set(tty_fd));
-                tio.set_flow("dtrdsr");
-                assert!(tio.is_dtrdsr());
-                assert!(tio.set(tty_fd));
-                Termios::drain(tty_fd);
-                let _ = Termios::is_dsr_ready(tty_fd);
-                let _ = Termios::set_dtr(tty_fd, false);
-            }
+        // Open a real PTY pair to exercise tcgetattr/tcsetattr/drain on both Linux and macOS.
+        let (_ptmx, slave, _) = open_pty_pair().expect("open_pty_pair");
+        let tty_fd = slave.as_raw_fd();
+        let mut tio = Termios::get(tty_fd).expect("Termios::get on PTY slave");
+        assert!(tio.set_baud(Termios::baud(115_200).unwrap()));
+        for p in ["odd", "even", "space", "mark", "none"] {
+            tio.set_parity(p);
         }
+        for b in ["5", "6", "7", "8"] {
+            tio.set_bits(b);
+        }
+        tio.set_stop_bits("2");
+        tio.set_stop_bits("1");
+        tio.set_flow("soft");
+        assert!(!tio.is_dtrdsr());
+        tio.set_flow("hard");
+        assert!(!tio.is_dtrdsr());
+        tio.set_flow("none");
+        assert!(!tio.is_dtrdsr());
+        // `set()` with DTR/DSR flow off takes the false path of its guard.
+        assert!(tio.set(tty_fd));
+        tio.set_flow("dtrdsr");
+        assert!(tio.is_dtrdsr());
+        assert!(tio.set(tty_fd));
+        Termios::drain(tty_fd);
+        let _ = Termios::is_dsr_ready(tty_fd);
+        let _ = Termios::set_dtr(tty_fd, false);
     }
 
     #[test]
@@ -3318,5 +3290,762 @@ mod tests {
         rx.recv_timeout(std::time::Duration::from_secs(2))
             .expect("worker should acquire lock promptly after unlock");
         t.join().unwrap();
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn fs_unpinned_write_bounded_read_and_error_paths() {
+        let tmp = TempDir::new("yindle-fs-cov-").expect("TempDir::new");
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+
+        // 1. `atomic_write_unpinned`: sync=true, sync=false, missing parent, and rename-over-dir
+        //    (which triggers `TempCleanup::drop`).
+        let dst_sync = root.join("unpinned-sync.txt");
+        fs::atomic_write_unpinned(&root, &dst_sync, "unpinned-sync.txt", b"s1", 0o600, true)
+            .expect("unpinned sync");
+        assert_eq!(std::fs::read(&dst_sync).unwrap(), b"s1");
+        assert_eq!(
+            std::fs::metadata(&dst_sync).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        let dst_nosync = root.join("unpinned-nosync.txt");
+        fs::atomic_write_unpinned(
+            &root,
+            &dst_nosync,
+            "unpinned-nosync.txt",
+            b"s2",
+            0o640,
+            false,
+        )
+        .expect("unpinned nosync");
+        assert_eq!(std::fs::read(&dst_nosync).unwrap(), b"s2");
+        assert_eq!(
+            std::fs::metadata(&dst_nosync).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+
+        let missing_dir = root.join("missing-parent");
+        assert!(fs::atomic_write_unpinned(
+            &missing_dir,
+            &missing_dir.join("x"),
+            "x",
+            b"y",
+            0o600,
+            false,
+        )
+        .is_err());
+
+        let target_dir = root.join("existing-dir");
+        std::fs::create_dir(&target_dir).unwrap();
+        assert!(fs::atomic_write_unpinned(
+            &root,
+            &target_dir,
+            "existing-dir",
+            b"fail",
+            0o600,
+            false,
+        )
+        .is_err());
+        // TempCleanup must remove the temporary file after rename failure.
+        let leftover: Vec<_> = std::fs::read_dir(&root)
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(".existing-dir.tmp.")
+            })
+            .collect();
+        assert!(leftover.is_empty());
+
+        // 2. `atomic_write_secure` inside a read-only dir (`openat` EACCES) and over an existing
+        //    directory (`renameat` EISDIR -> `DirTempCleanup::drop`).
+        assert!(atomic_write_secure(&target_dir, b"dir-fail", 0o600, false).is_err());
+        let ro_dir = root.join("ro");
+        std::fs::create_dir(&ro_dir).unwrap();
+        let ro_src = ro_dir.join("old.txt");
+        std::fs::write(&ro_src, b"keep").unwrap();
+        std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        if euid() != 0 {
+            assert!(atomic_write_secure(&ro_dir.join("denied.txt"), b"x", 0o600, false).is_err());
+            // `rename_noreplace_link_fallback`: hard_link succeeds into writable dir, then
+            // `remove_file(old)` fails with EACCES -> cleans up `new` and returns Err!
+            let moved_dst = root.join("moved-fail.txt");
+            assert!(fs::rename_noreplace_link_fallback(&ro_src, &moved_dst).is_err());
+            assert!(!moved_dst.exists());
+        }
+        std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        // Write-only dir (`0o200`) triggers `open_parent_dir_for_pinning` EACCES fallback on macOS.
+        #[cfg(target_os = "macos")]
+        {
+            let wo_dir = root.join("wo");
+            std::fs::create_dir(&wo_dir).unwrap();
+            std::fs::set_permissions(&wo_dir, std::fs::Permissions::from_mode(0o200)).unwrap();
+            let _ = atomic_write_secure(&wo_dir.join("f"), b"x", 0o600, false);
+            std::fs::set_permissions(&wo_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+
+        // 3. `open_write_nofollow` on non-regular `/dev/null` and NUL paths across fs helpers,
+        //    `clear_nonblock` when already clear, `read_file_bounded_inner` on `/dev/null`
+        //    (+ `/proc/version` dynamic limit on Linux), `TempDir::new_in` on missing/NUL parent,
+        //    `create_dir_all_secure` in read-only dir, and `openat_regular_nofollow` create=true.
+        assert!(open_write_nofollow(std::path::Path::new("/tmp/bad\0w"), false, 0).is_err());
+        assert!(open_append_nofollow(std::path::Path::new("/tmp/bad\0a"), 0o600).is_err());
+        assert!(
+            atomic_write_secure(std::path::Path::new("/tmp/bad\0dir/f"), b"x", 0o600, false)
+                .is_err()
+        );
+        assert!(
+            fs::atomic_write_unpinned(&root, &dst_sync, "bad\0name", b"x", 0o600, false).is_err()
+        );
+        assert!(open_char_device_noctty(std::path::Path::new("/dev/bad\0c"), false).is_err());
+        assert!(open_char_device_nonblock(&root.join("no-such-dev"), false).is_err());
+        assert!(open_dir_nofollow(std::path::Path::new("/tmp/bad\0d")).is_err());
+        assert!(TempDir::new_in(std::path::Path::new("/tmp/bad\0parent"), "pfx-").is_err());
+        std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        if euid() != 0 {
+            assert!(create_dir_all_secure(&ro_dir.join("sub/nested"), 0o700).is_err());
+        }
+        std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        assert_eq!(
+            open_write_nofollow(std::path::Path::new("/dev/null"), false, 0)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        let reg_file = std::fs::File::open(&dst_sync).unwrap();
+        clear_nonblock(&reg_file).expect("clear_nonblock when already blocking is a no-op");
+        let devnull_ro = std::fs::File::open("/dev/null").unwrap();
+        assert_eq!(
+            fs::read_file_bounded_inner(devnull_ro, 64)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        #[cfg(target_os = "linux")]
+        {
+            // `/proc/version` reports st_size == 0 while yielding > 2 bytes, exercising the
+            // post-read dynamic size guard in `read_file_bounded_inner`.
+            if std::path::Path::new("/proc/version").exists() {
+                assert_eq!(
+                    read_file_nofollow_bounded(std::path::Path::new("/proc/version"), 2)
+                        .unwrap_err()
+                        .kind(),
+                    std::io::ErrorKind::InvalidData
+                );
+            }
+            // Also verify `open_no_symlinks` on missing path hits Linux `openat2` error return.
+            assert!(open_no_symlinks(root.join("no-such-openat2"), libc::O_RDONLY).is_err());
+        }
+        assert!(TempDir::new_in(&missing_dir, "pfx-").is_err());
+
+        let dir_fd = open_dir_nofollow(&root).unwrap();
+        let mut created = openat_regular_nofollow(&dir_fd, "created.txt", true, true, 0o600)
+            .expect("openat_regular_nofollow create");
+        std::io::Write::write_all(&mut created, b"new").unwrap();
+        assert_eq!(std::fs::read(root.join("created.txt")).unwrap(), b"new");
+        // Relative `./.` path exercises `Component::CurDir` in `open_no_symlinks_fallback`.
+        assert!(fs::open_no_symlinks_fallback(std::path::Path::new("./."), libc::O_RDONLY).is_ok());
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn nss_dynamic_sym_crypt_r_cstr_and_linux_shadow_edges() {
+        unsafe extern "C" fn stub_crypt_ok(
+            _k: *const libc::c_char,
+            _s: *const libc::c_char,
+            _d: *mut libc::c_void,
+        ) -> *mut libc::c_char {
+            c"$6$salt$stubhash".as_ptr().cast_mut()
+        }
+        unsafe extern "C" fn stub_crypt_null(
+            _k: *const libc::c_char,
+            _s: *const libc::c_char,
+            _d: *mut libc::c_void,
+        ) -> *mut libc::c_char {
+            std::ptr::null_mut()
+        }
+        unsafe extern "C" fn stub_crypt_star(
+            _k: *const libc::c_char,
+            _s: *const libc::c_char,
+            _d: *mut libc::c_void,
+        ) -> *mut libc::c_char {
+            c"*0".as_ptr().cast_mut()
+        }
+        unsafe extern "C" fn stub_crypt_empty(
+            _k: *const libc::c_char,
+            _s: *const libc::c_char,
+            _d: *mut libc::c_void,
+        ) -> *mut libc::c_char {
+            c"".as_ptr().cast_mut()
+        }
+        #[cfg(target_os = "linux")]
+        unsafe extern "C" fn stub_gensalt_star(
+            _p: *const libc::c_char,
+            _c: libc::c_ulong,
+            _r: *const libc::c_char,
+            _nr: libc::c_int,
+            out: *mut libc::c_char,
+            out_size: libc::c_int,
+        ) -> *mut libc::c_char {
+            if out.is_null() || out_size < 3 {
+                return std::ptr::null_mut();
+            }
+            // SAFETY: `out` has at least 3 writable bytes.
+            unsafe {
+                *out = b'*'.cast_signed();
+                *out.add(1) = b'0'.cast_signed();
+                *out.add(2) = 0;
+            }
+            out
+        }
+
+        // 1. `resolve_sym_dynamic`: real library hit, missing symbol (`dlclose`), missing lib,
+        //    and `RTLD_DEFAULT` hit + miss.
+        #[cfg(target_os = "macos")]
+        let sys_lib = c"libSystem.B.dylib";
+        #[cfg(not(target_os = "macos"))]
+        let sys_lib = c"libc.so.6";
+        assert!(nss::resolve_sym_dynamic(&[sys_lib], c"getpid", false).is_some());
+        assert!(nss::resolve_sym_dynamic(&[sys_lib], c"yindle_missing_sym_xyz", false).is_none());
+        assert!(
+            nss::resolve_sym_dynamic(&[c"libyindle_missing_xyz.so.99"], c"getpid", false).is_none()
+        );
+        assert!(nss::resolve_sym_dynamic(&[], c"getpid", true).is_some());
+        assert!(nss::resolve_sym_dynamic(&[], c"yindle_missing_sym_xyz", true).is_none());
+
+        // 2. `ZeroizingString` Deref + Debug.
+        let zs = ZeroizingString::new("top-secret".into());
+        let deref_s: &str = &zs;
+        assert_eq!(deref_s, "top-secret");
+        assert!(format!("{zs:?}").contains("redacted"));
+
+        // 3. `crypt_r_cstr` + `zeroize_words` across valid, NULL, `*0`, and empty returns.
+        assert_eq!(
+            nss::crypt_r_cstr(stub_crypt_ok, c"pw", c"$6$salt$")
+                .unwrap()
+                .as_str(),
+            "$6$salt$stubhash"
+        );
+        assert!(nss::crypt_r_cstr(stub_crypt_null, c"pw", c"$6$salt$").is_none());
+        assert!(nss::crypt_r_cstr(stub_crypt_star, c"pw", c"$6$salt$").is_none());
+        assert!(nss::crypt_r_cstr(stub_crypt_empty, c"pw", c"$6$salt$").is_none());
+
+        // 4. `is_erange` errno fallback + `groups_for_user_gid` NUL & small cap growth +
+        //    `TimingFloorWindow` cap eviction.
+        nss::clear_errno();
+        assert!(!nss::is_erange(-1));
+        #[cfg(target_os = "linux")]
+        // SAFETY: `__errno_location` returns a valid thread-local errno pointer.
+        unsafe {
+            *libc::__errno_location() = libc::ERANGE;
+        }
+        #[cfg(any(target_os = "macos", target_os = "freebsd"))]
+        // SAFETY: `__error` returns a valid thread-local errno pointer.
+        unsafe {
+            *libc::__error() = libc::ERANGE;
+        }
+        assert!(nss::is_erange(-1));
+        nss::clear_errno();
+
+        assert_eq!(
+            nss::groups_for_user_gid("bad\0user", 0, 16),
+            [] as [String; 0]
+        );
+        // `constant_time_eq` with `a.len() < b.len()` and `a.len() > b.len()`.
+        assert!(!constant_time_eq(b"a", b"abc"));
+        assert!(!constant_time_eq(b"abcd", b"ab"));
+        assert!(constant_time_eq(b"same", b"same"));
+        // `resolve_user_by_name_with_ops` & `resolve_user_by_uid_with_ops` mismatch branches.
+        let by_name_some = |_: &str| Some((100, 100));
+        let by_name_none = |_: &str| None;
+        let by_uid_some = |_: u32| Some(("alice".into(), 100));
+        let by_uid_none = |_: u32| None;
+        let empty_groups = |_: &str, _: u32| Vec::new();
+        assert!(nss::resolve_user_by_name_with_ops(
+            "alice",
+            by_name_some,
+            by_uid_some,
+            empty_groups
+        )
+        .is_some());
+        assert!(nss::resolve_user_by_name_with_ops(
+            "alice",
+            by_name_none,
+            by_uid_some,
+            empty_groups
+        )
+        .is_none());
+        assert!(nss::resolve_user_by_name_with_ops(
+            "alice",
+            by_name_some,
+            by_uid_none,
+            empty_groups
+        )
+        .is_none());
+        assert!(
+            nss::resolve_user_by_uid_with_ops(100, by_uid_none, by_name_some, empty_groups)
+                .is_none()
+        );
+        assert!(nss::check_password_with_identity_ops(
+            "alice",
+            "pw",
+            by_name_some,
+            |_, _| true,
+            |_| None,
+        )
+        .is_none());
+        assert!(nss::epoch_days_from_time(std::time::UNIX_EPOCH).is_none());
+        if let Some(me) = name_of_uid(euid()) {
+            let _ = nss::groups_for_user_gid(&me, egid(), 1);
+        }
+
+        let mut win = nss::TimingFloorWindow::new();
+        let now = std::time::Instant::now();
+        let ttl = std::time::Duration::from_secs(60);
+        for i in 0..=nss::TIMING_WINDOW_CAP {
+            win.record_with_ttl(
+                now,
+                std::time::Duration::from_millis(25 + u64::try_from(i).unwrap_or(0)),
+                ttl,
+            );
+        }
+        assert!(
+            win.current_floor_with_ttl(now, nss::MIN_TIMING_FLOOR, ttl) >= nss::MIN_TIMING_FLOOR
+        );
+
+        // 5. Linux-only shadow & dummy crypt fallback branches.
+        #[cfg(target_os = "linux")]
+        {
+            assert!(nss::gensalt_setting(stub_gensalt_star, Some(c"$6$"), 0).is_none());
+
+            let fallback_dummy = nss::select_dummy_crypt_setting(stub_crypt_null);
+            assert_eq!(fallback_dummy.min_duration, nss::MIN_TIMING_FLOOR);
+
+            let valid_entry = nss::ShadowEntry {
+                pwdp: "$6$salt0123456789$validhashpayload".into(),
+                lstchg: 19_000,
+                max: 99_999,
+                inact: -1,
+                expire: -1,
+            };
+            let (matched, dur) = nss::verify_shadow_entry_inner(
+                stub_crypt_null,
+                c"$6$dummy$",
+                Some(valid_entry),
+                "pw",
+                Some(20_000),
+            );
+            assert!(!matched);
+            assert!(dur.is_none());
+            assert!(!check_password("+invalid", "pw"));
+            assert!(!check_password("definitely-not-a-user-xyz", "pw"));
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn sandbox_pam_termios_net_and_systemd_edges() {
+        struct FailPrivOps {
+            fail_at: &'static str,
+        }
+        impl sandbox::PrivDropOps for FailPrivOps {
+            fn initgroups(&mut self, _: &std::ffi::CStr, _: u32) -> std::io::Result<()> {
+                if self.fail_at == "initgroups" {
+                    Err(std::io::Error::other("initgroups fail"))
+                } else {
+                    Ok(())
+                }
+            }
+            fn clear_groups(&mut self) -> std::io::Result<()> {
+                if self.fail_at == "clear_groups" {
+                    Err(std::io::Error::other("clear_groups fail"))
+                } else {
+                    Ok(())
+                }
+            }
+            fn setgid(&mut self, _: u32) -> std::io::Result<()> {
+                if self.fail_at == "setgid" {
+                    Err(std::io::Error::other("setgid fail"))
+                } else {
+                    Ok(())
+                }
+            }
+            fn setuid(&mut self, _: u32) -> std::io::Result<()> {
+                if self.fail_at == "setuid" {
+                    Err(std::io::Error::other("setuid fail"))
+                } else {
+                    Ok(())
+                }
+            }
+            fn get_process_ids(&self) -> std::io::Result<sandbox::ProcessIds> {
+                Err(std::io::Error::other("get_ids fail"))
+            }
+            fn no_new_privs(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        unsafe extern "C" fn s_start(
+            _: *const libc::c_char,
+            _: *const libc::c_char,
+            _: *const pam::PamConv,
+            pamh: *mut *mut pam::PamHandle,
+        ) -> libc::c_int {
+            static mut FAKE_H: u8 = 0;
+            // SAFETY: caller passes valid `pamh` out-pointer.
+            unsafe {
+                *pamh = (&raw mut FAKE_H).cast::<pam::PamHandle>();
+            }
+            0
+        }
+        unsafe extern "C" fn s_auth(_: *mut pam::PamHandle, _: libc::c_int) -> libc::c_int {
+            0
+        }
+        unsafe extern "C" fn s_get(
+            _: *const pam::PamHandle,
+            _: libc::c_int,
+            _: *mut *const libc::c_void,
+        ) -> libc::c_int {
+            7
+        }
+        unsafe extern "C" fn s_set(
+            _: *mut pam::PamHandle,
+            _: libc::c_int,
+            _: *const libc::c_void,
+        ) -> libc::c_int {
+            0
+        }
+
+        // 1. `open_pty_pair` + `Termios` modem bits + `tcsetattr_retry` error path.
+        let (mut master, slave, slave_path) = open_pty_pair().expect("open_pty_pair");
+        assert!(slave_path.starts_with("/dev/"));
+        let sfd = slave.as_raw_fd();
+        let tio = Termios::get(sfd).expect("Termios::get on PTY slave");
+        let _ = Termios::get_modem_bits(sfd);
+        let _ = Termios::is_dsr_ready(sfd);
+        assert!(termios::tcsetattr_retry(-1, tio.raw_ref()).is_err());
+        #[cfg(target_os = "linux")]
+        {
+            let mut bad_tio = tio.clone();
+            let _ = bad_tio.try_set_baud(0x7fff_ffff);
+        }
+        // Verify master/slave round-trip without blocking.
+        let mut raw_tio = tio.clone();
+        raw_tio.set_raw();
+        assert!(raw_tio.set(sfd));
+        std::io::Write::write_all(&mut master, b"Z").unwrap();
+        let mut ch = [0u8; 1];
+        std::io::Read::read_exact(&mut (&slave), &mut ch).unwrap();
+        assert_eq!(ch, [b'Z']);
+        assert!(tio.set(sfd));
+
+        // 2. `net::set_socket_timeouts`: sub-microsecond rounds up to 1us cleanly.
+        let (u1, _u2) = UnixStream::pair().unwrap();
+        set_socket_timeouts(u1.as_raw_fd(), std::time::Duration::from_nanos(500))
+            .expect("sub-microsecond timeout clamps to 1us");
+
+        // 3. `pam`: corrupt shared library file (`LoadFailed` on Linux), NULL `resp` guard,
+        //    and `PamApiCache` concurrent double-checked lock paths (both Ok and Absent).
+        let tmp = TempDir::new("yindle-edges-").expect("TempDir::new");
+        let corrupt_lib = tmp.path().join("corrupt.so");
+        std::fs::write(&corrupt_lib, b"not-an-elf-or-macho").unwrap();
+        let c_corrupt = CString::new(corrupt_lib.to_str().unwrap()).unwrap();
+        let corrupt_res = pam::load_pam_from(&[c_corrupt.as_c_str()]);
+        #[cfg(target_os = "linux")]
+        assert_eq!(corrupt_res.err(), Some(pam::PamLoadError::LoadFailed));
+        #[cfg(not(target_os = "linux"))]
+        assert!(corrupt_res.is_err());
+
+        // `pam_conv_cb` with NULL `resp` fails safely without dereferencing.
+        // SAFETY: passing NULL `resp` exercises the null-guard path in `pam_conv_cb`.
+        let null_resp_rc = unsafe {
+            pam::pam_conv_cb(
+                1,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        assert_ne!(null_resp_rc, 0);
+
+        let dummy_api = pam::PamApi {
+            start: s_start,
+            authenticate: s_auth,
+            acct_mgmt: s_auth,
+            get_item: s_get,
+            set_item: s_set,
+            end: s_auth,
+        };
+        // Exercise all 4 stub callbacks cleanly through `run_pam_with_api_and_rhost`.
+        assert_eq!(
+            pam::run_pam_with_api_and_rhost(dummy_api, "cups", "alice", "pw", Some("127.0.0.1")),
+            PamOutcome::Denied(7)
+        );
+        // `is_dlopen_absent` secondary phrasing patterns on Linux & macOS.
+        assert!(pam::is_dlopen_absent(
+            "libpam.2.dylib",
+            None,
+            Some("dlopen(libpam.2.dylib, 5): no such file or directory")
+        ));
+        assert!(pam::is_dlopen_absent(
+            "libpam.so.0",
+            None,
+            Some("error loading libpam.so.0: No such file or directory")
+        ));
+        assert!(pam::is_dlopen_absent(
+            "libpam.so.0",
+            Some(libc::ENOENT),
+            None
+        ));
+
+        let cache_ok = std::sync::Arc::new(pam::PamApiCache::new());
+        let now = std::time::Instant::now();
+        let ttl = std::time::Duration::from_secs(30);
+        let c1 = std::sync::Arc::clone(&cache_ok);
+        let (tx1, rx1) = std::sync::mpsc::channel();
+        let t1 = std::thread::spawn(move || {
+            c1.load_with(now, ttl, || {
+                tx1.send(()).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(30));
+                Ok(dummy_api)
+            })
+            .is_ok()
+        });
+        rx1.recv().unwrap();
+        assert!(cache_ok.load_with(now, ttl, || Ok(dummy_api)).is_ok());
+        assert!(t1.join().unwrap());
+
+        let cache_abs = std::sync::Arc::new(pam::PamApiCache::new());
+        let c2 = std::sync::Arc::clone(&cache_abs);
+        let (tx2, rx2) = std::sync::mpsc::channel();
+        let t2 = std::thread::spawn(move || {
+            c2.load_with(now, ttl, || {
+                tx2.send(()).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(30));
+                Err(pam::PamLoadError::Absent)
+            })
+            .err()
+        });
+        rx2.recv().unwrap();
+        let abs_res = cache_abs.load_with(now, ttl, || Err(pam::PamLoadError::Absent));
+        assert_eq!(abs_res.err(), Some(pam::PamLoadError::Absent));
+        assert_eq!(t2.join().unwrap(), Some(pam::PamLoadError::Absent));
+
+        // `drop_privileges_with_ops` & `drop_group_privileges_with_ops` error propagation.
+        for fail_at in ["initgroups", "setgid", "setuid", "get_ids"] {
+            let mut ops = FailPrivOps { fail_at };
+            assert!(sandbox::drop_privileges_with_ops(100, 100, Some("alice"), &mut ops).is_err());
+        }
+        assert!(sandbox::drop_privileges_with_ops(
+            100,
+            100,
+            None,
+            &mut FailPrivOps {
+                fail_at: "clear_groups",
+            }
+        )
+        .is_err());
+        for fail_at in ["clear_groups", "setgid", "get_ids"] {
+            let mut ops = FailPrivOps { fail_at };
+            assert!(sandbox::drop_group_privileges_with_ops(100, &mut ops).is_err());
+        }
+        assert!(sandbox::PrivDropOps::no_new_privs(&mut FailPrivOps { fail_at: "" }).is_ok());
+        #[cfg(target_os = "macos")]
+        {
+            // Overflowing `gid > c_int::MAX` triggers InvalidInput in macOS `initgroups`.
+            let mut os_ops = sandbox::OsPrivDropOps;
+            assert_eq!(
+                sandbox::PrivDropOps::initgroups(&mut os_ops, c"root", u32::MAX)
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::InvalidInput
+            );
+        }
+
+        // `sd_listen_fds_from` with matching `LISTEN_PID` & `LISTEN_FDS=1` on a guaranteed-closed fd.
+        {
+            let _env_guard = ENV_LOCK.lock().unwrap();
+            std::env::set_var("LISTEN_PID", std::process::id().to_string());
+            std::env::set_var("LISTEN_FDS", "1");
+            std::env::set_var("LISTEN_FDNAMES", "ipp");
+            assert_eq!(systemd::sd_listen_fds_from(999_999).len(), 0);
+            assert!(std::env::var_os("LISTEN_PID").is_none());
+            assert!(std::env::var_os("LISTEN_FDS").is_none());
+            assert!(std::env::var_os("LISTEN_FDNAMES").is_none());
+        }
+
+        // 4. `sandbox`: `open_exec_nofollow` missing + symlink loop (`ELOOP`), `kill_pid` &
+        //    `kill_process_group` ESRCH, `apply_child_fd_mappings` EBADF errors, macOS
+        //    `RLIMIT_AS` EINVAL tolerance, and Linux `create_landlock_ruleset(0, 0)` EINVAL.
+        assert!(open_exec_nofollow(tmp.path().join("no-such-bin")).is_err());
+        let loop_a = tmp.path().join("loop_a");
+        let loop_b = tmp.path().join("loop_b");
+        std::os::unix::fs::symlink(&loop_b, &loop_a).unwrap();
+        std::os::unix::fs::symlink(&loop_a, &loop_b).unwrap();
+        assert_eq!(
+            open_exec_nofollow(loop_a.join("bin")).unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+
+        let mut short_child = std::process::Command::new("/bin/sh")
+            .args(["-c", "exit 0"])
+            .spawn()
+            .unwrap();
+        let dead_pid = short_child.id();
+        let _ = short_child.wait();
+        assert!(kill_pid(dead_pid, 0).is_err());
+        assert!(kill_process_group(dead_pid, 0).is_err());
+
+        // SAFETY: negative fds fail safely with `EBADF` without modifying valid descriptors.
+        unsafe {
+            assert!(sandbox::apply_child_fd_mappings(&mut [(-1, 210), (210, 211)]).is_err());
+            assert!(sandbox::apply_child_fd_mappings(&mut [(-1, -1)]).is_err());
+            assert!(sandbox::apply_child_fd_mappings(&mut [(-1, 210)]).is_err());
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            // On macOS, `RLIMIT_AS` below current virtual size returns `EINVAL` and is skipped.
+            let tiny_as = Rlimits {
+                address_space_bytes: Some(1024),
+                ..Rlimits::default()
+            };
+            set_rlimits(&tiny_as).expect("macOS RLIMIT_AS EINVAL is tolerated");
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            if landlock_abi_version().is_some() {
+                assert!(sandbox::create_landlock_ruleset(0, 0).is_err());
+            }
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn sys_security_boundary_and_error_matrix() {
+        // 1. Username validation boundaries (`NSS-02` / `PAM-USER-01`).
+        let max_valid = "a".repeat(MAX_USERNAME_LEN);
+        let over_max = "a".repeat(MAX_USERNAME_LEN + 1);
+        assert!(is_valid_username(&max_valid));
+        assert!(!is_valid_username(&over_max));
+        assert!(!is_valid_username(""));
+        for good in ["root", "user.name", "user_1-2", "A0._-z"] {
+            assert!(is_valid_username(good), "should accept {good}");
+        }
+        for bad in [
+            "+nis", "-flag", "a b", "a:b", "a/b", "a\nb", "a\rb", "a\x7fb", "a\0b", "café",
+        ] {
+            assert!(!is_valid_username(bad), "should reject {bad:?}");
+        }
+
+        // 2. Shadow hash allowlist & expiry matrix (`shadow(5)`).
+        for prefix in [
+            "$5$",
+            "$6$",
+            "$2a$",
+            "$2b$",
+            "$2y$",
+            "$y$",
+            "$gy$",
+            "$7$",
+            "$argon2i$",
+            "$argon2d$",
+            "$argon2id$",
+        ] {
+            let h = format!("{prefix}salt$payload");
+            assert!(is_shadow_entry_usable(&h, 19_000, 90, -1, -1, 19_090));
+            assert!(!is_shadow_entry_usable(&h, 19_000, 90, -1, -1, 19_091));
+            assert!(!is_shadow_entry_usable(&h, 0, 90, -1, -1, 19_000));
+            assert!(!is_shadow_entry_usable(&h, 19_000, -1, -1, 19_000, 19_000));
+            assert!(is_shadow_entry_usable(&h, 19_000, -1, -1, 19_001, 19_000));
+            assert!(!is_shadow_entry_usable(prefix, 19_000, -1, -1, -1, 19_000));
+        }
+        for weak in [
+            "",
+            "!",
+            "!!",
+            "*",
+            "*LK*",
+            "x",
+            "aa12345678901",
+            "_J9..rasmBYk8r9AiWNc",
+            "$1$salt$hash",
+            "$apr1$salt$hash",
+            "$md5$salt$hash",
+            "$3$nt$hash",
+            "$sha1$salt$hash",
+        ] {
+            assert!(!is_shadow_entry_usable(weak, 19_000, -1, -1, -1, 19_000));
+        }
+
+        // 3. All 18 supported POSIX baud rates + rejected rates.
+        for rate in [
+            50, 75, 110, 134, 150, 200, 300, 600, 1200, 1800, 2400, 4800, 9600, 19_200, 38_400,
+            57_600, 115_200, 230_400,
+        ] {
+            assert!(Termios::baud(rate).is_some(), "rate {rate} must map");
+        }
+        for bad_rate in [0, 1, 9601, 115_201, u32::MAX] {
+            assert!(Termios::baud(bad_rate).is_none());
+        }
+
+        // 4. Landlock dot-component & nofollow policy matrix.
+        for dotted in [".", "..", "/a/./b", "/a/../b", "a/.", "a/.."] {
+            assert!(path_has_dot_components(std::path::Path::new(dotted)));
+        }
+        for clean in ["/usr/lib", "/var/spool/cups", "/a/.hidden", "/a/..hidden"] {
+            assert!(!path_has_dot_components(std::path::Path::new(clean)));
+        }
+        assert!(!sandbox::landlock_rule_should_nofollow(
+            std::path::Path::new("/usr"),
+            landlock_access::READ_EXEC,
+        ));
+        assert!(sandbox::landlock_rule_should_nofollow(
+            std::path::Path::new("/usr"),
+            landlock_access::READ_WRITE,
+        ));
+        assert!(sandbox::landlock_rule_should_nofollow(
+            std::path::Path::new("/tmp/custom"),
+            landlock_access::READ_ONLY,
+        ));
+
+        // 5. Socket helpers & zeroization edge cases.
+        let v4 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let null_f = std::fs::File::open("/dev/null").unwrap();
+        assert_eq!(socket_family(v4.as_raw_fd()), libc::AF_INET);
+        assert_eq!(socket_family(-1), -1);
+        assert!(peer_cred(null_f.as_raw_fd()).is_none());
+        assert!(peer_cred(-1).is_none());
+        assert_eq!(
+            set_socket_timeouts(-1, std::time::Duration::from_secs(1))
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            set_socket_timeouts(v4.as_raw_fd(), std::time::Duration::ZERO)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        assert!(
+            set_socket_timeouts(null_f.as_raw_fd(), std::time::Duration::from_secs(1)).is_err()
+        );
+
+        let mut empty_v: Vec<u8> = Vec::new();
+        zeroize_vec(&mut empty_v);
+        assert_eq!(empty_v, [] as [u8; 0]);
+        let mut spare_v = Vec::with_capacity(32);
+        spare_v.extend_from_slice(b"secret-payload");
+        zeroize_vec(&mut spare_v);
+        assert_eq!(spare_v, [] as [u8; 0]);
+        let mut s = String::with_capacity(32);
+        s.push_str("secret-string");
+        zeroize_string(&mut s);
+        assert_eq!(s, "");
     }
 }
