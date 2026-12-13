@@ -50,7 +50,7 @@ pub const fn is_admin_operation(op_id: u16) -> bool {
 /// (`CRYPTO-03`).
 ///
 /// Rejects control characters, backslashes, percent-encoded dot/slash tricks,
-/// `..` escapes above root, and non-`/admin` endpoints such as `/` or
+/// any `..` traversal segment, and non-`/admin` endpoints such as `/` or
 /// `/printers/<name>`.
 #[must_use]
 pub fn is_admin_request_path(raw_path: &str) -> bool {
@@ -67,10 +67,7 @@ pub fn is_admin_request_path(raw_path: &str) -> bool {
             continue;
         }
         if seg == ".." {
-            if segs.pop().is_none() {
-                return false;
-            }
-            continue;
+            return false;
         }
         // Reject percent-encoding in the admin path segment so `/%61dmin` or
         // `/admin/%2e%2e/` can never smuggle past `<Location /admin>` checks.
@@ -1495,5 +1492,15 @@ mod tests {
         assert!(check_job_limits_and_quotas(&ctx, &p, "alice", 0, 0).is_err());
         ctx.max_copies = 5;
         assert!(check_job_limits_and_quotas(&ctx, &p, "alice", 0, 6).is_err());
+    }
+
+    #[test]
+    fn is_admin_request_path_rejects_dotdot_segments() {
+        assert!(is_admin_request_path("/admin"));
+        assert!(is_admin_request_path("/admin/"));
+        assert!(!is_admin_request_path("/printers/../admin"));
+        assert!(!is_admin_request_path("/printers/../admin/"));
+        assert!(!is_admin_request_path("/admin/sub/.."));
+        assert!(!is_admin_request_path("/../admin"));
     }
 }

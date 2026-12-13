@@ -2774,8 +2774,8 @@ async fn precheck_http_request(
     }
 
     // 2. Resolve matching `<Location>` BEFORE parsing/verifying `Authorization` (M-1, AUTH-06).
-    //    Pre-auth ordering invariant (AUTH-06):
-    //      (a) Host ACL under `Satisfy All` -> `403 Forbidden` (denied hosts never see 426/501/401)
+    //    Pre-auth ordering invariant (AUTH-06, CRYPTO-04):
+    //      (a) Host ACL under `Satisfy All` or `Satisfy Any` without `Require` -> `403 Forbidden` (denied hosts never see 426/501/401)
     //      (b) `Encryption Required|Always` -> `426 Upgrade Required` (zero credential parsing/PAM before TLS)
     //      (c) Unimplemented/incompatible `AuthType` -> `501 Not Implemented` / `403 Forbidden`
     //      (d) Credential check -> `429 Too Many Requests` / `401 Unauthorized`
@@ -2801,9 +2801,12 @@ async fn precheck_http_request(
         ));
     };
 
-    // Evaluate host ACL first under `Satisfy All` so disallowed hosts never leak 401/426 oracles.
+    // Evaluate host ACL first under `Satisfy All` or when no `Require` rule is configured
+    // (`CRYPTO-04`: `Satisfy Any` without `Require` cannot satisfy access via auth) so
+    // disallowed hosts never leak 401/426/501 oracles or trigger credential verification.
+    let loc_requires_auth = loc.auth_level != AuthLevel::Anon || !loc.names.is_empty();
     let host_ok = authz::host_allowed(loc, conn.client_addr, peer_host);
-    if !host_ok && loc.satisfy == Satisfy::All {
+    if !host_ok && (loc.satisfy == Satisfy::All || !loc_requires_auth) {
         return PrecheckDecision::Respond(deny_response_with_log(
             state,
             conn,
@@ -2835,7 +2838,6 @@ async fn precheck_http_request(
         return PrecheckDecision::Respond(resp);
     }
 
-    let loc_requires_auth = loc.auth_level != AuthLevel::Anon || !loc.names.is_empty();
     let loc_effective_auth = authz::resolve_auth_type(loc.auth_type, cfg.cupsd.default_auth_type);
     if loc.satisfy == Satisfy::All || !host_ok {
         if loc.auth_type == AuthType::Negotiate
@@ -7242,6 +7244,119 @@ WebInterface Yes
             .await
             .unwrap()
             .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn crypto04_satisfy_any_without_require_denies_host_before_tls_and_auth() {
+        let dir = tmp_dir("crypto04_satisfy_any_no_req");
+        let conf = "\
+ServerName localhost
+DefaultAuthType Basic
+<Location />
+  Order allow,deny
+  Allow from 127.0.0.1
+</Location>
+<Location /any-no-req.html>
+  Encryption Required
+  Order deny,allow
+  Deny from all
+  Allow from 127.0.0.1
+  Satisfy Any
+</Location>
+<Location /any-no-req-none.html>
+  Encryption Required
+  AuthType None
+  Order deny,allow
+  Deny from all
+  Allow from 127.0.0.1
+  Satisfy Any
+</Location>
+";
+        let state = test_state(&dir, conf);
+        std::fs::write(dir.join("doc-root").join("any-no-req.html"), b"local-ok").unwrap();
+        std::fs::write(
+            dir.join("doc-root").join("any-no-req-none.html"),
+            b"local-none-ok",
+        )
+        .unwrap();
+
+        let remote_plain = ConnContext {
+            local: false,
+            port: 631,
+            client_addr: "203.0.113.9".parse().unwrap(),
+            peer_host: None,
+            peer_uid: None,
+            encrypted: false,
+            peer_cert: None,
+        };
+        let remote_tls = ConnContext {
+            encrypted: true,
+            ..remote_plain.clone()
+        };
+
+        // 1. Plaintext host-denied peer on `Satisfy Any` without `Require` + `Encryption Required`
+        //    must get `403 Forbidden` immediately (NOT `426 Upgrade Required`!).
+        for path in ["/any-no-req.html", "/any-no-req-none.html"] {
+            let r_plain = dispatch_http_request(
+                Arc::clone(&state),
+                remote_plain.clone(),
+                make_req(Method::Get, path, &[], vec![]),
+            )
+            .await;
+            assert_eq!(r_plain.status, StatusCode::FORBIDDEN, "path={path}");
+            assert!(r_plain.headers.get("upgrade").is_none());
+        }
+
+        // 2. TLS host-denied peer presenting invalid Basic credentials must get `403 Forbidden`
+        //    repeatedly without entering `verify_request_credentials` (never `401` or `429`).
+        for _ in 0..12 {
+            let r_tls = dispatch_http_request(
+                Arc::clone(&state),
+                remote_tls.clone(),
+                make_req(
+                    Method::Get,
+                    "/any-no-req.html",
+                    &[("Authorization", "Basic bm9ib2R5Ondyb25n")],
+                    vec![],
+                ),
+            )
+            .await;
+            assert_eq!(r_tls.status, StatusCode::FORBIDDEN);
+            assert!(r_tls.headers.get("www-authenticate").is_none());
+        }
+
+        // 3. Allowed local peer still receives `426 Upgrade Required` over plaintext and `200 OK` over TLS.
+        let local_plain = ConnContext {
+            local: true,
+            port: 631,
+            client_addr: "127.0.0.1".parse().unwrap(),
+            peer_host: Some("localhost".into()),
+            peer_uid: None,
+            encrypted: false,
+            peer_cert: None,
+        };
+        let local_tls = ConnContext {
+            encrypted: true,
+            ..local_plain.clone()
+        };
+        let r_local_plain = dispatch_http_request(
+            Arc::clone(&state),
+            local_plain,
+            make_req(Method::Get, "/any-no-req.html", &[], vec![]),
+        )
+        .await;
+        assert_eq!(r_local_plain.status, StatusCode::UPGRADE_REQUIRED);
+
+        let r_local_tls = dispatch_http_request(
+            Arc::clone(&state),
+            local_tls,
+            make_req(Method::Get, "/any-no-req.html", &[], vec![]),
+        )
+        .await;
+        assert_eq!(r_local_tls.status, StatusCode::OK);
+        assert_eq!(r_local_tls.body, b"local-ok");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

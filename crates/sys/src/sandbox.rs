@@ -498,16 +498,18 @@ pub fn set_rlimits(limits: &Rlimits) -> io::Result<()> {
     ];
     for (res, val) in entries {
         if let Some(v) = val {
+            #[cfg(target_os = "macos")]
             if let Err(err) = apply_one_rlimit(res, v) {
                 // On macOS (especially Apple Silicon), processes map hundreds of
                 // GiB of virtual guard/dyld-shared-cache space at startup so
                 // XNU rejects `RLIMIT_AS` below current virtual size with `EINVAL`.
-                #[cfg(target_os = "macos")]
                 if res == libc::RLIMIT_AS && err.raw_os_error() == Some(libc::EINVAL) {
                     continue;
                 }
                 return Err(err);
             }
+            #[cfg(not(target_os = "macos"))]
+            apply_one_rlimit(res, v)?;
         }
     }
     Ok(())
@@ -1761,8 +1763,8 @@ pub fn kill_process_group(pgid: u32, sig: i32) -> io::Result<()> {
 /// and `dup2` (retrying `EINTR`).
 ///
 /// SAFETY: caller must ensure all `src` descriptors are live open descriptors,
-/// all `dst` descriptors are non-negative and distinct, and `pairs` is invoked
-/// in an isolated child process (or on test-owned descriptors).
+/// all `dst` descriptors are in `0..RawFd::MAX` and distinct, and `pairs` is
+/// invoked in an isolated child process (or on test-owned descriptors).
 pub(crate) unsafe fn apply_child_fd_mappings(pairs: &mut [(RawFd, RawFd)]) -> io::Result<()> {
     let mut max_dst: RawFd = 2;
     for &(_, dst) in pairs.iter() {
@@ -1770,9 +1772,10 @@ pub(crate) unsafe fn apply_child_fd_mappings(pairs: &mut [(RawFd, RawFd)]) -> io
             max_dst = dst;
         }
     }
+    // Zero-allocation error construction: `apply_child_fd_mappings` runs inside `pre_exec`.
     let min_temp_fd = max_dst
         .checked_add(1)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "target fd overflow"))?;
+        .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
 
     // Phase 1: move any source FD that collides with another mapping's target FD
     // to a temporary `FD_CLOEXEC` descriptor strictly above `max_dst`.
@@ -1830,7 +1833,7 @@ pub(crate) unsafe fn apply_child_fd_mappings(pairs: &mut [(RawFd, RawFd)]) -> io
 /// `pre_exec` hook.
 ///
 /// Behavior and invariants:
-/// - Validates upfront that all target FDs are non-negative and distinct
+/// - Validates upfront that all target FDs are in `0..RawFd::MAX` and distinct
 ///   (returning `InvalidInput` otherwise) and ensures every source [`OwnedFd`]
 ///   has `FD_CLOEXEC` set in the parent so unrelated threads/spawns never leak it.
 /// - Handles arbitrary collisions between source and target FDs (including
@@ -1846,10 +1849,10 @@ pub fn wire_child_fds(cmd: &mut Command, mappings: Vec<(OwnedFd, RawFd)>) -> io:
         return Ok(());
     }
     for (i, (src, dst)) in mappings.iter().enumerate() {
-        if *dst < 0 {
+        if *dst < 0 || *dst == RawFd::MAX {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                format!("target fd must be non-negative (got {dst})"),
+                format!("target fd must be in 0..RawFd::MAX (got {dst})"),
             ));
         }
         if mappings[..i].iter().any(|&(_, prev_dst)| prev_dst == *dst) {

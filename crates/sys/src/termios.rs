@@ -69,15 +69,19 @@ impl Termios {
         ok
     }
 
-    /// Configure raw binary mode (`cfmakeraw` + `CLOCAL | CREAD`) so binary
+    /// Configure raw binary mode (`cfmakeraw` + `CLOCAL | CREAD`, also
+    /// explicitly clearing `IXOFF | IXANY`, `ONLCR`, and `ECHOE`) so binary
     /// print streams (PCL, ESC/P, ZPL, raster, PostScript) pass unmodified
-    /// without `OPOST`/`ONLCR` newline expansion, canonical line buffering, or
-    /// echoing (BUG-BINS-08).
+    /// without `OPOST`/`ONLCR` newline expansion, canonical line buffering,
+    /// flow-control restarts, or echoing (BUG-BINS-08 / BUG-43).
     pub fn set_raw(&mut self) {
         // SAFETY: `&mut self.raw` is a valid initialized `libc::termios`.
         unsafe {
             libc::cfmakeraw(&raw mut self.raw);
         }
+        self.raw.c_iflag &= !(libc::IXOFF | libc::IXANY);
+        self.raw.c_oflag &= !libc::ONLCR;
+        self.raw.c_lflag &= !libc::ECHOE;
         self.raw.c_cflag |= libc::CLOCAL | libc::CREAD;
     }
 

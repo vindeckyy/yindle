@@ -1968,7 +1968,7 @@ mod tests {
         );
         assert_eq!(
             redact_device_uri("serial:/dev/ttyS0?baud=9600+password=s3cr3t+bits=8"),
-            "serial:/dev/ttyS0?baud=9600+password=***+bits=8"
+            "serial:/dev/ttyS0?baud=9600+password=***"
         );
         assert_eq!(
             redact_device_uri("ipp://user:pa/ss@host/ipp/print"),

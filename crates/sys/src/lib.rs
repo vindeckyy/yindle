@@ -2995,20 +2995,32 @@ mod tests {
             std::io::ErrorKind::InvalidInput
         );
 
-        // BUG-BINS-25 & BUG-BINS-08: termios raw mode, IXANY clearing, stop bits, baud propagation, drain.
+        // BUG-BINS-25, BUG-BINS-08 & BUG-43: termios raw mode (incl. IXOFF/IXANY/ONLCR/ECHOE),
+        // stop bits, baud propagation, drain.
         let mut tio = Termios::zeroed_for_test();
-        tio.set_oflag_lflag_bits_for_test(libc::OPOST, libc::ICANON | libc::ECHO | libc::ISIG);
-        tio.set_iflag_bits_for_test(libc::ICRNL | libc::IXANY);
+        tio.set_oflag_lflag_bits_for_test(
+            libc::OPOST | libc::ONLCR,
+            libc::ICANON | libc::ECHO | libc::ECHOE | libc::ISIG,
+        );
+        tio.set_iflag_bits_for_test(libc::ICRNL | libc::IXOFF | libc::IXANY);
 
         tio.set_raw();
         let (in_flags, out_flags, ctrl_flags, local_flags) = tio.raw_flags();
-        assert_eq!(out_flags & libc::OPOST, 0, "set_raw must clear OPOST");
         assert_eq!(
-            local_flags & (libc::ICANON | libc::ECHO | libc::ISIG),
+            out_flags & (libc::OPOST | libc::ONLCR),
             0,
-            "set_raw must clear ICANON/ECHO/ISIG"
+            "set_raw must clear OPOST/ONLCR"
         );
-        assert_eq!(in_flags & libc::ICRNL, 0, "set_raw must clear ICRNL");
+        assert_eq!(
+            local_flags & (libc::ICANON | libc::ECHO | libc::ECHOE | libc::ISIG),
+            0,
+            "set_raw must clear ICANON/ECHO/ECHOE/ISIG"
+        );
+        assert_eq!(
+            in_flags & (libc::ICRNL | libc::IXOFF | libc::IXANY),
+            0,
+            "set_raw must clear ICRNL/IXOFF/IXANY"
+        );
         assert_ne!(ctrl_flags & libc::CLOCAL, 0, "set_raw must set CLOCAL");
         assert_ne!(ctrl_flags & libc::CREAD, 0, "set_raw must set CREAD");
 
@@ -3100,6 +3112,7 @@ mod tests {
     #[allow(clippy::too_many_lines)]
     fn wire_child_fds_subprocess_and_collision_handling() {
         use std::io::Write;
+        use std::os::fd::RawFd;
         use std::process::{Command, Stdio};
 
         fn make_pipe() -> (OwnedFd, OwnedFd) {
@@ -3110,7 +3123,7 @@ mod tests {
             unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) }
         }
 
-        // Validation: empty mappings ok; negative target or duplicate target rejected.
+        // Validation: empty mappings ok; negative, `RawFd::MAX`, or duplicate targets rejected.
         let mut check_cmd = Command::new("/bin/true");
         wire_child_fds(&mut check_cmd, Vec::new()).expect("empty mappings ok");
         let (r_bad, _w_bad) = make_pipe();
@@ -3120,6 +3133,18 @@ mod tests {
                 .kind(),
             std::io::ErrorKind::InvalidInput
         );
+        let (r_max, _w_max) = make_pipe();
+        assert_eq!(
+            wire_child_fds(&mut check_cmd, vec![(r_max, RawFd::MAX)])
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        // Zero-allocation `pre_exec` overflow guard returns `EINVAL` before touching any fd.
+        // SAFETY: `apply_child_fd_mappings` rejects `RawFd::MAX` before issuing any syscalls.
+        let max_err =
+            unsafe { crate::sandbox::apply_child_fd_mappings(&mut [(0, RawFd::MAX)]) }.unwrap_err();
+        assert_eq!(max_err.raw_os_error(), Some(libc::EINVAL));
         let (r_dup1, _w_dup1) = make_pipe();
         let (r_dup2, _w_dup2) = make_pipe();
         assert_eq!(

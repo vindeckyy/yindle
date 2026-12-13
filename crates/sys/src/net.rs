@@ -300,6 +300,8 @@ pub fn set_socket_timeouts(fd: RawFd, timeout: Duration) -> io::Result<()> {
         ));
     }
     let secs = libc::time_t::try_from(timeout.as_secs()).unwrap_or(libc::time_t::MAX);
+    // `suseconds_t` is `i32` on macOS/32-bit and `i64` on 64-bit Linux (`subsec_micros() <= 999_999`).
+    #[allow(clippy::unnecessary_fallible_conversions)]
     let mut micros = libc::suseconds_t::try_from(timeout.subsec_micros()).unwrap_or(0);
     if secs == 0 && micros == 0 {
         micros = 1;

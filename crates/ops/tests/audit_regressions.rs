@@ -66,6 +66,8 @@ fn crypto_03_admin_ops_require_canonical_admin_path() {
     assert!(!is_admin_request_path("/admin/conf"));
     assert!(!is_admin_request_path("/admin%2f"));
     assert!(!is_admin_request_path("/admin.."));
+    assert!(!is_admin_request_path("/printers/../admin"));
+    assert!(!is_admin_request_path("/admin/sub/.."));
 
     let h = Harness::new("crypto-03");
     let pause_req = with_printer_uri(
