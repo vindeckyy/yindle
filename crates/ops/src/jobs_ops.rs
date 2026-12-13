@@ -255,7 +255,7 @@ fn spool_document_input_to_temp(
 ) -> Result<(PathBuf, u64), (u16, String)> {
     let comp = validate_compression(req)?;
     if comp.eq_ignore_ascii_case("none") {
-        let res = match doc {
+        let spooled = match doc {
             DocumentInput::Bytes(b) => {
                 let mut cursor = Cursor::new(b);
                 stream_to_temp_spool_file(&ctx.request_root, prefix, &mut cursor, None)
@@ -271,7 +271,7 @@ fn spool_document_input_to_temp(
                 stream_to_temp_spool_file(&ctx.request_root, prefix, &mut limited, None)
             }
         };
-        return res.map_err(|e| (status::ERROR_INTERNAL, format!("spool write: {e}")));
+        return spooled.map_err(|e| (status::ERROR_INTERNAL, format!("spool write: {e}")));
     }
     // `compression=gzip`
     let compressed = read_document_input_bounded(doc, ctx.max_decompressed_size)?;

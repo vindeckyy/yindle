@@ -370,13 +370,17 @@ impl Ctx<'_> {
     }
 
     /// Convert a Unix epoch timestamp `unix_ts` onto the same `server_start_time`
-    /// timebase as [`Self::ipp_uptime_now`] (`integer(MIN:MAX)`, `BUG-108`).
+    /// timebase as [`Self::ipp_uptime_now`] (`integer(0:MAX)`, `BUG-108`).
+    ///
+    /// Persisted timestamps predating daemon startup (e.g. `ConfigTime` /
+    /// `StateTime` loaded from `printers.conf`) clamp to `0` so IPP attributes
+    /// such as `printer-config-change-time` are never negative.
     #[must_use]
     #[allow(clippy::cast_possible_truncation)]
     pub fn ipp_time_at(&self, unix_ts: i64) -> i32 {
         unix_ts
             .saturating_sub(self.server_start_time)
-            .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+            .clamp(0, i64::from(i32::MAX)) as i32
     }
 
     /// Record and log a state persistence error (`BUG-108`).

@@ -362,8 +362,8 @@ pub fn create_subscription(
             (None, None, None)
         } else {
             let found = {
-                let reg = ctx.reg();
-                reg.validate_dest(uri).map(|(p, _)| p.clone())
+                let registry = ctx.reg();
+                registry.validate_dest(uri).map(|(p, _)| p.clone())
             };
             let Some(p) = found else {
                 let policy = ctx.effective_policy_for_dest(None);
@@ -620,8 +620,8 @@ pub fn get_subscriptions(
             None
         } else {
             let found = {
-                let reg = ctx.reg();
-                reg.validate_dest(uri).map(|(p, _)| p.clone())
+                let registry = ctx.reg();
+                registry.validate_dest(uri).map(|(p, _)| p.clone())
             };
             let Some(p) = found else {
                 let policy = ctx.effective_policy_for_dest(None);

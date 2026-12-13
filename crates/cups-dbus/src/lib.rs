@@ -1927,6 +1927,10 @@ mod tests {
             let reply = wire::marshal_method_return_string(hello.serial, 2, ":1.40");
             conn.write_all(&reply).unwrap();
             conn.flush().unwrap();
+            // Keep the mock daemon connection open until the test drops `notifier`,
+            // avoiding a race where EOF disconnects before `is_connected()` is asserted.
+            let mut eof = [0u8; 1];
+            let _ = r.read(&mut eof);
         });
 
         let notifier = Notifier::connect_path(&sock).unwrap();

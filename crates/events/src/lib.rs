@@ -627,15 +627,20 @@ impl Subscriptions {
         self.expire_job_after(job_id, self.ippget_event_life);
     }
 
-    /// Schedule every subscription tied to `job_id` to expire after `grace_secs`
-    /// seconds (`<= 0` expires immediately, `BUG-33`).
+    /// Schedule every `ippget` pull subscription tied to `job_id` to expire
+    /// after `grace_secs` seconds (`<= 0` expires immediately, `BUG-33`), and
+    /// immediately expire push subscriptions (`recipient_uri.is_some()`) since
+    /// push recipients have no `Get-Notifications` pull grace phase (RFC 3995/3996).
     pub fn expire_job_after(&mut self, job_id: i32, grace_secs: i32) {
         if grace_secs <= 0 {
             self.expire_job(job_id);
             return;
         }
+        let before = self.subs.len();
+        self.subs
+            .retain(|_, s| !(s.job_id == Some(job_id) && s.recipient_uri.is_some()));
+        let mut changed = self.subs.len() != before;
         let deadline = now().saturating_add(i64::from(grace_secs));
-        let mut changed = false;
         for s in self.subs.values_mut() {
             if s.job_id == Some(job_id) && s.lease > deadline {
                 s.lease = deadline;

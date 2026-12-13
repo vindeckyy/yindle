@@ -343,10 +343,13 @@ fuzz_target!(|data: &[u8]| {
         )
         .await;
 
-        // 4. Synthesized HTTP/1.0 UntilEof body and Expect: 100-continue / 417 framing.
+        // 4. Synthesized HTTP/1.0 UntilEof body (requires Content-Type per HTTP-03)
+        //    and Expect: 100-continue / 417 framing.
         let payload = &data[..data.len().min(1024)];
-        let mut v10_req = Vec::with_capacity(32 + payload.len());
-        v10_req.extend_from_slice(b"POST /v10 HTTP/1.0\r\n\r\n");
+        let mut v10_req = Vec::with_capacity(64 + payload.len());
+        v10_req.extend_from_slice(
+            b"POST /v10 HTTP/1.0\r\nContent-Type: application/octet-stream\r\n\r\n",
+        );
         v10_req.extend_from_slice(payload);
         let mut v10_stream = MemStream::new(&v10_req, chunk_size.max(16));
         let mut v10_seen = false;
@@ -358,6 +361,21 @@ fuzz_target!(|data: &[u8]| {
         })
         .await;
         assert!(v10_seen);
+
+        // HTTP/1.0 POST without Content-Type or Content-Length must have zero-length body (HTTP-03).
+        let mut v10_no_ct = Vec::with_capacity(32 + payload.len());
+        v10_no_ct.extend_from_slice(b"POST /v10-no-ct HTTP/1.0\r\n\r\n");
+        v10_no_ct.extend_from_slice(payload);
+        let mut v10_no_ct_stream = MemStream::new(&v10_no_ct, chunk_size.max(16));
+        let mut v10_no_ct_seen = false;
+        let _ = serve_connection_with_config(&mut v10_no_ct_stream, &spool_cfg, |req| {
+            v10_no_ct_seen = true;
+            assert_eq!(req.version, HttpVersion::V10);
+            assert_eq!(req.body.byte_len(), 0);
+            Response::status(StatusCode::NO_CONTENT)
+        })
+        .await;
+        assert!(v10_no_ct_seen);
 
         let mut exp_ok = format!(
             "POST /expect HTTP/1.1\r\nHost: localhost\r\nExpect: 100-continue\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",

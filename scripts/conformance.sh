@@ -66,6 +66,10 @@ DefaultShared yes
 # 4.4 below).
 MaxSubscriptions 3
 <Policy default>
+JobPrivateAccess all
+JobPrivateValues none
+SubscriptionPrivateAccess all
+SubscriptionPrivateValues none
 <Limit All>
 Order Allow,Deny
 </Limit>
@@ -233,6 +237,7 @@ run() {
 {
     NAME "purge non-final jobs"
     OPERATION Cancel-Jobs
+    RESOURCE /admin/
     GROUP operation-attributes-tag
     ATTR charset attributes-charset utf-8
     ATTR language attributes-natural-language en
