@@ -227,9 +227,10 @@ pub fn find_attr_text(msg: &IppMessage, group_tag: u8, name: &str) -> Option<Str
         .and_then(|a| a.text().map(std::borrow::Cow::into_owned))
 }
 
-/// Attach recording hooks for cancel/audit/event assertions.
+/// Attach recording hooks for cancel/suspend/audit/event assertions.
 pub struct HookRecorder {
     pub canceled: Arc<Mutex<Vec<u32>>>,
+    pub suspended: Arc<Mutex<Vec<u32>>>,
     pub audits: Arc<Mutex<Vec<AuditRecord>>>,
     pub events: Arc<Mutex<Vec<EventSignal>>>,
 }
@@ -237,11 +238,18 @@ pub struct HookRecorder {
 impl HookRecorder {
     pub fn attach(ctx: &mut Ctx<'_>) -> Self {
         let canceled = Arc::new(Mutex::new(Vec::new()));
+        let suspended = Arc::new(Mutex::new(Vec::new()));
         let audits = Arc::new(Mutex::new(Vec::new()));
         let events = Arc::new(Mutex::new(Vec::new()));
 
         let c2 = Arc::clone(&canceled);
         ctx.on_cancel_job = Some(Arc::new(move |id| c2.lock().unwrap().push(id)));
+
+        let s2 = Arc::clone(&suspended);
+        ctx.on_suspend_job = Some(Arc::new(move |id| {
+            s2.lock().unwrap().push(id);
+            true
+        }));
 
         let a2 = Arc::clone(&audits);
         ctx.on_audit = Some(Arc::new(move |rec| a2.lock().unwrap().push(rec.clone())));
@@ -251,6 +259,7 @@ impl HookRecorder {
 
         Self {
             canceled,
+            suspended,
             audits,
             events,
         }

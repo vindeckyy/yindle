@@ -627,7 +627,8 @@ fn common_printer_attrs_markers_alerts_filters_and_ctx_helpers() {
         Value::Integer(99_999),
     );
     let pid_resp = dispatch(&pid_req, &ctx);
-    assert_eq!(pid_resp.code, status::OK);
+    // BUG-70: 0 matching queues returns ERROR_NOT_FOUND so private/hidden queues do not leak.
+    assert_eq!(pid_resp.code, status::ERROR_NOT_FOUND);
     assert_eq!(
         pid_resp
             .groups
@@ -648,7 +649,7 @@ fn common_printer_attrs_markers_alerts_filters_and_ctx_helpers() {
         tags::ENUM,
         Value::Enum(ptype::FAX),
     );
-    assert_eq!(dispatch(&ptype_req, &ctx).code, status::OK);
+    assert_eq!(dispatch(&ptype_req, &ctx).code, status::ERROR_NOT_FOUND);
 
     // No default printer & empty registry:
     {
@@ -735,6 +736,11 @@ fn security_custom_policy_fallback_missing_policy_and_limits() {
         Value::Integer(1),
     );
     assert_eq!(dispatch(&cdoc, &h.user_ctx("alice")).code, status::OK);
+    // BUG-31: Canceling the sole document of a Pending job transitions it to Canceled.
+    assert_eq!(
+        h.jobs.read().unwrap().get(jid).unwrap().state,
+        JobState::Canceled
+    );
 
     // 2. `@ALL` in `AllowUser` / `DenyUser` and global `MaxJobs`.
     {
@@ -753,7 +759,7 @@ fn security_custom_policy_fallback_missing_policy_and_limits() {
         status::ERROR_NOT_AUTHORIZED
     );
 
-    // Clear deny_users and test global MaxJobs = 1 (we already have active job `jid`).
+    // Clear deny_users, add an active job, and test global MaxJobs = 1.
     h.registry
         .write()
         .unwrap()
@@ -762,6 +768,19 @@ fn security_custom_policy_fallback_missing_policy_and_limits() {
         .unwrap()
         .users
         .clear();
+    let mut pj_ctx = h.user_ctx("alice");
+    pj_ctx.document = b"active-job";
+    assert_eq!(
+        dispatch(
+            &with_printer_uri(
+                ipp_req(op::PRINT_JOB),
+                "ipp://localhost:631/printers/laser1"
+            ),
+            &pj_ctx
+        )
+        .code,
+        status::OK
+    );
     let mut ctx_max = h.user_ctx("alice");
     ctx_max.max_jobs = 1;
     assert_eq!(
@@ -1066,7 +1085,7 @@ fn max_subscriptions_counts_live_subs_only() {
     let h = Harness::new("sub-live-count");
     let mut ctx = h.user_ctx("alice");
     ctx.max_subscriptions = 1;
-    let mk_sub = || {
+    let mk_sub = |lease: i32| {
         with_sub_group(
             with_printer_uri(
                 ipp_req(op::CREATE_PRINTER_SUBSCRIPTIONS),
@@ -1081,18 +1100,18 @@ fn max_subscriptions_counts_live_subs_only() {
                 Attribute::new(
                     "notify-lease-duration",
                     tags::INTEGER,
-                    vec![Value::Integer(1)],
+                    vec![Value::Integer(lease)],
                 ),
             ],
         )
     };
-    assert_eq!(dispatch(&mk_sub(), &ctx).code, status::OK);
+    assert_eq!(dispatch(&mk_sub(1), &ctx).code, status::OK);
     std::thread::sleep(Duration::from_secs(2));
     // Lapsed sub frees the slot.
-    assert_eq!(dispatch(&mk_sub(), &ctx).code, status::OK);
+    assert_eq!(dispatch(&mk_sub(60), &ctx).code, status::OK);
     // ...but the fresh live one now fills it.
     assert_eq!(
-        dispatch(&mk_sub(), &ctx).code,
+        dispatch(&mk_sub(60), &ctx).code,
         status::ERROR_TOO_MANY_SUBSCRIPTIONS
     );
 }
@@ -1128,6 +1147,7 @@ fn cancel_job_expires_its_job_subscriptions() {
     let pj_resp = dispatch(&pj, &print_ctx);
     assert_eq!(pj_resp.code, status::OK);
     let jid = find_attr_int(&pj_resp, tags::JOB, "job-id").unwrap();
+    let sid = find_attr_int(&pj_resp, tags::SUBSCRIPTION, "notify-subscription-id").unwrap();
     let count_subs = |ctx: &ops::Ctx<'_>| {
         dispatch(&ipp_req(op::GET_SUBSCRIPTIONS), ctx)
             .groups
@@ -1141,6 +1161,27 @@ fn cancel_job_expires_its_job_subscriptions() {
         &format!("ipp://localhost:631/jobs/{jid}"),
     );
     assert_eq!(dispatch(&cancel, &print_ctx).code, status::OK);
+    // BUG-33: Cancel-Job delivers `job-completed` BEFORE scheduling grace expiry,
+    // so `ippget` clients receive the cancellation notification during `ippget-event-life`!
+    let gn = with_op_attr(
+        ipp_req(op::GET_NOTIFICATIONS),
+        "notify-subscription-ids",
+        tags::INTEGER,
+        Value::Integer(sid),
+    );
+    let gn_resp = dispatch(&gn, &print_ctx);
+    assert_eq!(gn_resp.code, status::OK);
+    assert_eq!(
+        find_attr_text(
+            &gn_resp,
+            tags::EVENT_NOTIFICATION,
+            "notify-subscribed-event"
+        )
+        .as_deref(),
+        Some("job-completed")
+    );
+    // And with `ippget-event-life = 0` (or after grace expiry), the subscription is dropped immediately.
+    h.subs.write().unwrap().expire_job_after(jid, 0);
     assert_eq!(count_subs(&print_ctx), 0);
 }
 
@@ -1400,7 +1441,9 @@ fn admin_ops_all_attrs_classes_and_error_paths() {
         .code,
         status::OK
     );
-    let set_c = with_printer_attr(
+    // BUG-32: `Set-Printer-Attributes` strictly restricts to the 5 settable metadata attrs;
+    // `printer-is-shared` is not settable via Set-Printer-Attributes, while `printer-location` succeeds.
+    let set_c_bad = with_printer_attr(
         with_printer_uri(
             ipp_req(op::SET_PRINTER_ATTRIBUTES),
             "ipp://localhost:631/classes/pool",
@@ -1409,7 +1452,20 @@ fn admin_ops_all_attrs_classes_and_error_paths() {
         tags::BOOLEAN,
         Value::Boolean(true),
     );
-    assert_eq!(dispatch(&set_c, &admin).code, status::OK);
+    assert_eq!(
+        dispatch(&set_c_bad, &admin).code,
+        status::ERROR_ATTRIBUTES_NOT_SETTABLE
+    );
+    let set_c_ok = with_printer_attr(
+        with_printer_uri(
+            ipp_req(op::SET_PRINTER_ATTRIBUTES),
+            "ipp://localhost:631/classes/pool",
+        ),
+        "printer-location",
+        tags::TEXT,
+        Value::Text("Pool Room".into()),
+    );
+    assert_eq!(dispatch(&set_c_ok, &admin).code, status::OK);
 
     // 3. `CUPS-Create-Local-Printer` edge cases:
     assert_eq!(
@@ -1509,7 +1565,7 @@ fn admin_ops_all_attrs_classes_and_error_paths() {
     );
     assert_eq!(
         dispatch(&spa_bad_dev, &admin).code,
-        status::ERROR_NOT_POSSIBLE
+        status::ERROR_ATTRIBUTES_NOT_SETTABLE
     );
     let spa_bad_state = with_printer_attr(
         with_printer_uri(
@@ -1522,7 +1578,7 @@ fn admin_ops_all_attrs_classes_and_error_paths() {
     );
     assert_eq!(
         dispatch(&spa_bad_state, &admin).code,
-        status::ERROR_ATTRIBUTES_OR_VALUES
+        status::ERROR_ATTRIBUTES_NOT_SETTABLE
     );
 
     // `Identify-Printer` with explicit `identify-actions`:
@@ -2204,7 +2260,11 @@ fn jobs_ops_error_paths_oracles_and_edge_cases() {
             vec![Value::Keyword("iso_a4_210x297mm".into())],
         ),
     );
-    assert_eq!(dispatch(&sda_more, &alice).code, status::OK);
+    // BUG-68: `copies`/`media` are not persisted per-document and must be rejected as not settable.
+    assert_eq!(
+        dispatch(&sda_more, &alice).code,
+        status::ERROR_ATTRIBUTES_NOT_SETTABLE
+    );
 
     // 7. Cancel `jid1`, then verify EVERY completed-job guard returns ERROR_NOT_POSSIBLE!
     let cancel1 = with_job_uri(

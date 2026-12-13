@@ -11,10 +11,15 @@ use ipp_codec::{ops::op, ops::status, tags, Attribute, IppMessage, Value};
 use printer::{pstate, ptype, Printer};
 
 use crate::admin_ops;
-use crate::common::{copy_printer_attrs, new_response, requested_attrs, send_status};
-use crate::ctx::{Ctx, DispatchOutcome};
+use crate::common::{
+    copy_printer_attrs, new_response, requested_attrs, send_status, valid_charset, valid_lang,
+};
+use crate::ctx::{Ctx, DispatchOutcome, DocumentInput};
 use crate::jobs_ops;
-use crate::security::{authorize_op, check_printer_user_allowed, enforce_printer_user_allowed};
+use crate::security::{
+    authorize_op, check_printer_user_allowed, enforce_printer_user_allowed, is_admin_operation,
+    is_admin_request_path,
+};
 use crate::sub_ops;
 
 /// `cupsdProcessIPPRequest()` — validate, authorize, and execute one IPP
@@ -30,16 +35,31 @@ pub fn dispatch(req: &IppMessage, ctx: &Ctx) -> IppMessage {
 /// signals so `cupsd` can emit HTTP `401 WWW-Authenticate` or `426 Upgrade`.
 #[must_use]
 pub fn dispatch_outcome(req: &IppMessage, ctx: &Ctx) -> DispatchOutcome {
+    dispatch_outcome_with_document(req, ctx, DocumentInput::Bytes(ctx.document))
+}
+
+/// Synchronous IPP request dispatcher accepting a streaming [`DocumentInput`]
+/// (`BUG-22`), allowing disk-spooled document payloads to stream directly to
+/// spool files without loading the full payload into heap RAM.
+#[must_use]
+pub fn dispatch_outcome_with_document(
+    req: &IppMessage,
+    ctx: &Ctx<'_>,
+    doc: DocumentInput<'_>,
+) -> DispatchOutcome {
     let mut outcome = DispatchOutcome::new(new_response(req, &ctx.default_language));
     let Ok(uri_attr) = validate_preamble(req, &mut outcome.response) else {
         return outcome;
     };
+    if !enforce_admin_request_path(req, &mut outcome, ctx) {
+        return outcome;
+    }
     match req.code {
         op::CUPS_GET_DEVICES => admin_ops::get_devices_sync(req, &mut outcome, ctx),
         op::CUPS_GET_PPDS => admin_ops::get_ppds_sync(req, &mut outcome, ctx),
         op::CUPS_GET_PPD => admin_ops::get_ppd_sync(req, &mut outcome, ctx),
         op::GET_NOTIFICATIONS => sub_ops::get_notifications_sync(req, &mut outcome, ctx),
-        _ => run_core_op(req, &mut outcome, ctx, uri_attr),
+        _ => run_core_op(req, &mut outcome, ctx, uri_attr, doc),
     }
     outcome
 }
@@ -49,18 +69,70 @@ pub fn dispatch_outcome(req: &IppMessage, ctx: &Ctx) -> DispatchOutcome {
 /// `Get-Notifications` (`notify-wait=true`) without blocking Tokio worker
 /// threads.
 pub async fn dispatch_async(req: &IppMessage, ctx: &Ctx<'_>) -> DispatchOutcome {
+    dispatch_async_with_document(req, ctx, DocumentInput::Bytes(ctx.document)).await
+}
+
+/// Asynchronous IPP request dispatcher accepting a streaming [`DocumentInput`]
+/// (`BUG-22`) and executing helper subprocesses (`cups-deviced`,
+/// `cups-driverd`, PPD fetch during `CUPS-Add-Modify-Printer` /
+/// `CUPS-Create-Local-Printer`, and `Get-Notifications` `notify-wait=true`)
+/// without blocking Tokio worker threads (`BUG-69`).
+pub async fn dispatch_async_with_document(
+    req: &IppMessage,
+    ctx: &Ctx<'_>,
+    doc: DocumentInput<'_>,
+) -> DispatchOutcome {
     let mut outcome = DispatchOutcome::new(new_response(req, &ctx.default_language));
     let Ok(uri_attr) = validate_preamble(req, &mut outcome.response) else {
         return outcome;
     };
+    if !enforce_admin_request_path(req, &mut outcome, ctx) {
+        return outcome;
+    }
     match req.code {
         op::CUPS_GET_DEVICES => admin_ops::get_devices_async(req, &mut outcome, ctx).await,
         op::CUPS_GET_PPDS => admin_ops::get_ppds_async(req, &mut outcome, ctx).await,
         op::CUPS_GET_PPD => admin_ops::get_ppd_async(req, &mut outcome, ctx).await,
+        op::CUPS_ADD_MODIFY_PRINTER => {
+            admin_ops::add_modify_printer_async(req, &mut outcome, ctx, uri_attr, doc).await;
+        }
+        op::CUPS_CREATE_LOCAL_PRINTER => {
+            admin_ops::create_local_printer_async(req, &mut outcome, ctx, doc).await;
+        }
         op::GET_NOTIFICATIONS => sub_ops::get_notifications_async(req, &mut outcome, ctx).await,
-        _ => run_core_op(req, &mut outcome, ctx, uri_attr),
+        _ => run_core_op(req, &mut outcome, ctx, uri_attr, doc),
     }
     outcome
+}
+
+/// Enforce `/admin` or `/admin/` HTTP request path on administrative IPP
+/// operations whenever `ctx.request_path` is provided (`CRYPTO-03`).
+fn enforce_admin_request_path(
+    req: &IppMessage,
+    outcome: &mut DispatchOutcome,
+    ctx: &Ctx<'_>,
+) -> bool {
+    if !is_admin_operation(req.code) {
+        return true;
+    }
+    let Some(ref path) = ctx.request_path else {
+        return true;
+    };
+    if is_admin_request_path(path) {
+        return true;
+    }
+    send_status(
+        &mut outcome.response,
+        status::ERROR_FORBIDDEN,
+        "Administrative IPP operations must target /admin or /admin/.",
+    );
+    ctx.audit(
+        op::name(req.code),
+        Some(path.as_str()),
+        "denied",
+        "administrative IPP operation rejected on non-/admin HTTP path",
+    );
+    false
 }
 
 /// RFC 8011 request validation preamble (version, request-id, group order,
@@ -129,10 +201,8 @@ fn validate_preamble<'a>(
         );
         return Err(());
     };
-    let charset_supported = matches!(charset_attr.first(), Some(Value::Charset(t)) if {
-        let s = t.as_str();
-        s.eq_ignore_ascii_case("us-ascii") || s.eq_ignore_ascii_case("utf-8")
-    });
+    let charset_supported =
+        matches!(charset_attr.first(), Some(Value::Charset(t)) if valid_charset(&t.as_str()));
     if !charset_supported {
         send_status(
             resp,
@@ -211,6 +281,7 @@ fn run_core_op(
     outcome: &mut DispatchOutcome,
     ctx: &Ctx<'_>,
     uri_attr: Option<&Attribute>,
+    doc: DocumentInput<'_>,
 ) {
     match req.code {
         // Read-only printer queries
@@ -223,10 +294,10 @@ fn run_core_op(
         // Job submission, validation, queries & lifecycle
         op::VALIDATE_JOB => jobs_ops::validate_job(req, outcome, ctx, uri_attr),
         op::GET_JOBS => jobs_ops::get_jobs(req, outcome, ctx, uri_attr),
-        op::PRINT_JOB => jobs_ops::print_job(req, outcome, ctx, uri_attr),
+        op::PRINT_JOB => jobs_ops::print_job(req, outcome, ctx, uri_attr, doc),
         op::PRINT_URI => jobs_ops::print_uri(req, outcome, ctx, uri_attr),
         op::CREATE_JOB => jobs_ops::create_job(req, outcome, ctx, uri_attr),
-        op::SEND_DOCUMENT => jobs_ops::send_document(req, outcome, ctx, uri_attr),
+        op::SEND_DOCUMENT => jobs_ops::send_document(req, outcome, ctx, uri_attr, doc),
         op::SEND_URI => jobs_ops::send_uri(req, outcome, ctx, uri_attr),
         op::CANCEL_JOB => jobs_ops::cancel_job(req, outcome, ctx, uri_attr),
         op::CANCEL_CURRENT_JOB => jobs_ops::cancel_current_job(req, outcome, ctx, uri_attr),
@@ -258,8 +329,10 @@ fn run_core_op(
         }
 
         // Printer & class administration
-        op::CUPS_ADD_MODIFY_PRINTER => admin_ops::add_modify_printer(req, outcome, ctx, uri_attr),
-        op::CUPS_CREATE_LOCAL_PRINTER => admin_ops::create_local_printer(req, outcome, ctx),
+        op::CUPS_ADD_MODIFY_PRINTER => {
+            admin_ops::add_modify_printer(req, outcome, ctx, uri_attr, doc);
+        }
+        op::CUPS_CREATE_LOCAL_PRINTER => admin_ops::create_local_printer(req, outcome, ctx, doc),
         op::CUPS_DELETE_PRINTER => admin_ops::delete_printer(req, outcome, ctx, uri_attr),
         op::CUPS_ADD_MODIFY_CLASS => admin_ops::add_modify_class(req, outcome, ctx, uri_attr),
         op::CUPS_DELETE_CLASS => admin_ops::delete_class(req, outcome, ctx, uri_attr),
@@ -433,7 +506,19 @@ fn get_printers(req: &IppMessage, outcome: &mut DispatchOutcome, ctx: &Ctx<'_>, 
         return;
     }
 
-    let limit = int_attr(req, "limit").unwrap_or(10_000_000);
+    // BUG-70: `limit == 0` means unlimited; reject negative limits cleanly.
+    let limit: usize = match int_attr(req, "limit") {
+        None | Some(0) => usize::MAX,
+        Some(l) if l < 0 => {
+            send_status(
+                &mut outcome.response,
+                status::ERROR_ATTRIBUTES_OR_VALUES,
+                format!("Bad \"limit\" value {l}."),
+            );
+            return;
+        }
+        Some(l) => usize::try_from(l).unwrap_or(usize::MAX),
+    };
     let first = req
         .find(tags::OPERATION, "first-printer-name")
         .and_then(attr_text);
@@ -448,8 +533,16 @@ fn get_printers(req: &IppMessage, outcome: &mut DispatchOutcome, ctx: &Ctx<'_>, 
             return;
         }
     }
-    let pt_filter = int_attr(req, "printer-type").unwrap_or(0);
-    let pt_mask = int_attr(req, "printer-type-mask").unwrap_or(0);
+    // BUG-70: Default omitted `printer-type-mask` to `printer-type` so
+    // single-attribute `printer-type` queries match instead of skipping all queues.
+    let pt_filter_opt = int_attr(req, "printer-type");
+    let pt_mask_opt = int_attr(req, "printer-type-mask");
+    let (pt_filter, pt_mask) = match (pt_filter_opt, pt_mask_opt) {
+        (Some(f), Some(m)) => (f, m),
+        (Some(f), None) => (f, f),
+        (None, Some(m)) => (0, m),
+        (None, None) => (0, 0),
+    };
     let loc_filter = req
         .find(tags::OPERATION, "printer-location")
         .and_then(attr_text);
@@ -466,14 +559,14 @@ fn get_printers(req: &IppMessage, outcome: &mut DispatchOutcome, ctx: &Ctx<'_>, 
             return;
         }
         let mut iter: Vec<&Printer> = registry.printers.values().collect();
-        if let Some(first_name) = first {
-            if let Some(pos) = iter.iter().position(|p| p.name == first_name) {
-                iter = iter.split_off(pos);
-            }
+        // BUG-70: Advance `first-printer-name` monotonically (`>=`) so deleting
+        // the cursor printer never restarts pagination from the beginning.
+        if let Some(ref first_name) = first {
+            iter.retain(|p| p.name.as_str() >= first_name.as_str());
         }
         let mut out = Vec::new();
         for p in iter {
-            if (out.len() as i64) >= limit {
+            if out.len() >= limit {
                 break;
             }
             if !ctx.is_local && !p.shared {
@@ -492,7 +585,7 @@ fn get_printers(req: &IppMessage, outcome: &mut DispatchOutcome, ctx: &Ctx<'_>, 
             }
             if i64::from(p.effective_ptype(registry.default.as_deref() == Some(p.name.as_str())))
                 & pt_mask
-                != pt_filter
+                != (pt_filter & pt_mask)
             {
                 continue;
             }
@@ -509,6 +602,17 @@ fn get_printers(req: &IppMessage, outcome: &mut DispatchOutcome, ctx: &Ctx<'_>, 
         }
         out
     };
+
+    // BUG-70: Return `ERROR_NOT_FOUND` when no visible destinations match so
+    // remote/unauthorized callers cannot detect hidden/private queues.
+    if matching.is_empty() {
+        send_status(
+            &mut outcome.response,
+            status::ERROR_NOT_FOUND,
+            "No destinations added.",
+        );
+        return;
+    }
 
     for p in &matching {
         let qcount = ctx.queued_job_count_for(p);
@@ -543,14 +647,6 @@ pub fn attr_int(a: &Attribute) -> Option<i64> {
 /// Integer payload of an operation-group attribute.
 pub fn int_attr(req: &IppMessage, name: &str) -> Option<i64> {
     req.find(tags::OPERATION, name).and_then(attr_int)
-}
-
-/// Basic `attributes-natural-language` sanity — RFC 3066 token shape.
-fn valid_lang(s: &str) -> bool {
-    !s.is_empty()
-        && s.len() <= 35
-        && s.split('-')
-            .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_alphanumeric()))
 }
 
 /// Resource path inside an `ipp[s]://` or `http[s]://` URI — after authority.

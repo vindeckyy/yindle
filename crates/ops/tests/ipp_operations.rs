@@ -1264,22 +1264,28 @@ fn admin_printers_classes_hold_new_jobs_and_common_attr_uniqueness() {
         );
     }
 
-    // Set-Printer-Attributes updates info/location/quotas/state.
+    // Set-Printer-Attributes updates settable metadata (`printer-location`);
+    // CUPS-Add-Modify-Printer updates privileged `printer-is-shared` (`BUG-32`).
     let spa = with_printer_attr(
-        with_printer_attr(
-            with_printer_uri(
-                ipp_req(op::SET_PRINTER_ATTRIBUTES),
-                "ipp://localhost:631/printers/color1",
-            ),
-            "printer-location",
-            tags::TEXT,
-            Value::Text("Floor 3".into()),
+        with_printer_uri(
+            ipp_req(op::SET_PRINTER_ATTRIBUTES),
+            "ipp://localhost:631/printers/color1",
+        ),
+        "printer-location",
+        tags::TEXT,
+        Value::Text("Floor 3".into()),
+    );
+    assert_eq!(dispatch(&spa, &admin).code, status::OK);
+    let unshare = with_printer_attr(
+        with_printer_uri(
+            ipp_req(op::CUPS_ADD_MODIFY_PRINTER),
+            "ipp://localhost:631/printers/color1",
         ),
         "printer-is-shared",
         tags::BOOLEAN,
         Value::Boolean(false),
     );
-    assert_eq!(dispatch(&spa, &admin).code, status::OK);
+    assert_eq!(dispatch(&unshare, &admin).code, status::OK);
 
     // CUPS-Get-Printers filters: !is_local hides unshared color1; printer-location filter; bad printer-id.
     let mut remote = h.ctx();

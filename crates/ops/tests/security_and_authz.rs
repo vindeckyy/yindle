@@ -571,10 +571,14 @@ fn job_and_subscription_private_values_enforcement() {
         .find(tags::JOB, "job-name")
         .is_some());
 
-    // Empty access list defaults to @OWNER @SYSTEM; empty values redacts nothing.
+    // CRYPTO-20: Empty access list defaults to @OWNER @SYSTEM; empty values
+    // fails closed like "default" (redacts job-name for non-owner bob, visible to owner alice).
     h.cfg.cupsd.policies[0].job_access = Vec::new();
     h.cfg.cupsd.policies[0].job_values = Vec::new();
     assert!(dispatch(&job_req, &h.user_ctx("bob"))
+        .find(tags::JOB, "job-name")
+        .is_none());
+    assert!(dispatch(&job_req, &h.user_ctx("alice"))
         .find(tags::JOB, "job-name")
         .is_some());
 }
@@ -1790,8 +1794,18 @@ fn po05_po06_po07_atomic_set_printer_attrs_redacted_devices_and_audit() {
         tags::PRINTER,
         Attribute::new("printer-state", tags::ENUM, vec![Value::Enum(99)]),
     );
+    // BUG-32 + PO-06: `Set-Printer-Attributes` rejects non-settable `device-uri` &
+    // `printer-state` with ERROR_ATTRIBUTES_NOT_SETTABLE without mutating the registry,
+    // and `CUPS-Add-Modify-Printer` with valid `device-uri` + `printer-info` + invalid
+    // `printer-state = 99` also fails atomically without mutating the registry!
     assert_eq!(
         dispatch(&bad_spa, &admin).code,
+        status::ERROR_ATTRIBUTES_NOT_SETTABLE
+    );
+    let mut bad_mod = bad_spa.clone();
+    bad_mod.code = op::CUPS_ADD_MODIFY_PRINTER;
+    assert_eq!(
+        dispatch(&bad_mod, &admin).code,
         status::ERROR_ATTRIBUTES_OR_VALUES
     );
     {

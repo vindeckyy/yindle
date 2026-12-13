@@ -20,10 +20,25 @@ use std::collections::HashSet;
 use crate::ctx::Ctx;
 use crate::ppd::{load_queue_ppd_capabilities, PpdCapabilities};
 
+/// Basic `attributes-natural-language` sanity — RFC 3066 token shape.
+#[must_use]
+pub(crate) fn valid_lang(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 35
+        && s.split('-')
+            .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_alphanumeric()))
+}
+
+/// Supported `attributes-charset` check (RFC 8011 + CUPS: `utf-8` / `us-ascii`).
+#[must_use]
+pub(crate) fn valid_charset(s: &str) -> bool {
+    s.eq_ignore_ascii_case("us-ascii") || s.eq_ignore_ascii_case("utf-8")
+}
+
 /// `ippNewResponse()` — response message seeded from the request:
 /// same version + request-id, `attributes-charset` echoed from the
-/// request's first op attr when valid (else `utf-8`), same for
-/// `attributes-natural-language` (else `DefaultLanguage`).
+/// request's first op attr ONLY when valid/supported (else `utf-8`), same for
+/// `attributes-natural-language` (else `DefaultLanguage`, `BUG-70`).
 pub fn new_response(req: &IppMessage, default_language: &str) -> IppMessage {
     let mut resp = IppMessage::new(0);
     resp.version = req.version;
@@ -35,7 +50,7 @@ pub fn new_response(req: &IppMessage, default_language: &str) -> IppMessage {
         .filter(|a| a.name == "attributes-charset" && a.values.len() == 1)
         .and_then(|a| a.first())
         .and_then(|v| match v {
-            Value::Charset(t) => Some(t.clone()),
+            Value::Charset(t) if valid_charset(&t.as_str()) => Some(t.clone()),
             _ => None,
         });
     let language = op
@@ -43,9 +58,15 @@ pub fn new_response(req: &IppMessage, default_language: &str) -> IppMessage {
         .filter(|a| a.name == "attributes-natural-language" && a.values.len() == 1)
         .and_then(|a| a.first())
         .and_then(|v| match v {
-            Value::NaturalLanguage(t) => Some(t.clone()),
+            Value::NaturalLanguage(t) if valid_lang(&t.as_str()) => Some(t.clone()),
             _ => None,
         });
+
+    let safe_default_lang = if valid_lang(default_language) {
+        default_language
+    } else {
+        "en"
+    };
 
     resp.push(
         tags::OPERATION,
@@ -61,7 +82,7 @@ pub fn new_response(req: &IppMessage, default_language: &str) -> IppMessage {
             "attributes-natural-language",
             tags::LANGUAGE,
             vec![Value::NaturalLanguage(
-                language.unwrap_or_else(|| default_language.into()),
+                language.unwrap_or_else(|| safe_default_lang.into()),
             )],
         ),
     );
@@ -258,7 +279,7 @@ pub fn copy_printer_attrs(
             Attribute::new(
                 "marker-change-time",
                 tags::INTEGER,
-                vec![Value::Integer(p.marker_time as i32)],
+                vec![Value::Integer(ctx.ipp_time_at(p.marker_time))],
             ),
         );
     }
@@ -339,7 +360,7 @@ pub fn copy_printer_attrs(
         Attribute::new(
             "printer-config-change-time",
             tags::INTEGER,
-            vec![Value::Integer(p.config_time as i32)],
+            vec![Value::Integer(ctx.ipp_time_at(p.config_time))],
         ),
     );
     push_attr(
@@ -482,7 +503,7 @@ pub fn copy_printer_attrs(
         Attribute::new(
             "printer-state-change-time",
             tags::INTEGER,
-            vec![Value::Integer(p.state_time as i32)],
+            vec![Value::Integer(ctx.ipp_time_at(p.state_time))],
         ),
     );
     push_attr(
@@ -517,7 +538,7 @@ pub fn copy_printer_attrs(
         Attribute::new(
             "printer-up-time",
             tags::INTEGER,
-            vec![Value::Integer(curtime as i32)],
+            vec![Value::Integer(ctx.ipp_uptime_now())],
         ),
     );
     push_attr(

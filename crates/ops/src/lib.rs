@@ -30,12 +30,16 @@ mod security;
 mod sub_ops;
 
 pub use ctx::{
-    AuditHook, AuditRecord, CancelJobHook, Ctx, DispatchOutcome, EventHook, EventSignal,
-    FetchUriHook,
+    AuditHook, AuditRecord, CancelJobHook, Ctx, DispatchOutcome, DocumentInput, EventHook,
+    EventSignal, FetchUriHook, PersistErrorHook, SuspendJobHook,
 };
-pub use dispatch::{dispatch, dispatch_async, dispatch_outcome};
+pub use dispatch::{
+    dispatch, dispatch_async, dispatch_async_with_document, dispatch_outcome,
+    dispatch_outcome_with_document,
+};
 pub use gzip::{decompress_gzip, decompress_gzip_with_limits, GzipError};
 pub use ppd::{
     atomic_write_ppd, parse_ppd_capabilities, patch_ppd_cups_attrs, resolve_safe_file_ppd,
     validate_driverd_ppd_name, validate_ppd_bytes, PpdCapabilities, PpdLookupError,
 };
+pub use security::{is_admin_operation, is_admin_request_path, is_job_name_public};

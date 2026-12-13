@@ -54,6 +54,49 @@ const O_NOFOLLOW: i32 = 0o400_000;
 ))]
 const O_NOFOLLOW: i32 = 0x0100;
 
+/// Platform `O_NONBLOCK` flag so `read_file_nofollow_bounded` never hangs on FIFOs.
+#[cfg(all(
+    target_os = "linux",
+    any(
+        target_arch = "x86",
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "riscv64",
+        target_arch = "powerpc",
+        target_arch = "powerpc64",
+        target_arch = "s390x"
+    )
+))]
+const O_NONBLOCK: i32 = 0o4000;
+
+#[cfg(all(
+    target_os = "linux",
+    not(any(
+        target_arch = "x86",
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "riscv64",
+        target_arch = "powerpc",
+        target_arch = "powerpc64",
+        target_arch = "s390x"
+    ))
+))]
+const O_NONBLOCK: i32 = 0;
+
+#[cfg(any(
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+))]
+const O_NONBLOCK: i32 = 0x0004;
+
+/// Mode applied to spooled job document files (`0600`).
+pub(crate) const SPOOL_FILE_MODE: u32 = 0o600;
+
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Error returned when resolving a `file:` PPD request.
@@ -217,12 +260,33 @@ pub fn validate_cups_patch_attr(name: &str, value: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Normalize classic CR-only (`\r`) and CRLF (`\r\n`) PPD line endings to `\n`
+/// (`BUG-71`).
+fn normalize_ppd_line_endings(text: &str) -> String {
+    if !text.contains('\r') {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\r' {
+            if chars.peek() == Some(&'\n') {
+                let _ = chars.next();
+            }
+            out.push('\n');
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 /// Apply validated `(name, value)` `cups*` patches to PPD text.
 pub fn patch_ppd_cups_attrs(
     ppd_text: &str,
     patches: &[(String, String)],
 ) -> Result<String, String> {
-    let mut text = ppd_text.to_string();
+    let mut text = normalize_ppd_line_endings(ppd_text);
     for (name, raw_val) in patches {
         validate_cups_patch_attr(name, raw_val)?;
         let val = match raw_val.as_str() {
@@ -323,13 +387,13 @@ pub fn atomic_write_ppd(
     Ok(target)
 }
 
-/// Safely read a regular file with `O_NOFOLLOW` and a hard byte cap.
+/// Safely read a regular file with `O_NOFOLLOW | O_NONBLOCK` and a hard byte cap.
 pub fn read_file_nofollow_bounded(path: &Path, max_bytes: usize) -> io::Result<Vec<u8>> {
     let mut opts = OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
     {
-        opts.custom_flags(O_NOFOLLOW);
+        opts.custom_flags(O_NOFOLLOW | O_NONBLOCK);
     }
     let file = opts.open(path)?;
     let meta = file.metadata()?;
@@ -349,6 +413,121 @@ pub fn read_file_nofollow_bounded(path: &Path, max_bytes: usize) -> io::Result<V
         ));
     }
     Ok(buf)
+}
+
+/// Open a regular file safely with `O_NOFOLLOW | O_NONBLOCK` for bounded
+/// streaming reads (`BUG-30`).
+pub(crate) fn open_regular_nofollow(path: &Path) -> io::Result<(std::fs::File, u64)> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        opts.custom_flags(O_NOFOLLOW | O_NONBLOCK);
+    }
+    let file = opts.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "path is not a regular file",
+        ));
+    }
+    Ok((file, meta.len()))
+}
+
+/// Stream bytes from `reader` into a private `0600` temp file in `dir`
+/// (`O_CREAT | O_EXCL | O_NOFOLLOW`), `fsync`, and return `(tmp_path, bytes_written)`.
+/// Callers can then rename to the final spool filename atomically (`BUG-22`, `BUG-30`, `BUG-64`).
+pub(crate) fn stream_to_temp_spool_file<R: Read>(
+    dir: &Path,
+    prefix: &str,
+    reader: &mut R,
+    max_bytes: Option<u64>,
+) -> io::Result<(PathBuf, u64)> {
+    fs::create_dir_all(dir)?;
+    let pid = std::process::id();
+    let mut tmp_path = PathBuf::new();
+    let mut file = None;
+    for _ in 0..64 {
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let cand = dir.join(format!(".{prefix}.tmp.{pid}.{seq}"));
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            opts.mode(SPOOL_FILE_MODE);
+            opts.custom_flags(O_NOFOLLOW);
+        }
+        match opts.open(&cand) {
+            Ok(f) => {
+                tmp_path = cand;
+                file = Some(f);
+                break;
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    }
+    let Some(mut file) = file else {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "unable to allocate unique spool temp file",
+        ));
+    };
+
+    let write_res = (|| -> io::Result<u64> {
+        let mut buf = vec![0u8; 64 * 1024].into_boxed_slice();
+        let mut written = 0u64;
+        loop {
+            let n = match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            };
+            let next_total = written.saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
+            if let Some(limit) = max_bytes {
+                if next_total > limit {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "document exceeds maximum allowed size",
+                    ));
+                }
+            }
+            file.write_all(&buf[..n])?;
+            written = next_total;
+        }
+        file.sync_all()?;
+        #[cfg(unix)]
+        fs::set_permissions(&tmp_path, fs::Permissions::from_mode(SPOOL_FILE_MODE))?;
+        Ok(written)
+    })();
+
+    match write_res {
+        Ok(written) => Ok((tmp_path, written)),
+        Err(e) => {
+            drop(file);
+            let _ = fs::remove_file(&tmp_path);
+            Err(e)
+        }
+    }
+}
+
+/// Stream bytes from `reader` directly into `dest_path` via a `0600` temp file
+/// and atomic rename (`BUG-22`, `BUG-30`, `BUG-64`).
+pub(crate) fn stream_to_spool_path<R: Read>(
+    dir: &Path,
+    dest_path: &Path,
+    prefix: &str,
+    reader: &mut R,
+    max_bytes: Option<u64>,
+) -> io::Result<u64> {
+    let (tmp_path, written) = stream_to_temp_spool_file(dir, prefix, reader, max_bytes)?;
+    if let Err(e) = fs::rename(&tmp_path, dest_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    Ok(written)
 }
 
 /// Strip ASCII prefix case-insensitively without slicing inside multi-byte UTF-8.
@@ -426,7 +605,10 @@ pub fn file_ppd_queue_candidate(raw_name: &str, server_root: &Path) -> Option<St
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("ppd"))
         {
-            vec![ppd_dir.join(target_spec)]
+            vec![
+                ppd_dir.join(target_spec),
+                ppd_dir.join(format!("{target_spec}.ppd")),
+            ]
         } else {
             vec![
                 ppd_dir.join(format!("{target_spec}.ppd")),
@@ -524,7 +706,10 @@ pub fn resolve_safe_file_ppd(
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("ppd"))
         {
-            vec![root.join(target_spec)]
+            vec![
+                root.join(target_spec),
+                root.join(format!("{target_spec}.ppd")),
+            ]
         } else {
             vec![
                 root.join(format!("{target_spec}.ppd")),
@@ -571,7 +756,7 @@ pub fn parse_ppd_capabilities(text: &str) -> PpdCapabilities {
     let mut caps = PpdCapabilities::default();
     let mut saw_duplex_non_none = false;
 
-    for raw in text.lines() {
+    for raw in text.split(['\r', '\n']) {
         let line = raw.trim();
         if let Some(rest) = line.strip_prefix("*ColorDevice:") {
             let v = rest.trim();

@@ -86,7 +86,8 @@ fn printer_name_device_uri_and_file_device_validation() {
     );
     assert_eq!(dispatch(&ok_req, &h.admin_ctx()).code, status::OK);
 
-    // Set-Printer-Attributes also enforces device-uri validation!
+    // Set-Printer-Attributes rejects privileged `device-uri` (`BUG-32`);
+    // CUPS-Add-Modify-Printer enforces FileDevice policy.
     h.cfg.files.file_device = None;
     let set_bad = with_printer_attr(
         with_printer_uri(
@@ -99,6 +100,19 @@ fn printer_name_device_uri_and_file_device_validation() {
     );
     assert_eq!(
         dispatch(&set_bad, &h.admin_ctx()).code,
+        status::ERROR_ATTRIBUTES_NOT_SETTABLE
+    );
+    let mod_bad = with_printer_attr(
+        with_printer_uri(
+            ipp_req(op::CUPS_ADD_MODIFY_PRINTER),
+            "ipp://localhost:631/printers/pfile",
+        ),
+        "device-uri",
+        tags::URI,
+        Value::Uri("file:///etc/shadow".into()),
+    );
+    assert_eq!(
+        dispatch(&mod_bad, &h.admin_ctx()).code,
         status::ERROR_NOT_POSSIBLE
     );
 }
