@@ -16,7 +16,14 @@ const BIN: &str = env!("CARGO_BIN_EXE_cupsd");
 fn tmp_dir(tag: &str) -> PathBuf {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
-    let p = std::env::temp_dir().join(format!("yindle-cupsd-it-{}-{tag}-{id}", std::process::id()));
+    let base = std::env::temp_dir();
+    let root = if base.as_os_str().len() > 40 && std::path::Path::new("/tmp").is_dir() {
+        PathBuf::from("/tmp")
+    } else {
+        base
+    };
+    let short_tag: String = tag.chars().take(12).collect();
+    let p = root.join(format!("yi-{}-{short_tag}-{id}", std::process::id()));
     let _ = std::fs::remove_dir_all(&p);
     std::fs::create_dir_all(&p).unwrap();
     p

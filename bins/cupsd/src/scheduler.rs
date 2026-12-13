@@ -22,9 +22,12 @@
 //!   (`STATE:`, `INFO:`, `PAGE:`, `ATTR:`, `PPD:`).
 
 use std::collections::{HashMap, HashSet};
+use std::io::Read as _;
 use std::os::unix::fs::MetadataExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -37,25 +40,55 @@ use job::{Job, JobState, Jobs};
 use mime_db::MimeDb;
 use ops::{CancelJobHook, EventSignal};
 use pipeline::{
-    format_job_options, parse_ppd_filters, try_backend_for_uri, BackendExit, JobDocument, JobSpec,
-    LogSeverity, PageEvent, Pipeline, PipelineExit, SpawnOptions, StateChange, StatusEvent,
-    StatusMessage,
+    build_cups_exec_args, format_job_options, parse_ppd_filters, resolve_trusted_executable,
+    resolve_trusted_executable_with_upg, sandbox_profile_name, try_backend_for_uri, BackendExit,
+    JobDocument, JobSpec, LogSeverity, PageEvent, Pipeline, PipelineExit, SandboxConfig,
+    SecurityPolicy, SpawnOptions, StateChange, StatusEvent, StatusMessage,
 };
 use printer::{pstate, Printer, Registry};
 use tokio::sync::{watch, Notify};
 
-use crate::logging::{emit_dbus_event, map_pipeline_severity, LogManager};
+use crate::logging::{emit_dbus_event_for_config, map_pipeline_severity, LogManager};
 use crate::metrics::{FilterCostGuard, Metrics};
 
 /// Default `PageLogFormat` when unspecified in `cupsd.conf`.
 const DEFAULT_PAGE_LOG_FORMAT: &str =
     "%p %u %j %T %P %C %{job-billing} %{job-originating-host-name} %{job-name} %{media} %{sides}";
 
+/// Maximum PPD size accepted when reading `{ServerRoot}/ppd/{name}.ppd` or
+/// capturing `cups-driverd cat` output (`BUG-20`).
+const MAX_PPD_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Hard wall-clock timeout for `cups-driverd cat` PPD fetches (`BUG-20`).
+const DRIVERD_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Safe baseline `PATH` for `cups-driverd` helper execution (`BUG-20`).
+const SAFE_HELPER_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/bin:/bin";
+
+/// Printer state reasons owned by the scheduler that untrusted filter stages
+/// cannot clear or remove via `STATE:` messages (`BUG-75`).
+const SCHEDULER_OWNED_REASONS: &[&str] = &[
+    "paused",
+    "hold-new-jobs",
+    "moving-to-paused",
+    "shutdown",
+    "stopping",
+];
+
+/// Bounds on `STATE:` / `ATTR:` / `INFO:` updates from child stages (`BUG-75`).
+const MAX_PRINTER_REASONS: usize = 64;
+const MAX_REASON_LEN: usize = 128;
+const MAX_ATTR_ITEMS: usize = 32;
+const MAX_ATTR_VALUE_LEN: usize = 256;
+const MAX_STATE_MESSAGE_LEN: usize = 1024;
+
 /// Control handle for one currently executing job pipeline.
 struct ActiveJobHandle {
     printer: String,
     started_at: Instant,
     cancel_flag: Arc<AtomicBool>,
+    shutdown_flag: Arc<AtomicBool>,
+    shutdown_kill_ms: Arc<AtomicU64>,
     timeout_flag: Arc<AtomicBool>,
 }
 
@@ -271,18 +304,27 @@ impl Scheduler {
         }
     }
 
-    /// Gracefully cancel and wait for all active jobs during daemon shutdown.
+    /// Gracefully stop and requeue all active jobs during daemon shutdown (`BUG-18`).
+    ///
+    /// Uses a dedicated `shutdown_flag` (separate from `cancel_flag`) and caps
+    /// the shutdown `kill_delay` to `<= max_wait / 2` so slow/ignoring pipelines
+    /// receive `SIGKILL` well before `cupsd` exits and in-flight jobs are requeued
+    /// to `Pending` with spool files preserved rather than permanently canceled.
     pub async fn shutdown_active_jobs(&self, max_wait: Duration) {
+        let half_ms = u64::try_from((max_wait / 2).as_millis())
+            .unwrap_or(1_000)
+            .clamp(100, 10_000);
         {
             let active = self
                 .active_jobs
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             for (job_id, handle) in active.iter() {
-                handle.cancel_flag.store(true, Ordering::SeqCst);
+                handle.shutdown_kill_ms.store(half_ms, Ordering::Release);
+                handle.shutdown_flag.store(true, Ordering::SeqCst);
                 self.log.err(
                     Level::Info,
-                    format!("[Job {job_id}] Stopping active job for scheduler shutdown."),
+                    format!("[Job {job_id}] Stopping active job for scheduler shutdown (requeue)."),
                 );
             }
         }
@@ -293,11 +335,17 @@ impl Scheduler {
     }
 
     /// Flush `printers.conf`, `classes.conf`, `subscriptions.conf`, `job.cache`,
-    /// and optional `Printcap` atomically to disk.
+    /// and optional `Printcap` atomically to disk (`BUG-77`).
+    ///
+    /// Clears `dirty` via atomic `swap(false, AcqRel)` at entry so concurrent
+    /// state mutations arriving during disk I/O are never lost, and re-marks
+    /// `dirty` if any write fails so the next `DirtyCleanInterval` retries.
     pub fn flush_state(&self) {
+        let _ = self.dirty.swap(false, Ordering::AcqRel);
         let cfg = self.current_cfg();
         let server_root = self.current_server_root();
         let perm = clamp_private_file_perm(cfg.files.config_file_perm);
+        let mut all_ok = true;
 
         {
             let reg = self
@@ -305,6 +353,7 @@ impl Scheduler {
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Err(e) = reg.save_all(&server_root, perm) {
+                all_ok = false;
                 self.log.err(
                     Level::Warn,
                     format!("Unable to save printers/classes state: {e}"),
@@ -312,7 +361,15 @@ impl Scheduler {
             }
             if let Some(ref printcap) = cfg.files.printcap {
                 if !printcap.is_empty() && !printcap.eq_ignore_ascii_case("none") {
-                    write_printcap(Path::new(printcap), cfg.files.printcap_format, &reg);
+                    if let Err(e) =
+                        write_printcap_checked(Path::new(printcap), cfg.files.printcap_format, &reg)
+                    {
+                        all_ok = false;
+                        self.log.err(
+                            Level::Warn,
+                            format!("Unable to write printcap {printcap}: {e}"),
+                        );
+                    }
                 }
             }
         }
@@ -324,6 +381,7 @@ impl Scheduler {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Err(e) = subs.save_file_with_mode(&server_root.join("subscriptions.conf"), perm)
             {
+                all_ok = false;
                 self.log.err(
                     Level::Warn,
                     format!("Unable to save subscriptions.conf: {e}"),
@@ -333,19 +391,31 @@ impl Scheduler {
 
         if let Some(ref cache_dir) = cfg.files.cache_dir {
             let cdir = PathBuf::from(cache_dir);
-            if std::fs::create_dir_all(&cdir).is_ok() {
-                let jobs = self
-                    .jobs
-                    .read()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if let Err(e) = jobs.save_cache(&cdir.join("job.cache")) {
-                    self.log
-                        .err(Level::Warn, format!("Unable to save job.cache: {e}"));
+            match std::fs::create_dir_all(&cdir) {
+                Ok(()) => {
+                    let jobs = self
+                        .jobs
+                        .read()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if let Err(e) = jobs.save_cache(&cdir.join("job.cache")) {
+                        all_ok = false;
+                        self.log
+                            .err(Level::Warn, format!("Unable to save job.cache: {e}"));
+                    }
+                }
+                Err(e) => {
+                    all_ok = false;
+                    self.log.err(
+                        Level::Warn,
+                        format!("Unable to create cache dir {}: {e}", cdir.display()),
+                    );
                 }
             }
         }
 
-        self.dirty.store(false, Ordering::Release);
+        if !all_ok {
+            self.mark_dirty();
+        }
     }
 
     /// Execute one housekeeping pass (subscription expiry, hold-until release,
@@ -400,7 +470,8 @@ impl Scheduler {
 
     fn housekeep_held_jobs(&self, cfg: &Config, request_root: &Path, now_ts: i64) {
         let max_hold = i64::from(cfg.cupsd.max_hold_time);
-        let mut released_any = false;
+        let mut mutated = false;
+        let mut expired_held: Vec<(i32, String, String)> = Vec::new();
         let mut jg = self
             .jobs
             .write()
@@ -409,16 +480,22 @@ impl Scheduler {
             if j.state != JobState::PendingHeld {
                 continue;
             }
+            // BUG-21: Keep open `Create-Job`/multi-document jobs awaiting data
+            // in `PendingHeld` even when `hold_until` becomes due!
+            let awaiting_data =
+                j.files.is_empty() || j.reasons.iter().any(|r| r == "job-data-insufficient");
             if let Some(ref hold) = j.hold_until {
-                if is_hold_until_due(hold, now_ts) {
-                    j.state = JobState::Pending;
+                if is_hold_until_due_from(hold, j.created_at, now_ts) {
                     j.hold_until = None;
                     j.reasons.retain(|r| r != "job-hold-until-specified");
-                    if j.reasons.is_empty() {
-                        j.reasons.push("none".into());
+                    if !awaiting_data {
+                        j.state = JobState::Pending;
+                        if j.reasons.is_empty() {
+                            j.reasons.push("none".into());
+                        }
                     }
                     let _ = j.save(request_root);
-                    released_any = true;
+                    mutated = true;
                     continue;
                 }
             }
@@ -427,11 +504,32 @@ impl Scheduler {
                 j.completed_at = Some(now_ts);
                 j.reasons = vec!["job-canceled-by-system".into()];
                 let _ = j.save(request_root);
-                self.metrics.record_job_terminal("canceled", None);
+                expired_held.push((j.id, j.dest.clone(), j.title.clone()));
+                mutated = true;
             }
         }
         drop(jg);
-        if released_any {
+
+        for (jid, dest, title) in expired_held {
+            self.retries
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&jid);
+            self.metrics.record_job_terminal("canceled", None);
+            self.emit_event(
+                Event::JobCompleted,
+                Some(&dest),
+                Some(jid),
+                Some(JobState::Canceled as i32),
+                Some(title),
+                format!("Job {jid} canceled after exceeding MaxHoldTime."),
+            );
+            self.subs
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .expire_job_with_grace(jid);
+        }
+        if mutated {
             self.mark_dirty();
         }
     }
@@ -441,6 +539,21 @@ impl Scheduler {
         let preserve_history = i64::from(cfg.cupsd.preserve_job_history);
         let auto_purge = cfg.cupsd.job_auto_purge;
         let max_jobs = usize::try_from(cfg.cupsd.max_jobs.max(0)).unwrap_or(0);
+
+        // Snapshot per-printer quota periods so `AutoPurgeJobs Yes` keeps completed
+        // jobs only while needed for active quota windows (`BUG-110`).
+        let quota_periods: HashMap<String, i64> = if auto_purge {
+            let reg = self
+                .registry
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            reg.printers
+                .iter()
+                .map(|(k, p)| (k.clone(), i64::from(p.quota_period.max(0))))
+                .collect()
+        } else {
+            HashMap::new()
+        };
 
         let mut purge_ids: Vec<i32> = Vec::new();
         let mut jg = self
@@ -467,10 +580,12 @@ impl Scheduler {
                 let _ = j.save(request_root);
             }
 
-            // Purge entire job history (`PreserveJobHistory` / `AutoPurgeJobs`).
+            // Purge entire job history (`PreserveJobHistory` / `AutoPurgeJobs`, `BUG-110`).
             let history_expired = cfg.cupsd.preserve_job_history == 0
                 || (cfg.cupsd.preserve_job_history < i32::MAX && age >= preserve_history);
-            if history_expired || (auto_purge && cfg.cupsd.preserve_job_history == 0) {
+            let quota_window = quota_periods.get(&j.dest).copied().unwrap_or(0);
+            let outside_quota = quota_window <= 0 || age >= quota_window;
+            if history_expired || (auto_purge && outside_quota) {
                 purge_ids.push(j.id);
             }
         }
@@ -570,7 +685,9 @@ impl Scheduler {
             return 0;
         }
 
-        // Track concrete printers already busy with a Processing job.
+        // Track concrete printers already busy with a Processing job (`BUG-19`:
+        // `active_jobs` always holds the concrete member printer name, even for
+        // class jobs; only add non-class `j.dest` for externally-marked Processing jobs).
         let mut busy_printers: HashSet<String> = {
             let active = self
                 .active_jobs
@@ -579,12 +696,18 @@ impl Scheduler {
             active.values().map(|h| h.printer.clone()).collect()
         };
         {
+            let reg = self
+                .registry
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let jg = self
                 .jobs
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             for j in jg.active() {
-                if j.state == JobState::Processing {
+                if j.state == JobState::Processing
+                    && !reg.find(&j.dest).is_some_and(Printer::is_class)
+                {
                     busy_printers.insert(j.dest.clone());
                 }
             }
@@ -603,7 +726,8 @@ impl Scheduler {
                 continue;
             };
 
-            // Step 3: Resolve PPD, filter chains across ALL job files, and total filter cost.
+            // Step 3: Resolve cached PPD & filter chains without ever running `cups-driverd`
+            // synchronously on the async scheduler task (`BUG-20`).
             let job_snapshot = {
                 let jg = self
                     .jobs
@@ -620,36 +744,20 @@ impl Scheduler {
             let ppd_path = server_root
                 .join("ppd")
                 .join(format!("{}.ppd", concrete_printer.name));
-            let ppd_text =
-                load_printer_ppd(&concrete_printer, &server_root, &server_bin, &data_dir);
-            let (dst_type, ppd_driver_filter) = resolve_ppd_target(ppd_text.as_deref());
-
-            let mut docs = Vec::with_capacity(job_snap.files.len());
-            let mut total_cost = 0u64;
-            for f in &job_snap.files {
-                let data_path = Job::data_path(&request_root, job_id, f.num);
-                let mut chain: Vec<mime_db::Conv> = mime
-                    .filter_chain(&f.filetype, &dst_type, 0)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .cloned()
-                    .collect();
-                if let Some(ref drv) = ppd_driver_filter {
-                    chain.push(drv.clone());
-                }
-                for conv in &chain {
-                    if conv.program != "-" {
-                        total_cost = total_cost.saturating_add(u64::from(conv.cost));
-                    }
-                }
-                docs.push(JobDocument {
-                    number: f.num,
-                    name: (!f.name.is_empty()).then(|| f.name.clone()),
-                    data_file: data_path,
-                    src_type: f.filetype.clone(),
-                    chain,
-                });
-            }
+            let cached_ppd_text = read_queue_ppd_file(&ppd_path);
+            let needs_driverd_ppd = cached_ppd_text.is_none()
+                && concrete_printer
+                    .options
+                    .iter()
+                    .any(|(n, _)| n.eq_ignore_ascii_case("ppd-name"));
+            let (dst_type, ppd_driver_filter) = resolve_ppd_target(cached_ppd_text.as_deref());
+            let (docs, total_cost) = build_job_documents(
+                &job_snap,
+                &request_root,
+                &mime,
+                &dst_type,
+                ppd_driver_filter.as_ref(),
+            );
 
             // Step 4: Enforce `FilterLimit` budget BEFORE transitioning job state.
             let Some(cost_guard) =
@@ -666,18 +774,44 @@ impl Scheduler {
                 continue;
             };
 
-            // Step 5: Atomically claim job (`Pending -> Processing`) under write lock (eliminates TOCTOU!).
+            let cancel_flag = Arc::new(AtomicBool::new(false));
+            let shutdown_flag = Arc::new(AtomicBool::new(false));
+            let shutdown_kill_ms = Arc::new(AtomicU64::new(0));
+            let timeout_flag = Arc::new(AtomicBool::new(false));
+
+            // Step 5: Atomically claim job (`Pending -> Processing`) AND register
+            // `ActiveJobHandle` while holding `jobs.write()` so no concurrent
+            // `Cancel-Job`/`Purge-Jobs` can ever miss `cancel_flag` (`BUG-19`).
             let claimed = {
                 let mut jg = self
                     .jobs
                     .write()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 match jg.get_mut(job_id) {
-                    Some(j) if j.state == JobState::Pending && j.backend_pid.is_none() => {
+                    Some(j)
+                        if j.state == JobState::Pending
+                            && j.backend_pid.is_none()
+                            && !j.files.is_empty() =>
+                    {
                         j.state = JobState::Processing;
                         j.processing_at = Some(now_ts);
                         j.reasons = vec!["job-printing".into()];
                         let _ = j.save(&request_root);
+                        let mut active = self
+                            .active_jobs
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        active.insert(
+                            job_id,
+                            ActiveJobHandle {
+                                printer: concrete_printer.name.clone(),
+                                started_at: Instant::now(),
+                                cancel_flag: Arc::clone(&cancel_flag),
+                                shutdown_flag: Arc::clone(&shutdown_flag),
+                                shutdown_kill_ms: Arc::clone(&shutdown_kill_ms),
+                                timeout_flag: Arc::clone(&timeout_flag),
+                            },
+                        );
                         true
                     }
                     _ => false,
@@ -701,24 +835,6 @@ impl Scheduler {
                         p.state_time = now_ts;
                     }
                 }
-            }
-
-            let cancel_flag = Arc::new(AtomicBool::new(false));
-            let timeout_flag = Arc::new(AtomicBool::new(false));
-            {
-                let mut active = self
-                    .active_jobs
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                active.insert(
-                    job_id,
-                    ActiveJobHandle {
-                        printer: concrete_printer.name.clone(),
-                        started_at: Instant::now(),
-                        cancel_flag: Arc::clone(&cancel_flag),
-                        timeout_flag: Arc::clone(&timeout_flag),
-                    },
-                );
             }
 
             let base_spec = build_job_spec(
@@ -753,6 +869,20 @@ impl Scheduler {
             let file_device_allowed = cfg.files.file_device.is_some();
 
             let job_request_root = request_root.clone();
+            let job_server_root = server_root.clone();
+            let job_server_bin = server_bin.clone();
+            let job_data_dir = data_dir.clone();
+            let job_mime = Arc::clone(&mime);
+            let job_cfg = Arc::clone(&cfg);
+            let deferred_ppd = needs_driverd_ppd.then_some(DeferredDriverdPpd {
+                printer: concrete_printer,
+                job: job_snap,
+                cfg: job_cfg,
+                mime: job_mime,
+                server_root: job_server_root,
+                server_bin: job_server_bin,
+                data_dir: job_data_dir,
+            });
             tokio::spawn(async move {
                 sched
                     .execute_job_task(JobRunParams {
@@ -769,7 +899,10 @@ impl Scheduler {
                         page_log_fmt,
                         file_device_allowed,
                         cancel_flag,
+                        shutdown_flag,
+                        shutdown_kill_ms,
                         timeout_flag,
+                        deferred_ppd,
                         _cost_guard: cost_guard,
                     })
                     .await;
@@ -843,6 +976,26 @@ impl Scheduler {
 
     #[allow(clippy::too_many_lines)]
     async fn execute_job_task(self: Arc<Self>, params: JobRunParams) {
+        /// RAII guard keeping `job_id` registered in `active_jobs` until AFTER
+        /// `finalize_job_outcome` completes (`BUG-19`).
+        struct ActiveJobCleanup {
+            active_jobs: Arc<Mutex<HashMap<i32, ActiveJobHandle>>>,
+            job_id: i32,
+        }
+        impl Drop for ActiveJobCleanup {
+            fn drop(&mut self) {
+                self.active_jobs
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&self.job_id);
+            }
+        }
+
+        let active_cleanup = ActiveJobCleanup {
+            active_jobs: Arc::clone(&self.active_jobs),
+            job_id: params.job_id,
+        };
+
         let started = Instant::now();
         let job_id = params.job_id;
         let printer_name = params.printer_name.clone();
@@ -850,31 +1003,52 @@ impl Scheduler {
         let title = params.title.clone();
         let request_root = params.request_root.clone();
         let cancel_flag = Arc::clone(&params.cancel_flag);
+        let shutdown_flag = Arc::clone(&params.shutdown_flag);
         let timeout_flag = Arc::clone(&params.timeout_flag);
 
         let sched_for_blocking = Arc::clone(&self);
-        let run_result =
-            tokio::task::spawn_blocking(move || sched_for_blocking.run_documents_blocking(&params))
-                .await;
+        let run_result = tokio::task::spawn_blocking(move || {
+            let mut params = params;
+            // BUG-20: Execute `cups-driverd cat` inside `spawn_blocking`, never on
+            // the async scheduler task!
+            if let Some(deferred) = params.deferred_ppd.take() {
+                if let Some(ppd_text) = load_printer_ppd_with_cfg(
+                    &deferred.printer,
+                    Some(&deferred.cfg),
+                    &deferred.server_root,
+                    &deferred.server_bin,
+                    &deferred.data_dir,
+                ) {
+                    let (dst_type, drv) = resolve_ppd_target(Some(&ppd_text));
+                    let (docs, _cost) = build_job_documents(
+                        &deferred.job,
+                        &params.request_root,
+                        &deferred.mime,
+                        &dst_type,
+                        drv.as_ref(),
+                    );
+                    if !docs.is_empty() {
+                        params.base_spec.dst_type = dst_type;
+                        params.docs = docs;
+                    }
+                }
+            }
+            sched_for_blocking.run_documents_blocking(&params)
+        })
+        .await;
 
         let outcome = match run_result {
             Ok(res) => res,
             Err(e) => JobExecResult::SpawnError(format!("job runner join error: {e}")),
         };
 
-        // Clean up active handle before state finalization so next tick can immediately reuse printer.
-        {
-            let mut active = self
-                .active_jobs
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            active.remove(&job_id);
-        }
-
         let elapsed = started.elapsed().as_secs_f64();
         let was_canceled = cancel_flag.load(Ordering::Acquire);
+        let was_shutdown = shutdown_flag.load(Ordering::Acquire);
         let was_timed_out = timeout_flag.load(Ordering::Acquire);
 
+        // BUG-19: Retain `job_id` in `active_jobs` across `finalize_job_outcome`
+        // so no new job can start on `printer_name` before finalization completes.
         self.finalize_job_outcome(
             job_id,
             &printer_name,
@@ -883,11 +1057,14 @@ impl Scheduler {
             &request_root,
             outcome,
             was_canceled,
+            was_shutdown,
             was_timed_out,
             elapsed,
         );
 
-        // Immediately wake scheduler so the next queued job on this printer starts!
+        // Release `active_jobs` entry BEFORE waking scheduler so the next queued
+        // job sees the printer free and `IDLE`.
+        drop(active_cleanup);
         self.notify();
     }
 
@@ -903,17 +1080,21 @@ impl Scheduler {
             if params.cancel_flag.load(Ordering::Acquire) {
                 return JobExecResult::Canceled;
             }
+            if params.shutdown_flag.load(Ordering::Acquire) {
+                return JobExecResult::Shutdown;
+            }
             if params.timeout_flag.load(Ordering::Acquire) {
                 return JobExecResult::TimedOut;
             }
 
-            let (mut doc_spec, mut doc_opts) =
-                params.base_spec.for_document(doc, &params.base_opts);
-            let (tx, rx) = std::sync::mpsc::channel::<StatusMessage>();
-            doc_opts.status_tx = Some(tx);
+            let (doc_spec, mut doc_opts) = params.base_spec.for_document(doc, &params.base_opts);
+            let (tx, rx) = std::sync::mpsc::sync_channel::<StatusMessage>(
+                pipeline::DEFAULT_STATUS_CHANNEL_CAPACITY,
+            );
+            doc_opts.status_sync_tx = Some(tx);
 
             apply_unprivileged_exec_adjustments(
-                &mut doc_spec,
+                &doc_spec,
                 &mut doc_opts,
                 &doc.chain,
                 params.file_device_allowed,
@@ -925,7 +1106,7 @@ impl Scheduler {
             };
             // Drop our local sender clone immediately so `rx` observes
             // `Disconnected` as soon as the pipeline's stderr reader threads finish.
-            doc_opts.status_tx = None;
+            doc_opts.status_sync_tx = None;
 
             let backend_pid = i32::try_from(pipe.backend.id()).ok();
             {
@@ -948,7 +1129,7 @@ impl Scheduler {
                 ),
             );
 
-            // Live loop: consume stderr StatusEvents, honor cancellation & MaxJobTime, wait for backend.
+            // Live loop: consume stderr StatusEvents, honor cancellation, shutdown & MaxJobTime, wait for backend.
             let exit = self.monitor_pipeline(
                 &mut pipe,
                 &rx,
@@ -958,12 +1139,15 @@ impl Scheduler {
                 &params.job_attrs,
                 &params.page_log_fmt,
                 &params.cancel_flag,
+                &params.shutdown_flag,
+                &params.shutdown_kill_ms,
                 &params.timeout_flag,
                 params.kill_delay,
             );
 
             match exit {
                 MonitorOutcome::Canceled => return JobExecResult::Canceled,
+                MonitorOutcome::Shutdown => return JobExecResult::Shutdown,
                 MonitorOutcome::TimedOut => return JobExecResult::TimedOut,
                 MonitorOutcome::Finished(pe) => {
                     if !pe.is_ok() {
@@ -993,9 +1177,20 @@ impl Scheduler {
         job_attrs: &[Attribute],
         page_log_fmt: &str,
         cancel_flag: &AtomicBool,
+        shutdown_flag: &AtomicBool,
+        shutdown_kill_ms: &AtomicU64,
         timeout_flag: &AtomicBool,
         kill_delay: Duration,
     ) -> MonitorOutcome {
+        let effective_shutdown_kill = |fallback: Duration| -> Duration {
+            let ms = shutdown_kill_ms.load(Ordering::Acquire);
+            if ms > 0 {
+                fallback.min(Duration::from_millis(ms))
+            } else {
+                fallback.min(Duration::from_secs(2))
+            }
+        };
+
         loop {
             self.drain_status(rx, job_id, printer_name, username, job_attrs, page_log_fmt);
 
@@ -1011,6 +1206,20 @@ impl Scheduler {
                     Duration::from_millis(500),
                 );
                 return MonitorOutcome::Canceled;
+            }
+
+            if shutdown_flag.load(Ordering::Acquire) {
+                let _ = pipe.kill_job(effective_shutdown_kill(kill_delay));
+                self.drain_status_until_closed(
+                    rx,
+                    job_id,
+                    printer_name,
+                    username,
+                    job_attrs,
+                    page_log_fmt,
+                    Duration::from_millis(250),
+                );
+                return MonitorOutcome::Shutdown;
             }
 
             if timeout_flag.load(Ordering::Acquire) {
@@ -1034,6 +1243,7 @@ impl Scheduler {
                     let grace =
                         kill_delay.clamp(Duration::from_millis(100), Duration::from_secs(2));
                     let grace_deadline = Instant::now() + grace;
+                    let mut filter_wait_err: Option<String> = None;
 
                     while filter_exits.iter().any(Option::is_none) {
                         self.drain_status(
@@ -1057,6 +1267,19 @@ impl Scheduler {
                             );
                             return MonitorOutcome::Canceled;
                         }
+                        if shutdown_flag.load(Ordering::Acquire) {
+                            let _ = pipe.kill_job(effective_shutdown_kill(kill_delay));
+                            self.drain_status_until_closed(
+                                rx,
+                                job_id,
+                                printer_name,
+                                username,
+                                job_attrs,
+                                page_log_fmt,
+                                Duration::from_millis(250),
+                            );
+                            return MonitorOutcome::Shutdown;
+                        }
                         if timeout_flag.load(Ordering::Acquire) {
                             let _ = pipe.kill_job(kill_delay);
                             self.drain_status_until_closed(
@@ -1072,11 +1295,23 @@ impl Scheduler {
                         }
                         for (i, f) in pipe.filters.iter_mut().enumerate() {
                             if filter_exits[i].is_none() {
-                                if let Ok(Some(st)) = f.try_wait() {
-                                    filter_exits[i] =
-                                        Some(pipeline::FilterExit::from_status(i, f.id(), st));
+                                match f.try_wait() {
+                                    Ok(Some(st)) => {
+                                        filter_exits[i] =
+                                            Some(pipeline::FilterExit::from_status(i, f.id(), st));
+                                    }
+                                    Ok(None) => {}
+                                    Err(e) => {
+                                        filter_wait_err =
+                                            Some(format!("filter #{i} wait failed: {e}"));
+                                        break;
+                                    }
                                 }
                             }
+                        }
+                        if filter_wait_err.is_some() {
+                            let _ = pipe.kill_job(kill_delay);
+                            break;
                         }
                         if filter_exits.iter().all(Option::is_some) {
                             break;
@@ -1088,13 +1323,19 @@ impl Scheduler {
                                     "[Job {job_id}] Backend exited while filter(s) remained running; terminating filter group."
                                 ),
                             );
-                            if let Ok(killed) = pipe.kill_job(kill_delay) {
-                                for fe in killed.filters {
-                                    if let Some(slot) = filter_exits.get_mut(fe.index) {
-                                        if slot.is_none() {
-                                            *slot = Some(fe);
+                            match pipe.kill_job(kill_delay) {
+                                Ok(killed) => {
+                                    for fe in killed.filters {
+                                        if let Some(slot) = filter_exits.get_mut(fe.index) {
+                                            if slot.is_none() {
+                                                *slot = Some(fe);
+                                            }
                                         }
                                     }
+                                }
+                                Err(e) => {
+                                    filter_wait_err =
+                                        Some(format!("failed to kill hung filter(s): {e}"));
                                 }
                             }
                             break;
@@ -1113,6 +1354,16 @@ impl Scheduler {
                         page_log_fmt,
                         Duration::from_millis(500),
                     );
+                    // BUG-74: Never silently mark a job `Completed` if `kill_job` failed
+                    // or any filter stage failed to report an exit status!
+                    if let Some(err) = filter_wait_err {
+                        return MonitorOutcome::WaitError(err);
+                    }
+                    if filter_exits.iter().any(Option::is_none) {
+                        return MonitorOutcome::WaitError(
+                            "filter stage(s) exited without a verified exit status".into(),
+                        );
+                    }
                     return MonitorOutcome::Finished(PipelineExit {
                         backend: BackendExit::from_exit_status(bstatus),
                         filters: filter_exits.into_iter().flatten().collect(),
@@ -1121,7 +1372,20 @@ impl Scheduler {
                 Ok(None) => {
                     std::thread::sleep(Duration::from_millis(20));
                 }
-                Err(e) => return MonitorOutcome::WaitError(e.to_string()),
+                Err(e) => {
+                    // BUG-74: Always kill the pipeline process group on `backend.try_wait()` error.
+                    let _ = pipe.kill_job(kill_delay);
+                    self.drain_status_until_closed(
+                        rx,
+                        job_id,
+                        printer_name,
+                        username,
+                        job_attrs,
+                        page_log_fmt,
+                        Duration::from_millis(250),
+                    );
+                    return MonitorOutcome::WaitError(e.to_string());
+                }
             }
         }
     }
@@ -1198,12 +1462,13 @@ impl Scheduler {
                         | LogSeverity::Alert
                         | LogSeverity::Emerg
                 ) {
+                    let bounded_msg = sanitize_bounded_str(&message, MAX_STATE_MESSAGE_LEN);
                     let mut reg = self
                         .registry
                         .write()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     if let Some(p) = reg.find_mut(printer_name) {
-                        p.state_message = message;
+                        p.state_message = bounded_msg;
                         p.state_time = job::now();
                     }
                 }
@@ -1214,7 +1479,7 @@ impl Scheduler {
                     .write()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if let Some(p) = reg.find_mut(printer_name) {
-                    apply_state_changes(&mut p.reasons, &changes);
+                    apply_state_changes_for_stage(&mut p.reasons, &changes, msg.is_backend);
                     p.state_time = job::now();
                 }
                 drop(reg);
@@ -1289,7 +1554,7 @@ impl Scheduler {
                     .write()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if let Some(p) = reg.find_mut(printer_name) {
-                    apply_printer_attrs(p, &pairs);
+                    apply_printer_attrs_for_stage(p, &pairs, msg.is_backend);
                 }
                 drop(reg);
                 self.mark_dirty();
@@ -1313,6 +1578,7 @@ impl Scheduler {
         request_root: &Path,
         outcome: JobExecResult,
         was_canceled: bool,
+        was_shutdown: bool,
         was_timed_out: bool,
         elapsed_secs: f64,
     ) {
@@ -1334,51 +1600,161 @@ impl Scheduler {
                 .to_ascii_lowercase()
         };
 
-        // Check if job was already canceled externally while running — NEVER overwrite `Canceled`!
-        let already_canceled = {
-            let jg = self
-                .jobs
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            jg.get(job_id)
-                .is_some_and(|j| j.state == JobState::Canceled)
-        };
-
-        if already_canceled || was_canceled || matches!(outcome, JobExecResult::Canceled) {
-            self.set_printer_idle_if_processing(printer_name, now_ts);
+        // BUG-19: Inspect job status atomically under `jobs.write()` first so a
+        // concurrently canceled, aborted, completed, or purged job NEVER gets
+        // overwritten and NEVER triggers `ErrorPolicy` (`stop-printer`, retries).
+        let pre_state = {
             let mut jg = self
                 .jobs
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(j) = jg.get_mut(job_id) {
-                j.state = JobState::Canceled;
-                j.backend_pid = None;
-                j.completed_at.get_or_insert(now_ts);
-                if j.reasons.is_empty() || j.reasons == ["job-printing"] {
-                    j.reasons = vec!["job-canceled-by-user".into()];
+            match jg.get_mut(job_id) {
+                None => None,
+                Some(j) if j.state.is_final() => {
+                    j.backend_pid = None;
+                    j.completed_at.get_or_insert(now_ts);
+                    if j.state == JobState::Canceled
+                        && (j.reasons.is_empty() || j.reasons == ["job-printing"])
+                    {
+                        j.reasons = vec!["job-canceled-by-user".into()];
+                    }
+                    let _ = j.save(request_root);
+                    Some(j.state)
                 }
-                let _ = j.save(request_root);
+                Some(j) => Some(j.state),
             }
-            drop(jg);
+        };
+
+        match pre_state {
+            None => {
+                // Job was purged while running (`BUG-19`): clean up retry map &
+                // release printer without mutating queue state via `ErrorPolicy`.
+                self.retries
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&job_id);
+                self.set_printer_idle_if_processing(printer_name, Some(job_id), now_ts);
+                return;
+            }
+            Some(st) if st.is_final() => {
+                self.set_printer_idle_if_processing(printer_name, Some(job_id), now_ts);
+                self.retries
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&job_id);
+                if st == JobState::Canceled {
+                    self.metrics
+                        .record_job_terminal("canceled", Some(elapsed_secs));
+                    self.emit_event(
+                        Event::JobCompleted,
+                        Some(printer_name),
+                        Some(job_id),
+                        Some(JobState::Canceled as i32),
+                        Some(job_title.to_string()),
+                        format!("Job {job_id} canceled."),
+                    );
+                }
+                self.subs
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .expire_job_with_grace(job_id);
+                self.mark_dirty();
+                return;
+            }
+            Some(_) => {}
+        }
+
+        if was_canceled || matches!(outcome, JobExecResult::Canceled) {
+            let transitioned = {
+                let mut jg = self
+                    .jobs
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                match jg.get_mut(job_id) {
+                    Some(j) if !j.state.is_final() => {
+                        j.state = JobState::Canceled;
+                        j.backend_pid = None;
+                        j.completed_at.get_or_insert(now_ts);
+                        if j.reasons.is_empty() || j.reasons == ["job-printing"] {
+                            j.reasons = vec!["job-canceled-by-user".into()];
+                        }
+                        let _ = j.save(request_root);
+                        true
+                    }
+                    Some(j) => {
+                        j.backend_pid = None;
+                        let _ = j.save(request_root);
+                        false
+                    }
+                    None => false,
+                }
+            };
+            self.set_printer_idle_if_processing(printer_name, Some(job_id), now_ts);
             self.retries
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .remove(&job_id);
-            self.metrics
-                .record_job_terminal("canceled", Some(elapsed_secs));
-            self.emit_event(
-                Event::JobCompleted,
-                Some(printer_name),
-                Some(job_id),
-                Some(JobState::Canceled as i32),
-                Some(job_title.to_string()),
-                format!("Job {job_id} canceled."),
-            );
-            self.subs
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .expire_job(job_id);
-            self.mark_dirty();
+            if transitioned {
+                self.metrics
+                    .record_job_terminal("canceled", Some(elapsed_secs));
+                self.emit_event(
+                    Event::JobCompleted,
+                    Some(printer_name),
+                    Some(job_id),
+                    Some(JobState::Canceled as i32),
+                    Some(job_title.to_string()),
+                    format!("Job {job_id} canceled."),
+                );
+                self.subs
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .expire_job_with_grace(job_id);
+                self.mark_dirty();
+            }
+            return;
+        }
+
+        // BUG-18: Graceful daemon shutdown requeues interrupted jobs back to
+        // `Pending` with spool files preserved so they resume on next startup!
+        if was_shutdown || matches!(outcome, JobExecResult::Shutdown) {
+            let requeued = {
+                let mut jg = self
+                    .jobs
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                match jg.get_mut(job_id) {
+                    Some(j) if !j.state.is_final() => {
+                        j.state = JobState::Pending;
+                        j.backend_pid = None;
+                        j.completed_at = None;
+                        j.reasons = vec!["none".into()];
+                        let _ = j.save(request_root);
+                        true
+                    }
+                    Some(j) => {
+                        j.backend_pid = None;
+                        let _ = j.save(request_root);
+                        false
+                    }
+                    None => false,
+                }
+            };
+            self.set_printer_idle_if_processing(printer_name, Some(job_id), now_ts);
+            if requeued {
+                self.log.err(
+                    Level::Info,
+                    format!("[Job {job_id}] Requeued for next startup due to daemon shutdown."),
+                );
+                self.emit_event(
+                    Event::JobStateChanged,
+                    Some(printer_name),
+                    Some(job_id),
+                    Some(JobState::Pending as i32),
+                    Some(job_title.to_string()),
+                    format!("Job {job_id} paused for daemon shutdown."),
+                );
+                self.mark_dirty();
+            }
             return;
         }
 
@@ -1398,41 +1774,52 @@ impl Scheduler {
 
         match outcome {
             JobExecResult::Exited(pe) if pe.is_ok() => {
-                self.set_printer_idle_if_processing(printer_name, now_ts);
-                {
+                let completed = {
                     let mut jg = self
                         .jobs
                         .write()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if let Some(j) = jg.get_mut(job_id) {
-                        j.state = JobState::Completed;
-                        j.backend_pid = None;
-                        j.completed_at = Some(now_ts);
-                        j.reasons = vec!["job-completed-successfully".into()];
-                        let _ = j.save(request_root);
+                    match jg.get_mut(job_id) {
+                        Some(j) if !j.state.is_final() => {
+                            j.state = JobState::Completed;
+                            j.backend_pid = None;
+                            j.completed_at = Some(now_ts);
+                            j.reasons = vec!["job-completed-successfully".into()];
+                            let _ = j.save(request_root);
+                            true
+                        }
+                        Some(j) => {
+                            j.backend_pid = None;
+                            let _ = j.save(request_root);
+                            false
+                        }
+                        None => false,
                     }
-                }
+                };
+                self.set_printer_idle_if_processing(printer_name, Some(job_id), now_ts);
                 self.retries
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .remove(&job_id);
-                self.metrics
-                    .record_job_terminal("completed", Some(elapsed_secs));
-                self.emit_event(
-                    Event::JobCompleted,
-                    Some(printer_name),
-                    Some(job_id),
-                    Some(JobState::Completed as i32),
-                    Some(job_title.to_string()),
-                    format!("Job {job_id} completed."),
-                );
-                self.subs
-                    .write()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .expire_job(job_id);
-                self.log
-                    .err(Level::Info, format!("[Job {job_id}] Job completed."));
-                self.mark_dirty();
+                if completed {
+                    self.metrics
+                        .record_job_terminal("completed", Some(elapsed_secs));
+                    self.emit_event(
+                        Event::JobCompleted,
+                        Some(printer_name),
+                        Some(job_id),
+                        Some(JobState::Completed as i32),
+                        Some(job_title.to_string()),
+                        format!("Job {job_id} completed."),
+                    );
+                    self.subs
+                        .write()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .expire_job_with_grace(job_id);
+                    self.log
+                        .err(Level::Info, format!("[Job {job_id}] Job completed."));
+                    self.mark_dirty();
+                }
             }
             JobExecResult::Exited(pe) => {
                 self.handle_backend_failure(
@@ -1466,7 +1853,7 @@ impl Scheduler {
                     now_ts,
                 );
             }
-            JobExecResult::Canceled | JobExecResult::TimedOut => {}
+            JobExecResult::Canceled | JobExecResult::Shutdown | JobExecResult::TimedOut => {}
         }
     }
 
@@ -1486,64 +1873,86 @@ impl Scheduler {
     ) {
         match backend_exit {
             BackendExit::Cancel => {
-                self.set_printer_idle_if_processing(printer_name, now_ts);
-                {
+                let transitioned = {
                     let mut jg = self
                         .jobs
                         .write()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if let Some(j) = jg.get_mut(job_id) {
-                        j.state = JobState::Canceled;
-                        j.backend_pid = None;
-                        j.completed_at = Some(now_ts);
-                        j.reasons = vec!["job-canceled-at-device".into()];
-                        let _ = j.save(request_root);
+                    match jg.get_mut(job_id) {
+                        Some(j) if !j.state.is_final() => {
+                            j.state = JobState::Canceled;
+                            j.backend_pid = None;
+                            j.completed_at = Some(now_ts);
+                            j.reasons = vec!["job-canceled-at-device".into()];
+                            let _ = j.save(request_root);
+                            true
+                        }
+                        Some(j) => {
+                            j.backend_pid = None;
+                            let _ = j.save(request_root);
+                            false
+                        }
+                        None => false,
                     }
-                }
+                };
+                self.set_printer_idle_if_processing(printer_name, Some(job_id), now_ts);
                 self.retries
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .remove(&job_id);
-                self.metrics
-                    .record_job_terminal("canceled-at-device", Some(elapsed_secs));
-                self.emit_event(
-                    Event::JobCompleted,
-                    Some(printer_name),
-                    Some(job_id),
-                    Some(JobState::Canceled as i32),
-                    Some(job_title.to_string()),
-                    format!("Job {job_id} canceled at device."),
-                );
-                self.subs
-                    .write()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .expire_job(job_id);
-                self.mark_dirty();
+                if transitioned {
+                    self.metrics
+                        .record_job_terminal("canceled-at-device", Some(elapsed_secs));
+                    self.emit_event(
+                        Event::JobCompleted,
+                        Some(printer_name),
+                        Some(job_id),
+                        Some(JobState::Canceled as i32),
+                        Some(job_title.to_string()),
+                        format!("Job {job_id} canceled at device."),
+                    );
+                    self.subs
+                        .write()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .expire_job_with_grace(job_id);
+                    self.mark_dirty();
+                }
             }
             BackendExit::Hold | BackendExit::AuthRequired => {
-                self.set_printer_idle_if_processing(printer_name, now_ts);
                 let reason = backend_exit.ipp_job_state_reason().to_string();
-                {
+                let transitioned = {
                     let mut jg = self
                         .jobs
                         .write()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if let Some(j) = jg.get_mut(job_id) {
-                        j.state = JobState::PendingHeld;
-                        j.backend_pid = None;
-                        j.reasons = vec![reason];
-                        let _ = j.save(request_root);
+                    match jg.get_mut(job_id) {
+                        Some(j) if !j.state.is_final() => {
+                            j.state = JobState::PendingHeld;
+                            j.backend_pid = None;
+                            j.reasons = vec![reason];
+                            let _ = j.save(request_root);
+                            true
+                        }
+                        Some(j) => {
+                            j.backend_pid = None;
+                            let _ = j.save(request_root);
+                            false
+                        }
+                        None => false,
                     }
+                };
+                self.set_printer_idle_if_processing(printer_name, Some(job_id), now_ts);
+                if transitioned {
+                    self.emit_event(
+                        Event::JobStateChanged,
+                        Some(printer_name),
+                        Some(job_id),
+                        Some(JobState::PendingHeld as i32),
+                        Some(job_title.to_string()),
+                        format!("Job {job_id} held ({backend_exit:?})."),
+                    );
+                    self.mark_dirty();
                 }
-                self.emit_event(
-                    Event::JobStateChanged,
-                    Some(printer_name),
-                    Some(job_id),
-                    Some(JobState::PendingHeld as i32),
-                    Some(job_title.to_string()),
-                    format!("Job {job_id} held ({backend_exit:?})."),
-                );
-                self.mark_dirty();
             }
             BackendExit::Stop => {
                 self.stop_printer_and_requeue(job_id, printer_name, request_root, now_ts);
@@ -1635,6 +2044,32 @@ impl Scheduler {
         elapsed_secs: f64,
         now_ts: i64,
     ) {
+        // BUG-19: Verify the job still exists and is non-final before incrementing
+        // retry counters or requeuing.
+        let eligible = {
+            let mut jg = self
+                .jobs
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match jg.get_mut(job_id) {
+                Some(j) if !j.state.is_final() => true,
+                Some(j) => {
+                    j.backend_pid = None;
+                    let _ = j.save(request_root);
+                    false
+                }
+                None => false,
+            }
+        };
+        if !eligible {
+            self.retries
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&job_id);
+            self.set_printer_idle_if_processing(printer_name, Some(job_id), now_ts);
+            return;
+        }
+
         let attempts = {
             let mut r = self
                 .retries
@@ -1646,18 +2081,34 @@ impl Scheduler {
             entry.attempts
         };
         if retry_limit > 0 && attempts <= retry_limit {
-            self.set_printer_idle_if_processing(printer_name, now_ts);
-            {
+            let requeued = {
                 let mut jg = self
                     .jobs
                     .write()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if let Some(j) = jg.get_mut(job_id) {
-                    j.state = JobState::Pending;
-                    j.backend_pid = None;
-                    j.reasons = vec!["job-restartable".into()];
-                    let _ = j.save(request_root);
+                match jg.get_mut(job_id) {
+                    Some(j) if !j.state.is_final() => {
+                        j.state = JobState::Pending;
+                        j.backend_pid = None;
+                        j.reasons = vec!["job-restartable".into()];
+                        let _ = j.save(request_root);
+                        true
+                    }
+                    Some(j) => {
+                        j.backend_pid = None;
+                        let _ = j.save(request_root);
+                        false
+                    }
+                    None => false,
                 }
+            };
+            self.set_printer_idle_if_processing(printer_name, Some(job_id), now_ts);
+            if !requeued {
+                self.retries
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&job_id);
+                return;
             }
             self.log.err(
                 Level::Warn,
@@ -1695,6 +2146,37 @@ impl Scheduler {
         request_root: &Path,
         now_ts: i64,
     ) {
+        // BUG-19: Mutate job under `jobs.write()` FIRST so a concurrently canceled
+        // or purged job NEVER stops the printer!
+        let requeued = {
+            let mut jg = self
+                .jobs
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match jg.get_mut(job_id) {
+                Some(j) if !j.state.is_final() => {
+                    j.state = JobState::Pending;
+                    j.backend_pid = None;
+                    j.reasons = vec!["printer-stopped".into()];
+                    let _ = j.save(request_root);
+                    true
+                }
+                Some(j) => {
+                    j.backend_pid = None;
+                    let _ = j.save(request_root);
+                    false
+                }
+                None => false,
+            }
+        };
+        if !requeued {
+            self.retries
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&job_id);
+            self.set_printer_idle_if_processing(printer_name, Some(job_id), now_ts);
+            return;
+        }
         {
             let mut reg = self
                 .registry
@@ -1706,18 +2188,6 @@ impl Scheduler {
                 if !p.reasons.iter().any(|r| r == "paused") {
                     p.reasons.push("paused".into());
                 }
-            }
-        }
-        {
-            let mut jg = self
-                .jobs
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(j) = jg.get_mut(job_id) {
-                j.state = JobState::Pending;
-                j.backend_pid = None;
-                j.reasons = vec!["printer-stopped".into()];
-                let _ = j.save(request_root);
             }
         }
         self.log.err(
@@ -1747,24 +2217,36 @@ impl Scheduler {
         elapsed_secs: f64,
         now_ts: i64,
     ) {
-        self.set_printer_idle_if_processing(printer_name, now_ts);
-        {
+        let aborted = {
             let mut jg = self
                 .jobs
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(j) = jg.get_mut(job_id) {
-                j.state = JobState::Aborted;
-                j.backend_pid = None;
-                j.completed_at = Some(now_ts);
-                j.reasons = vec![reason.to_string()];
-                let _ = j.save(request_root);
+            match jg.get_mut(job_id) {
+                Some(j) if !j.state.is_final() => {
+                    j.state = JobState::Aborted;
+                    j.backend_pid = None;
+                    j.completed_at = Some(now_ts);
+                    j.reasons = vec![reason.to_string()];
+                    let _ = j.save(request_root);
+                    true
+                }
+                Some(j) => {
+                    j.backend_pid = None;
+                    let _ = j.save(request_root);
+                    false
+                }
+                None => false,
             }
-        }
+        };
+        self.set_printer_idle_if_processing(printer_name, Some(job_id), now_ts);
         self.retries
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&job_id);
+        if !aborted {
+            return;
+        }
         self.metrics
             .record_job_terminal("aborted", Some(elapsed_secs));
         // P0 FIX: Aborted is IPP enum `8` (`JobState::Aborted as i32`), NEVER `7`!
@@ -1779,17 +2261,36 @@ impl Scheduler {
         self.subs
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .expire_job(job_id);
+            .expire_job_with_grace(job_id);
         self.log
             .err(Level::Error, format!("[Job {job_id}] {log_msg}"));
         self.mark_dirty();
     }
 
-    fn set_printer_idle_if_processing(&self, printer_name: &str, now_ts: i64) {
+    fn set_printer_idle_if_processing(
+        &self,
+        printer_name: &str,
+        finished_job_id: Option<i32>,
+        now_ts: i64,
+    ) {
         let mut reg = self
             .registry
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // BUG-19: Verify no other active job owns `printer_name` before returning
+        // it to `IDLE`.
+        let another_active = {
+            let active = self
+                .active_jobs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            active.iter().any(|(&id, h)| {
+                finished_job_id.is_none_or(|done_id| id != done_id) && h.printer == printer_name
+            })
+        };
+        if another_active {
+            return;
+        }
         if let Some(p) = reg.find_mut(printer_name) {
             if p.state == pstate::PROCESSING {
                 p.state = pstate::IDLE;
@@ -1829,7 +2330,8 @@ impl Scheduler {
         } else {
             (None, None, None)
         };
-        emit_dbus_event(
+        let cfg = self.current_cfg();
+        emit_dbus_event_for_config(
             &self.dbus,
             &EventSignal {
                 event: ev,
@@ -1843,8 +2345,22 @@ impl Scheduler {
                 job_name,
                 text,
             },
+            &cfg,
+            &self.registry,
         );
     }
+}
+
+/// Deferred `cups-driverd cat` PPD lookup executed inside `spawn_blocking` so
+/// the async scheduler task never blocks on subprocess I/O (`BUG-20`).
+struct DeferredDriverdPpd {
+    printer: Printer,
+    job: Job,
+    cfg: Arc<Config>,
+    mime: Arc<MimeDb>,
+    server_root: PathBuf,
+    server_bin: PathBuf,
+    data_dir: PathBuf,
 }
 
 struct JobRunParams {
@@ -1861,13 +2377,17 @@ struct JobRunParams {
     page_log_fmt: String,
     file_device_allowed: bool,
     cancel_flag: Arc<AtomicBool>,
+    shutdown_flag: Arc<AtomicBool>,
+    shutdown_kill_ms: Arc<AtomicU64>,
     timeout_flag: Arc<AtomicBool>,
+    deferred_ppd: Option<DeferredDriverdPpd>,
     _cost_guard: FilterCostGuard,
 }
 
 enum JobExecResult {
     Exited(PipelineExit),
     Canceled,
+    Shutdown,
     TimedOut,
     SpawnError(String),
 }
@@ -1875,8 +2395,45 @@ enum JobExecResult {
 enum MonitorOutcome {
     Finished(PipelineExit),
     Canceled,
+    Shutdown,
     TimedOut,
     WaitError(String),
+}
+
+/// Build per-document filter chains and aggregate filter cost for a job.
+fn build_job_documents(
+    job_snap: &Job,
+    request_root: &Path,
+    mime: &MimeDb,
+    dst_type: &str,
+    ppd_driver_filter: Option<&mime_db::Conv>,
+) -> (Vec<JobDocument>, u64) {
+    let mut docs = Vec::with_capacity(job_snap.files.len());
+    let mut total_cost = 0u64;
+    for jf in &job_snap.files {
+        let src_type = if jf.filetype.is_empty() {
+            "application/octet-stream"
+        } else {
+            jf.filetype.as_str()
+        };
+        let mut chain: Vec<mime_db::Conv> = mime
+            .filter_chain(src_type, dst_type, u32::MAX)
+            .map(|v| v.into_iter().cloned().collect())
+            .unwrap_or_default();
+        if let Some(drv) = ppd_driver_filter {
+            chain.push(drv.clone());
+        }
+        let doc_cost: u64 = chain.iter().map(|c| u64::from(c.cost)).sum();
+        total_cost = total_cost.saturating_add(doc_cost);
+        docs.push(JobDocument {
+            number: jf.num,
+            name: (!jf.name.is_empty()).then(|| jf.name.clone()),
+            data_file: Job::data_path(request_root, job_snap.id, jf.num),
+            src_type: src_type.to_string(),
+            chain,
+        });
+    }
+    (docs, total_cost)
 }
 
 /// Build [`JobSpec`] with real job options (`format_job_options`) and sanitized
@@ -1979,31 +2536,29 @@ pub fn build_spawn_options(
     opts
 }
 
-/// Safe adjustments for unprivileged execution (`euid != 0`) and `FileDevice`
-/// targets:
-/// - Root (`euid == 0`) NEVER relaxes `SecurityPolicy::strict()`; for `file://`
-///   with explicit `FileDevice Yes`, `Sandboxing::Off` still runs through
-///   `cups-exec none` to drop root privileges cleanly while allowing writes to
-///   the admin-approved `file://` destination.
-/// - Non-root (`euid != 0`) tolerates User Private Group `0775` (`uid == euid &&
-///   gid == egid && mode & 0o002 == 0`) on developer builds (Ubuntu/Debian/Fedora
-///   `umask 0002`), while STILL rejecting world-writable (`0o002`), setuid/setgid,
-///   symlinks, and foreign-group-writable binaries.
+/// Scoped adjustments for unprivileged execution (`euid != 0`) and `FileDevice`
+/// targets (`CRYPTO-01`, `CRYPTO-14`):
+/// - For `file://` with explicit `FileDevice Yes`, relaxes ONLY the backend
+///   stage via `opts.backend_sandbox_mode = Some(Sandboxing::Off)` so untrusted
+///   document filters remain under `Sandboxing::Strict` AND `cups_exec_path`
+///   remains intact!
+/// - For non-root (`euid != 0`), attaches a per-file User Private Group
+///   allowance (`opts.allow_upg_group_writable_for = Some((user_id, group_id))`)
+///   when an active binary is UPG `0775` owned by `(euid, egid)` without ever
+///   disabling `opts.security.reject_group_or_world_writable` or `cups_exec_path`
+///   — foreign-group-writable and world-writable binaries are ALWAYS rejected!
 fn apply_unprivileged_exec_adjustments(
-    spec: &mut JobSpec,
+    spec: &JobSpec,
     opts: &mut SpawnOptions,
     chain: &[mime_db::Conv],
     file_device_allowed: bool,
 ) {
-    let (user_id, group_id) = pipeline::current_euid_egid();
+    let (user_id, group_id) = sys::current_euid_egid();
 
     // Admin explicitly enabled FileDevice Yes for `file://` output target:
-    // Landlock's static named profile cannot know arbitrary `file:///...` output dirs.
+    // relax ONLY the backend stage (keeping untrusted filters strictly sandboxed!).
     if file_device_allowed && spec.backend.eq_ignore_ascii_case("file") {
-        opts.sandbox.mode = Sandboxing::Off;
-        if user_id != 0 {
-            opts.sandbox.cups_exec_path = None;
-        }
+        opts.backend_sandbox_mode = Some(Sandboxing::Off);
     }
 
     if user_id == 0 {
@@ -2021,14 +2576,14 @@ fn apply_unprivileged_exec_adjustments(
         }
     }
     if needs_upg_relax {
-        // Verify none of the targets are world-writable (0o002) before relaxing group-write.
         let world_writable = is_world_writable(&spec.backend_dir.join(&spec.backend))
             || chain
                 .iter()
                 .any(|c| c.program != "-" && is_world_writable(&spec.filter_dir.join(&c.program)));
         if !world_writable {
-            opts.security.reject_group_or_world_writable = false;
-            opts.sandbox.cups_exec_path = None;
+            // CRYPTO-14: Keep `reject_group_or_world_writable = true` and `cups_exec_path`
+            // intact; grant ONLY per-file UPG `(uid, gid)` group-write tolerance!
+            opts.allow_upg_group_writable_for = Some((user_id, group_id));
         }
     }
 }
@@ -2049,9 +2604,16 @@ fn is_world_writable(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|m| (m.mode() & 0o002) != 0)
 }
 
+/// Read an installed queue PPD file `{ServerRoot}/ppd/{name}.ppd` with symlink
+/// rejection (`O_NOFOLLOW`) and a strict 2 MiB size cap (`BUG-20`).
+fn read_queue_ppd_file(path: &Path) -> Option<String> {
+    let bytes = sys::read_file_nofollow_bounded(path, MAX_PPD_BYTES).ok()?;
+    (!bytes.is_empty()).then(|| String::from_utf8_lossy(&bytes).into_owned())
+}
+
 /// Load a queue's PPD text: prefers installed `{ServerRoot}/ppd/{name}.ppd`,
-/// falling back to `cups-driverd cat <ppd-name>` using `DataDir`-based `PPDDIR`/`DRVROOT`
-/// (NEVER `server_bin.parent()`!).
+/// falling back to a hardened, bounded, timed `cups-driverd cat <ppd-name>`
+/// using `DataDir`-based `PPDDIR`/`DRVROOT` (`BUG-20`).
 #[must_use]
 pub fn load_printer_ppd(
     p: &Printer,
@@ -2059,12 +2621,23 @@ pub fn load_printer_ppd(
     server_bin: &Path,
     data_dir: &Path,
 ) -> Option<String> {
+    load_printer_ppd_with_cfg(p, None, server_root, server_bin, data_dir)
+}
+
+/// Load a queue's PPD text with optional [`Config`] for privilege dropping via
+/// `cups-exec` when running as root (`BUG-20`).
+#[must_use]
+#[allow(clippy::too_many_lines)]
+pub fn load_printer_ppd_with_cfg(
+    p: &Printer,
+    cfg: Option<&Config>,
+    server_root: &Path,
+    server_bin: &Path,
+    data_dir: &Path,
+) -> Option<String> {
     let queue_ppd = server_root.join("ppd").join(format!("{}.ppd", p.name));
-    if let Ok(mut file) = sys::open_readonly_nofollow(&queue_ppd) {
-        let mut text = String::new();
-        if std::io::Read::read_to_string(&mut file, &mut text).is_ok() && !text.is_empty() {
-            return Some(text);
-        }
+    if let Some(text) = read_queue_ppd_file(&queue_ppd) {
+        return Some(text);
     }
 
     let ppd_name = p
@@ -2072,10 +2645,17 @@ pub fn load_printer_ppd(
         .iter()
         .find(|(n, _)| n.eq_ignore_ascii_case("ppd-name"))
         .map(|(_, v)| v.as_str())?;
-    let driverd = server_bin.join("daemon").join("cups-driverd");
-    if !driverd.is_file() {
+    if ppd_name.is_empty() || ppd_name.bytes().any(|b| b == 0) {
         return None;
     }
+
+    let daemon_dir = server_bin.join("daemon");
+    let (eff_user, eff_group) = sys::current_euid_egid();
+    let policy = SecurityPolicy::for_euid(eff_user);
+    let allow_upg = (eff_user != 0).then_some((eff_user, eff_group));
+    let driverd =
+        resolve_trusted_executable_with_upg(&daemon_dir, "cups-driverd", &policy, allow_upg)
+            .ok()?;
 
     let data_ppd = data_dir.join("ppd");
     let ppd_dir = if data_ppd.is_dir() {
@@ -2090,16 +2670,98 @@ pub fn load_printer_ppd(
     };
     let drv_dir = data_dir.join("drv");
 
-    let out = std::process::Command::new(driverd)
-        .args(["cat", ppd_name])
+    let mut cmd = if eff_user == 0 {
+        // BUG-20: Never execute `cups-driverd` directly as uid 0; require a
+        // validated `cups-exec` dropping privileges to configured non-root User/Group.
+        let sb = cfg.map(SandboxConfig::from_cups_config)?;
+        let run_user = sb.uid.filter(|&u| u != 0)?;
+        let run_group = sb.gid.filter(|&g| g != 0)?;
+        let cups_exec = resolve_trusted_executable(&daemon_dir, "cups-exec", &policy).ok()?;
+        let profile = sandbox_profile_name(sb.mode, false);
+        let args = build_cups_exec_args(
+            profile,
+            run_user,
+            run_group,
+            sb.nice,
+            &driverd,
+            "cups-driverd",
+            &["cat".to_string(), ppd_name.to_string()],
+        );
+        let mut c = std::process::Command::new(cups_exec);
+        c.args(&args);
+        c
+    } else {
+        let mut c = std::process::Command::new(&driverd);
+        c.args(["cat", ppd_name]);
+        c
+    };
+
+    cmd.env_clear()
+        .env("PATH", SAFE_HELPER_PATH)
         .env("PPDDIR", &ppd_dir)
         .env("DRVROOT", &drv_dir)
         .env("CUPS_DATADIR", data_dir)
-        .output()
-        .ok()?;
-    out.status
-        .success()
-        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .process_group(0);
+
+    let mut child = cmd.spawn().ok()?;
+    let pgid = child.id();
+    let stdout = child.stdout.take()?;
+
+    let overflow = Arc::new(AtomicBool::new(false));
+    let overflow_reader = Arc::clone(&overflow);
+    let max_bytes = usize::try_from(MAX_PPD_BYTES).unwrap_or(2 * 1024 * 1024);
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let mut limited = stdout.take(MAX_PPD_BYTES.saturating_add(1));
+        if limited.read_to_end(&mut buf).is_err() {
+            return None;
+        }
+        if buf.len() > max_bytes {
+            overflow_reader.store(true, Ordering::Release);
+            return None;
+        }
+        Some(buf)
+    });
+
+    let deadline = Instant::now() + DRIVERD_TIMEOUT;
+    let status = loop {
+        if overflow.load(Ordering::Acquire) {
+            let _ = sys::kill_process_group(pgid, libc::SIGKILL);
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = reader.join();
+            return None;
+        }
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = sys::kill_process_group(pgid, libc::SIGKILL);
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = reader.join();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => {
+                let _ = sys::kill_process_group(pgid, libc::SIGKILL);
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = reader.join();
+                return None;
+            }
+        }
+    };
+
+    let bytes = reader.join().ok().flatten()?;
+    if !status.success() || overflow.load(Ordering::Acquire) || bytes.is_empty() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// Select the cheapest PPD target MIME type and optional final driver filter
@@ -2124,63 +2786,136 @@ pub fn resolve_ppd_target(ppd: Option<&str>) -> (String, Option<mime_db::Conv>) 
     (best.src.clone(), driver_conv)
 }
 
-/// Apply `STATE:` reason mutations (`+reason`, `-reason`, `reason`, `none`).
+fn is_scheduler_owned_reason(reason: &str) -> bool {
+    SCHEDULER_OWNED_REASONS
+        .iter()
+        .any(|r| reason.eq_ignore_ascii_case(r))
+}
+
+fn sanitize_bounded_str(s: &str, max_len: usize) -> String {
+    let mut out = String::new();
+    for ch in s.chars() {
+        let clean = if ch.is_control() { ' ' } else { ch };
+        if out.len() + clean.len_utf8() > max_len {
+            break;
+        }
+        out.push(clean);
+    }
+    out.trim().to_string()
+}
+
+/// Apply `STATE:` reason mutations (`+reason`, `-reason`, `reason`, `none`)
+/// assuming a trusted backend stage.
 pub fn apply_state_changes(reasons: &mut Vec<String>, changes: &[StateChange]) {
+    apply_state_changes_for_stage(reasons, changes, true);
+}
+
+/// Apply `STATE:` reason mutations with trust separation (`BUG-75`):
+/// - Untrusted document filters (`is_backend == false`) CANNOT clear or remove
+///   scheduler-owned reasons (`paused`, `hold-new-jobs`, `moving-to-paused`,
+///   `shutdown`, `stopping`).
+/// - Total reasons and individual reason lengths are bounded.
+pub fn apply_state_changes_for_stage(
+    reasons: &mut Vec<String>,
+    changes: &[StateChange],
+    is_backend: bool,
+) {
     for ch in changes {
         match ch {
-            StateChange::Clear => reasons.clear(),
+            StateChange::Clear => {
+                if is_backend {
+                    reasons.clear();
+                } else {
+                    reasons.retain(|r| is_scheduler_owned_reason(r));
+                }
+            }
             StateChange::Set(r) => {
-                reasons.clear();
-                reasons.push(r.clone());
+                let bounded = sanitize_bounded_str(r, MAX_REASON_LEN);
+                if is_backend {
+                    reasons.clear();
+                } else {
+                    reasons.retain(|x| is_scheduler_owned_reason(x));
+                }
+                if !bounded.is_empty()
+                    && !reasons.iter().any(|x| x == &bounded)
+                    && reasons.len() < MAX_PRINTER_REASONS
+                {
+                    reasons.push(bounded);
+                }
             }
             StateChange::Add(r) => {
-                if !reasons.iter().any(|x| x == r) {
-                    reasons.push(r.clone());
+                let bounded = sanitize_bounded_str(r, MAX_REASON_LEN);
+                if !bounded.is_empty()
+                    && (is_backend || !is_scheduler_owned_reason(&bounded))
+                    && !reasons.iter().any(|x| x == &bounded)
+                    && reasons.len() < MAX_PRINTER_REASONS
+                {
+                    reasons.push(bounded);
                 }
             }
             StateChange::Remove(r) => {
-                reasons.retain(|x| x != r);
+                if is_backend || !is_scheduler_owned_reason(r) {
+                    reasons.retain(|x| x != r);
+                }
             }
         }
     }
 }
 
-/// Apply `ATTR:` supply/marker/alert updates onto a [`Printer`].
+/// Apply `ATTR:` supply/marker/alert updates onto a [`Printer`] assuming a
+/// trusted backend stage.
 pub fn apply_printer_attrs(p: &mut Printer, pairs: &[(String, String)]) {
+    apply_printer_attrs_for_stage(p, pairs, true);
+}
+
+/// Apply `ATTR:` supply/marker/alert updates onto a [`Printer`] with stage
+/// trust separation (`BUG-75`):
+/// - Only trusted backend stages (`is_backend == true`) may mutate
+///   `auth-info-required`.
+/// - All CSV lists and string values are bounded to prevent memory exhaustion.
+pub fn apply_printer_attrs_for_stage(
+    p: &mut Printer,
+    pairs: &[(String, String)],
+    is_backend: bool,
+) {
     let mut updated_markers = false;
     for (k, v) in pairs {
         match k.as_str() {
             "marker-colors" => {
-                p.marker_colors = split_csv(v);
+                p.marker_colors = split_csv_bounded(v);
                 updated_markers = true;
             }
             "marker-names" => {
-                p.marker_names = split_csv(v);
+                p.marker_names = split_csv_bounded(v);
                 updated_markers = true;
             }
             "marker-types" => {
-                p.marker_types = split_csv(v);
+                p.marker_types = split_csv_bounded(v);
                 updated_markers = true;
             }
             "marker-levels" => {
-                p.marker_levels = split_csv_i32(v);
+                p.marker_levels = split_csv_i32_bounded(v);
                 updated_markers = true;
             }
             "marker-low-levels" => {
-                p.marker_low_levels = split_csv_i32(v);
+                p.marker_low_levels = split_csv_i32_bounded(v);
                 updated_markers = true;
             }
             "marker-high-levels" => {
-                p.marker_high_levels = split_csv_i32(v);
+                p.marker_high_levels = split_csv_i32_bounded(v);
                 updated_markers = true;
             }
             "marker-message" => {
-                p.marker_message.clone_from(v);
+                p.marker_message = sanitize_bounded_str(v, MAX_ATTR_VALUE_LEN);
                 updated_markers = true;
             }
-            "printer-alert" => p.alert = Some(v.clone()),
-            "printer-alert-description" => p.alert_description = Some(v.clone()),
-            "auth-info-required" => p.auth_info_required = split_csv(v),
+            "printer-alert" => p.alert = Some(sanitize_bounded_str(v, MAX_ATTR_VALUE_LEN)),
+            "printer-alert-description" => {
+                p.alert_description = Some(sanitize_bounded_str(v, MAX_ATTR_VALUE_LEN));
+            }
+            "auth-info-required" if is_backend => {
+                p.auth_info_required = split_csv_bounded(v);
+            }
             _ => {}
         }
     }
@@ -2189,16 +2924,18 @@ pub fn apply_printer_attrs(p: &mut Printer, pairs: &[(String, String)]) {
     }
 }
 
-fn split_csv(s: &str) -> Vec<String> {
+fn split_csv_bounded(s: &str) -> Vec<String> {
     s.split(',')
-        .map(|part| part.trim().trim_matches('"').to_string())
+        .map(|part| sanitize_bounded_str(part.trim().trim_matches('"'), MAX_ATTR_VALUE_LEN))
         .filter(|part| !part.is_empty())
+        .take(MAX_ATTR_ITEMS)
         .collect()
 }
 
-fn split_csv_i32(s: &str) -> Vec<i32> {
+fn split_csv_i32_bounded(s: &str) -> Vec<i32> {
     s.split(',')
         .filter_map(|part| part.trim().parse::<i32>().ok())
+        .take(MAX_ATTR_ITEMS)
         .collect()
 }
 
@@ -2263,8 +3000,24 @@ fn ipp_value_to_option_str(v: &Value) -> Option<String> {
 }
 
 /// Evaluate whether a CUPS `job-hold-until` keyword/timestamp is due for release.
+///
+/// For `HH:MM[:SS]` values when no `created_at` is supplied, uses the UTC midnight
+/// of `now_ts` (prefer [`is_hold_until_due_from`] for real jobs).
 #[must_use]
 pub fn is_hold_until_due(hold_until: &str, now_ts: i64) -> bool {
+    let day_start = now_ts - now_ts.rem_euclid(86_400);
+    is_hold_until_due_from(hold_until, day_start.saturating_sub(1), now_ts)
+}
+
+/// Evaluate whether a CUPS `job-hold-until` keyword/timestamp is due for release
+/// relative to `created_at` (`BUG-76`).
+///
+/// Per CUPS `scheduler/job.c`, `HH:MM` / `HH:MM:SS` (UTC) schedules the NEXT
+/// occurrence after `created_at` (adding 86,400 seconds when the time of day on
+/// `created_at`'s UTC date is `<= created_at`). Malformed seconds or extra `:`
+/// components are strictly rejected.
+#[must_use]
+pub fn is_hold_until_due_from(hold_until: &str, created_at: i64, now_ts: i64) -> bool {
     let trimmed = hold_until.trim();
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("no-hold") {
         return true;
@@ -2285,21 +3038,38 @@ pub fn is_hold_until_due(hold_until: &str, now_ts: i64) -> bool {
         "third-shift" => hour < 8,
         "weekend" => weekday_num >= 6,
         other => {
-            // `HH:MM` or `HH:MM:SS` (UTC per RFC 8011)
-            let mut parts = other.split(':');
-            let (Some(hs), Some(ms)) = (parts.next(), parts.next()) else {
+            // Strict `HH:MM` or `HH:MM:SS` (UTC per RFC 8011 / CUPS)
+            let parts: Vec<&str> = other.split(':').collect();
+            if parts.len() != 2 && parts.len() != 3 {
+                return false;
+            }
+            if parts
+                .iter()
+                .any(|p| p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()))
+            {
+                return false;
+            }
+            let (Ok(h), Ok(m)) = (parts[0].parse::<u8>(), parts[1].parse::<u8>()) else {
                 return false;
             };
-            let (Ok(h), Ok(m)) = (hs.parse::<u8>(), ms.parse::<u8>()) else {
-                return false;
+            let s: u8 = if parts.len() == 3 {
+                let Ok(sec) = parts[2].parse::<u8>() else {
+                    return false;
+                };
+                sec
+            } else {
+                0
             };
-            let s: u8 = parts.next().and_then(|x| x.parse().ok()).unwrap_or(0);
             if h >= 24 || m >= 60 || s >= 60 {
                 return false;
             }
-            let target_secs = i64::from(h) * 3600 + i64::from(m) * 60 + i64::from(s);
-            let now_secs = now_ts.rem_euclid(86_400);
-            now_secs >= target_secs
+            let target_of_day = i64::from(h) * 3600 + i64::from(m) * 60 + i64::from(s);
+            let created_day_start = created_at - created_at.rem_euclid(86_400);
+            let mut target_ts = created_day_start.saturating_add(target_of_day);
+            if target_ts <= created_at {
+                target_ts = target_ts.saturating_add(86_400);
+            }
+            now_ts >= target_ts
         }
     }
 }
@@ -2318,39 +3088,84 @@ pub const fn clamp_private_file_perm(raw: u32) -> u32 {
     }
 }
 
-/// Best-effort `/etc/printcap` writer (BSD / Solaris / Plist formats).
-pub fn write_printcap(path: &Path, fmt: PrintcapFormat, reg: &Registry) {
-    let mut out = String::from("# This file was automatically generated by cupsd (yindle)\n");
+fn sanitize_printcap_field(s: &str) -> String {
+    s.chars()
+        .map(|c| match c {
+            ':' | '|' | '\r' | '\n' => ' ',
+            c if c.is_control() => ' ',
+            c => c,
+        })
+        .collect()
+}
+
+fn xml_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            c if c.is_control() && !matches!(c, '\t' | '\n' | '\r') => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Write `/etc/printcap` (BSD / Solaris / Plist formats) returning any I/O error
+/// (`BUG-77`, `BUG-111`).
+///
+/// # Errors
+/// Returns an [`std::io::Error`] if writing the printcap file atomically fails.
+pub fn write_printcap_checked(
+    path: &Path,
+    fmt: PrintcapFormat,
+    reg: &Registry,
+) -> std::io::Result<()> {
+    let mut out = String::new();
     match fmt {
         PrintcapFormat::Bsd => {
+            out.push_str("# This file was automatically generated by cupsd (yindle)\n");
             for p in reg.printers.values() {
-                let info = p.info.as_deref().unwrap_or(&p.name);
+                let name = sanitize_printcap_field(&p.name);
+                let info = sanitize_printcap_field(p.info.as_deref().unwrap_or(&p.name));
                 let _ = std::fmt::Write::write_fmt(
                     &mut out,
-                    format_args!("{}|{}:rm=localhost:rp={}:\n", p.name, info, p.name),
+                    format_args!("{name}|{info}:rm=localhost:rp={name}:\n"),
                 );
             }
         }
         PrintcapFormat::Solaris => {
+            out.push_str("# This file was automatically generated by cupsd (yindle)\n");
             for p in reg.printers.values() {
+                let name = sanitize_printcap_field(&p.name);
                 let _ = std::fmt::Write::write_fmt(
                     &mut out,
-                    format_args!("{}:bsdaddr=localhost,{},Solaris:\n", p.name, p.name),
+                    format_args!("{name}:bsdaddr=localhost,{name},Solaris:\n"),
                 );
             }
         }
         PrintcapFormat::Plist => {
+            out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
             out.push_str("<plist version=\"1.0\"><array>\n");
             for p in reg.printers.values() {
+                let escaped = xml_escape(&p.name);
                 let _ = std::fmt::Write::write_fmt(
                     &mut out,
-                    format_args!("<string>{}</string>\n", p.name),
+                    format_args!("<string>{escaped}</string>\n"),
                 );
             }
             out.push_str("</array></plist>\n");
         }
     }
-    let _ = sys::atomic_write_secure(path, out.as_bytes(), 0o644, false);
+    sys::atomic_write_secure(path, out.as_bytes(), 0o644, false)
+}
+
+/// Best-effort `/etc/printcap` writer (BSD / Solaris / Plist formats).
+pub fn write_printcap(path: &Path, fmt: PrintcapFormat, reg: &Registry) {
+    let _ = write_printcap_checked(path, fmt, reg);
 }
 
 fn request_root_from(cfg: &Config) -> PathBuf {
@@ -2789,6 +3604,13 @@ mod tests {
         let mut j_held = Job::new(999, "p_abort", "alice");
         j_held.state = JobState::PendingHeld;
         j_held.hold_until = Some("no-hold".into());
+        j_held.files.push(JobFile {
+            num: 1,
+            filetype: "application/octet-stream".into(),
+            size: 4,
+            name: "doc-1".into(),
+            format: "application/octet-stream".into(),
+        });
         h.jobs.write().unwrap().add(&h.spool, j_held).unwrap();
         let mut last = backdate(Duration::from_secs(120));
         h.sched.mark_dirty();
@@ -2925,7 +3747,10 @@ mod tests {
             page_log_fmt: DEFAULT_PAGE_LOG_FORMAT.into(),
             file_device_allowed: file_ok,
             cancel_flag: Arc::new(AtomicBool::new(false)),
+            shutdown_flag: Arc::new(AtomicBool::new(false)),
+            shutdown_kill_ms: Arc::new(AtomicU64::new(0)),
             timeout_flag: Arc::new(AtomicBool::new(false)),
+            deferred_ppd: None,
             _cost_guard: FilterCostGuard::try_acquire(Arc::clone(&h.metrics), 0).unwrap(),
         }
     }
@@ -2987,7 +3812,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn shutdown_active_jobs_cancels_running_pipelines() {
+    async fn shutdown_active_jobs_requeues_running_pipelines() {
         let h = setup_harness("shutdown", 0, "abort-job");
         add_slow_backend(&h);
         h.registry
@@ -3010,11 +3835,16 @@ mod tests {
 
         h.sched.shutdown_active_jobs(Duration::from_secs(5)).await;
         assert_eq!(h.sched.active_job_count(), 0);
-        assert!(wait_for(|| state_of(&h, jid) == JobState::Canceled).await);
-        assert_eq!(
-            h.jobs.read().unwrap().get(jid).unwrap().reasons,
-            vec!["job-canceled-by-user"]
-        );
+        // BUG-18: Graceful shutdown requeues interrupted jobs back to `Pending`
+        // with spool files preserved instead of permanently canceling them!
+        assert!(wait_for(|| state_of(&h, jid) == JobState::Pending).await);
+        {
+            let jg = h.jobs.read().unwrap();
+            let j = jg.get(jid).unwrap();
+            assert_eq!(j.reasons, vec!["none"]);
+            assert_eq!(j.files.len(), 1);
+            assert!(Job::data_path(&h.spool, jid, 1).is_file());
+        }
         // No active jobs: returns immediately.
         h.sched
             .shutdown_active_jobs(Duration::from_millis(10))
@@ -3098,7 +3928,7 @@ mod tests {
 
         h.sched.shutdown_active_jobs(Duration::from_secs(5)).await;
         assert_eq!(h.sched.active_job_count(), 0);
-        assert!(wait_for(|| state_of(&h, j1) == JobState::Canceled).await);
+        assert!(wait_for(|| state_of(&h, j1) == JobState::Pending).await);
         let _ = std::fs::remove_dir_all(&h.base);
     }
 
@@ -3242,6 +4072,7 @@ mod tests {
             JobExecResult::Canceled,
             false,
             false,
+            false,
             0.1,
         );
 
@@ -3254,6 +4085,7 @@ mod tests {
             "t",
             &rr,
             JobExecResult::TimedOut,
+            false,
             false,
             false,
             0.1,
@@ -3275,6 +4107,7 @@ mod tests {
             "t",
             &rr,
             JobExecResult::SpawnError("boom".into()),
+            false,
             false,
             false,
             0.1,
@@ -3386,14 +4219,14 @@ mod tests {
         }
         assert_eq!(state_of(&h, jp), JobState::Pending);
         // Stopped printer is not reset to idle.
-        h.sched.set_printer_idle_if_processing("pe", now);
+        h.sched.set_printer_idle_if_processing("pe", None, now);
         assert_eq!(
             h.registry.read().unwrap().find("pe").unwrap().state,
             pstate::STOPPED
         );
         // Unknown printer / job ids are tolerated everywhere.
         h.sched.stop_printer_and_requeue(777_777, "ghost", &rr, now);
-        h.sched.set_printer_idle_if_processing("ghost", now);
+        h.sched.set_printer_idle_if_processing("ghost", None, now);
         h.sched.emit_event(
             Event::ServerRestarted,
             None,
@@ -3554,6 +4387,13 @@ mod tests {
         let released = insert_job(&h, "q", JobState::PendingHeld, |j| {
             j.hold_until = Some("no-hold".into());
             j.reasons = vec!["job-hold-until-specified".into()];
+            j.files.push(JobFile {
+                num: 1,
+                filetype: OCTET.into(),
+                size: 4,
+                name: "doc-1".into(),
+                format: OCTET.into(),
+            });
         });
         let still_held = insert_job(&h, "q", JobState::PendingHeld, |j| {
             j.hold_until = Some("indefinite".into());
@@ -3635,7 +4475,8 @@ mod tests {
         });
         h.sched.mark_dirty();
         h.sched.flush_state();
-        assert!(!h.sched.dirty.load(Ordering::Acquire));
+        // BUG-77: Failed writes MUST leave `dirty` set so next interval retries!
+        assert!(h.sched.dirty.load(Ordering::Acquire));
 
         // job.cache path occupied by a directory -> save_cache error is logged.
         let cache = h.base.join("cache2");
@@ -3872,7 +4713,7 @@ mod tests {
     fn unprivileged_exec_adjustments_upg_and_file_device() {
         let h = setup_harness("upg", 0, "abort-job");
         let cfg = h.sched.current_cfg();
-        let (uid, gid) = pipeline::current_euid_egid();
+        let (uid, gid) = sys::current_euid_egid();
         let conv = |prog: &str| mime_db::Conv {
             src: OCTET.into(),
             dst: "application/vnd.cups-raw".into(),
@@ -3887,8 +4728,13 @@ mod tests {
             (spec, opts)
         };
 
-        // FileDevice Yes + file:// backend disables sandboxing and exports CUPS_FILE_DEVICE_PATTERN (LEG-04).
-        let (mut spec, mut opts) = mk("file:///tmp/out");
+        // FileDevice Yes + file:// backend relaxes ONLY the backend stage while
+        // keeping untrusted filters under `Sandboxing::Strict` (`CRYPTO-14`),
+        // and exports `CUPS_FILE_DEVICE_PATTERN` (LEG-04).
+        let (spec, mut opts) = mk("file:///tmp/out");
+        opts.sandbox.mode = Sandboxing::Strict;
+        let exec_sentinel = h.bin.join("daemon").join("cups-exec");
+        opts.sandbox.cups_exec_path = Some(exec_sentinel.clone());
         assert_eq!(
             spec.env.get("CUPS_FILE_DEVICE").map(String::as_str),
             Some("yes")
@@ -3897,11 +4743,10 @@ mod tests {
             spec.env.get("CUPS_FILE_DEVICE_PATTERN").map(String::as_str),
             Some(".*")
         );
-        apply_unprivileged_exec_adjustments(&mut spec, &mut opts, &[], true);
-        assert_eq!(opts.sandbox.mode, Sandboxing::Off);
-        if uid != 0 {
-            assert!(opts.sandbox.cups_exec_path.is_none());
-        }
+        apply_unprivileged_exec_adjustments(&spec, &mut opts, &[], true);
+        assert_eq!(opts.sandbox.mode, Sandboxing::Strict);
+        assert_eq!(opts.backend_sandbox_mode, Some(Sandboxing::Off));
+        assert_eq!(opts.sandbox.cups_exec_path, Some(exec_sentinel.clone()));
 
         // Custom FileDevice regex pattern propagates verbatim to file backend (and not to non-file backends).
         let mut pat_cfg = (*cfg).clone();
@@ -3936,7 +4781,8 @@ mod tests {
         );
         assert!(!spec_ipp.env.contains_key("CUPS_FILE_DEVICE_PATTERN"));
 
-        // UPG 0775 backend + filter owned by us -> group-writable relaxation.
+        // UPG 0775 backend + filter owned by us -> per-file UPG allowance ONLY
+        // while keeping `reject_group_or_world_writable = true` and `cups_exec_path` intact (`CRYPTO-14`).
         let upg = h.bin.join("backend").join("upg");
         make_script(&upg, "#!/bin/sh\nexit 0\n");
         std::fs::set_permissions(&upg, std::fs::Permissions::from_mode(0o775)).unwrap();
@@ -3948,28 +4794,22 @@ mod tests {
         std::fs::set_permissions(&ww_filter, std::fs::Permissions::from_mode(0o777)).unwrap();
         let upg_ok = is_upg_group_writable(&upg, uid, gid);
 
-        let (mut spec, mut opts) = mk("upg://x");
+        let (spec, mut opts) = mk("upg://x");
         opts.security.reject_group_or_world_writable = true;
-        apply_unprivileged_exec_adjustments(
-            &mut spec,
-            &mut opts,
-            &[conv("-"), conv("upgf")],
-            false,
-        );
+        opts.sandbox.cups_exec_path = Some(exec_sentinel.clone());
+        apply_unprivileged_exec_adjustments(&spec, &mut opts, &[conv("-"), conv("upgf")], false);
+        assert!(opts.security.reject_group_or_world_writable);
+        assert_eq!(opts.sandbox.cups_exec_path, Some(exec_sentinel.clone()));
         if uid != 0 && upg_ok {
-            assert!(!opts.security.reject_group_or_world_writable);
+            assert_eq!(opts.allow_upg_group_writable_for, Some((uid, gid)));
         }
 
-        // A world-writable filter in the chain blocks the relaxation.
-        let (mut spec, mut opts) = mk("missing://x");
+        // A world-writable filter in the chain blocks the UPG allowance.
+        let (spec, mut opts) = mk("missing://x");
         opts.security.reject_group_or_world_writable = true;
-        apply_unprivileged_exec_adjustments(
-            &mut spec,
-            &mut opts,
-            &[conv("upgf"), conv("wwf")],
-            false,
-        );
+        apply_unprivileged_exec_adjustments(&spec, &mut opts, &[conv("upgf"), conv("wwf")], false);
         assert!(opts.security.reject_group_or_world_writable);
+        assert!(opts.allow_upg_group_writable_for.is_none());
 
         assert!(!is_upg_group_writable(&h.bin.join("nope"), uid, gid));
         assert!(!is_upg_group_writable(&ww_filter, uid, gid));
@@ -4086,6 +4926,214 @@ mod tests {
             );
             assert_eq!(mode, 0o660, "{name} expected clamped mode 0660");
         }
+        let _ = std::fs::remove_dir_all(&h.base);
+    }
+
+    #[allow(clippy::too_many_lines)]
+    #[test]
+    fn bug19_bug20_bug21_bug75_bug76_bug110_bug111_scheduler_regression_suite() {
+        let h = setup_harness("regress", 0, "stop-printer");
+        let now = job::now();
+        {
+            let mut reg = h.registry.write().unwrap();
+            let mut p1 = Printer::new("p1", "mock://x");
+            p1.state = pstate::PROCESSING;
+            p1.info = Some("Lobby:1|Main\r\nInjected".into());
+            reg.add(p1);
+            let mut p2 = Printer::new("p2&xml<1>", "mock://y");
+            p2.quota_period = 3600;
+            reg.add(p2);
+        }
+
+        // BUG-19: Concurrently canceled or purged job NEVER overwrites state or stops printer!
+        let j_canceled = insert_job(&h, "p1", JobState::Canceled, |j| {
+            j.reasons = vec!["job-canceled-by-user".into()];
+        });
+        h.sched.finalize_job_outcome(
+            j_canceled,
+            "p1",
+            "alice",
+            "t",
+            &h.spool,
+            JobExecResult::SpawnError("boom".into()),
+            false,
+            false,
+            false,
+            0.1,
+        );
+        assert_eq!(state_of(&h, j_canceled), JobState::Canceled);
+        assert_eq!(
+            h.registry.read().unwrap().find("p1").unwrap().state,
+            pstate::IDLE
+        );
+
+        // Purged job (`None`) with `stop-printer` policy leaves printer non-stopped.
+        h.registry.write().unwrap().find_mut("p1").unwrap().state = pstate::PROCESSING;
+        h.sched.finalize_job_outcome(
+            999_999,
+            "p1",
+            "alice",
+            "t",
+            &h.spool,
+            JobExecResult::SpawnError("boom".into()),
+            false,
+            false,
+            false,
+            0.1,
+        );
+        assert_eq!(
+            h.registry.read().unwrap().find("p1").unwrap().state,
+            pstate::IDLE
+        );
+
+        // BUG-20: Oversized (>2 MiB) queue PPD rejected; world-writable cups-driverd rejected.
+        let ppd_dir = h.etc.join("ppd");
+        std::fs::create_dir_all(&ppd_dir).unwrap();
+        let big_ppd = ppd_dir.join("bigq.ppd");
+        std::fs::write(
+            &big_ppd,
+            vec![b'A'; usize::try_from(MAX_PPD_BYTES).unwrap() + 64],
+        )
+        .unwrap();
+        assert!(read_queue_ppd_file(&big_ppd).is_none());
+
+        let ww_driverd = h.bin.join("daemon").join("cups-driverd");
+        make_script(&ww_driverd, "#!/bin/sh\necho '*PPD-Adobe: \"4.3\"'\n");
+        std::fs::set_permissions(&ww_driverd, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let mut ww_p = Printer::new("wwp", "mock://x");
+        ww_p.options
+            .push(("ppd-name".into(), "drv:///a.ppd".into()));
+        assert!(load_printer_ppd(&ww_p, &h.etc, &h.bin, &h.base.join("data")).is_none());
+
+        // BUG-21: Open Create-Job (empty files) and job-data-insufficient stay PendingHeld.
+        let open_empty = insert_job(&h, "p1", JobState::PendingHeld, |j| {
+            j.hold_until = Some("no-hold".into());
+        });
+        let open_multi = insert_job(&h, "p1", JobState::PendingHeld, |j| {
+            j.hold_until = Some("no-hold".into());
+            j.reasons = vec!["job-data-insufficient".into()];
+            j.files.push(JobFile {
+                num: 1,
+                filetype: OCTET.into(),
+                size: 4,
+                name: "d1".into(),
+                format: OCTET.into(),
+            });
+        });
+        let mut last = Instant::now();
+        h.sched.run_housekeeping(&mut last);
+        assert_eq!(state_of(&h, open_empty), JobState::PendingHeld);
+        assert!(h
+            .jobs
+            .read()
+            .unwrap()
+            .get(open_empty)
+            .unwrap()
+            .hold_until
+            .is_none());
+        assert_eq!(state_of(&h, open_multi), JobState::PendingHeld);
+        assert!(h
+            .jobs
+            .read()
+            .unwrap()
+            .get(open_multi)
+            .unwrap()
+            .hold_until
+            .is_none());
+
+        // BUG-75: Filter stage cannot clear scheduler-owned reasons or set auth-info-required.
+        let mut reasons = vec!["paused".into(), "hold-new-jobs".into(), "toner-low".into()];
+        apply_state_changes_for_stage(
+            &mut reasons,
+            &[
+                StateChange::Clear,
+                StateChange::Remove("paused".into()),
+                StateChange::Add("paused".into()),
+            ],
+            false,
+        );
+        assert!(reasons.contains(&"paused".to_string()));
+        assert!(reasons.contains(&"hold-new-jobs".to_string()));
+        assert!(!reasons.contains(&"toner-low".to_string()));
+
+        let mut pf = Printer::new("pf", "mock://x");
+        pf.auth_info_required = vec!["username".into(), "password".into()];
+        apply_printer_attrs_for_stage(
+            &mut pf,
+            &[("auth-info-required".into(), "none".into())],
+            false,
+        );
+        assert_eq!(pf.auth_info_required, vec!["username", "password"]);
+        apply_printer_attrs_for_stage(
+            &mut pf,
+            &[("auth-info-required".into(), "none".into())],
+            true,
+        );
+        assert_eq!(pf.auth_info_required, vec!["none"]);
+
+        // BUG-76: `HH:MM` relative to `created_at` rolls to tomorrow; bad seconds rejected.
+        let created_15_00 = 1_700_000_000 - (1_700_000_000 % 86_400) + 15 * 3600;
+        assert!(!is_hold_until_due_from(
+            "09:00",
+            created_15_00,
+            created_15_00 + 60
+        ));
+        assert!(is_hold_until_due_from(
+            "09:00",
+            created_15_00,
+            created_15_00 + 18 * 3600
+        ));
+        assert!(!is_hold_until_due_from(
+            "12:00:99",
+            created_15_00,
+            created_15_00 + 90_000
+        ));
+        assert!(!is_hold_until_due_from(
+            "12:00:abc",
+            created_15_00,
+            created_15_00 + 90_000
+        ));
+        assert!(!is_hold_until_due_from(
+            "12:00:00:00",
+            created_15_00,
+            created_15_00 + 90_000
+        ));
+
+        // BUG-110: AutoPurgeJobs Yes purges completed jobs outside active quota windows
+        // even when PreserveJobHistory is large!
+        set_cfg(&h, |c| {
+            c.cupsd.preserve_job_history = 86_400;
+            c.cupsd.preserve_job_files = 86_400;
+            c.cupsd.job_auto_purge = true;
+        });
+        let j_no_quota = insert_job(&h, "p1", JobState::Completed, |j| {
+            j.completed_at = Some(now - 5);
+        });
+        let j_in_quota = insert_job(&h, "p2&xml<1>", JobState::Completed, |j| {
+            j.completed_at = Some(now - 5);
+        });
+        h.sched.run_housekeeping(&mut last);
+        assert!(h.jobs.read().unwrap().get(j_no_quota).is_none());
+        assert!(h.jobs.read().unwrap().get(j_in_quota).is_some());
+
+        // BUG-111: Plist emits valid XML prolog + escaped name; BSD strips `:`/`|`/`\r`/`\n`.
+        let pc_plist = h.base.join("pc_xml.plist");
+        let pc_bsd = h.base.join("pc_sanitized.bsd");
+        {
+            let reg = h.registry.read().unwrap();
+            write_printcap_checked(&pc_plist, PrintcapFormat::Plist, &reg).unwrap();
+            write_printcap_checked(&pc_bsd, PrintcapFormat::Bsd, &reg).unwrap();
+        }
+        let plist_txt = std::fs::read_to_string(&pc_plist).unwrap();
+        assert!(plist_txt.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"));
+        assert!(
+            plist_txt.contains("<string>p2&amp;xml&lt;1&gt;</string>"),
+            "{plist_txt}"
+        );
+        let bsd_txt = std::fs::read_to_string(&pc_bsd).unwrap();
+        assert!(!bsd_txt.contains("Lobby:1|Main"), "{bsd_txt}");
+        assert!(!bsd_txt.contains("\r\nInjected"), "{bsd_txt}");
+
         let _ = std::fs::remove_dir_all(&h.base);
     }
 }

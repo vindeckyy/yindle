@@ -1,6 +1,7 @@
 //! Structured logging (`cups_log::Logger` + `tracing`) and D-Bus event
 //! notification bridge (`cups_dbus::Notifier`).
 
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock, RwLock};
 
@@ -21,8 +22,68 @@ use pipeline::LogSeverity;
 
 static TRACING_INIT: OnceLock<()> = OnceLock::new();
 
+struct JsonMessageVisitor<'a>(&'a mut String);
+
+impl tracing::field::Visit for JsonMessageVisitor<'_> {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        if field.name() == "message" {
+            let _ = write!(self.0, "{value:?}");
+        } else {
+            if !self.0.is_empty() {
+                self.0.push(' ');
+            }
+            let _ = write!(self.0, "{}={value:?}", field.name());
+        }
+    }
+
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        if field.name() == "message" {
+            self.0.push_str(value);
+        } else {
+            if !self.0.is_empty() {
+                self.0.push(' ');
+            }
+            self.0.push_str(field.name());
+            self.0.push('=');
+            self.0.push_str(value);
+        }
+    }
+}
+
+/// Zero-dependency NDJSON formatter for `tracing_subscriber` when
+/// `--log-format json` (`LogFormat::Json`) is configured (`BUG-82`).
+struct JsonEventFormatter;
+
+impl<S, N> tracing_subscriber::fmt::FormatEvent<S, N> for JsonEventFormatter
+where
+    S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
+    N: for<'a> tracing_subscriber::fmt::FormatFields<'a> + 'static,
+{
+    fn format_event(
+        &self,
+        _ctx: &tracing_subscriber::fmt::FmtContext<'_, S, N>,
+        mut writer: tracing_subscriber::fmt::format::Writer<'_>,
+        event: &tracing::Event<'_>,
+    ) -> std::fmt::Result {
+        let mut msg = String::new();
+        let mut visitor = JsonMessageVisitor(&mut msg);
+        event.record(&mut visitor);
+        let safe_msg = LogManager::sanitize_and_redact_text(&msg);
+        let meta = event.metadata();
+        let mut line = String::with_capacity(safe_msg.len() + 96);
+        line.push_str("{\"level\":");
+        crate::cli::push_json_str(&mut line, meta.level().as_str());
+        line.push_str(",\"target\":");
+        crate::cli::push_json_str(&mut line, meta.target());
+        line.push_str(",\"message\":");
+        crate::cli::push_json_str(&mut line, &safe_msg);
+        line.push('}');
+        writeln!(writer, "{line}")
+    }
+}
+
 /// Initialize the process-wide `tracing` subscriber once (respecting `RUST_LOG`
-/// or the configured `LogLevel`).
+/// or the configured `LogLevel`, and formatting JSON under `LogFormat::Json` per `BUG-82`).
 pub fn init_tracing(cfg_level: CfgLogLevel, format: LogFormat) {
     TRACING_INIT.get_or_init(|| {
         let lvl = match cfg_level {
@@ -42,7 +103,8 @@ pub fn init_tracing(cfg_level: CfgLogLevel, format: LogFormat) {
             .with_env_filter(env_filter)
             .with_writer(std::io::stderr);
         let _ = match format {
-            LogFormat::Text | LogFormat::Json => builder.try_init(),
+            LogFormat::Text => builder.try_init(),
+            LogFormat::Json => builder.event_format(JsonEventFormatter).try_init(),
         };
     });
 }
@@ -197,34 +259,69 @@ impl LogManager {
         )
     }
 
+    /// Sanitize control/ANSI/newline sequences and redact URI credentials for
+    /// stderr/tracing output (`BUG-82`, `CRYPTO-22`).
+    #[must_use]
+    pub fn sanitize_and_redact_text(text: &str) -> String {
+        cups_log::sanitize(&cups_log::redact_uris_in_text(text))
+    }
+
     /// Reopen all log sinks and rebuild logger settings on `SIGHUP`.
+    ///
+    /// Atomically retains the existing working [`Logger`] if `reopen_all()` fails
+    /// so a single broken log path never blackholes all logging (`BUG-83`).
     pub fn reload(&self, cfg: &Config) -> std::io::Result<()> {
         let new_logger = Arc::new(build_logger(cfg, self.format));
-        let res = new_logger.reopen_all();
+        new_logger.reopen_all()?;
         *self
             .inner
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = new_logger;
-        res
+        Ok(())
     }
 
-    /// Emit an error log entry + corresponding `tracing` event.
+    /// Emit an error log entry + sanitized/redacted `tracing` event (`BUG-82`, `CRYPTO-22`).
+    ///
+    /// Skips duplicate `echo_stderr` emission when `logger.error` already targets
+    /// stderr (`ErrorLog stderr` / `syslog`) and wrote successfully.
     pub fn err(&self, level: Level, msg: impl AsRef<str>) {
         let text = msg.as_ref();
         let logger = self.current();
         let wrote = logger.log_error(level, text);
-        if self.echo_stderr && logger.error_level.allows(level) {
+        let error_targets_stderr = logger.error.path() == Path::new("/dev/stderr");
+        if self.echo_stderr && logger.error_level.allows(level) && !(wrote && error_targets_stderr)
+        {
+            let safe_text = Self::sanitize_and_redact_text(text);
             if wrote {
                 match level {
                     Level::Emergency | Level::Alert | Level::Crit | Level::Error => {
-                        tracing::error!("{text}");
+                        tracing::error!("{safe_text}");
                     }
-                    Level::Warn => tracing::warn!("{text}"),
-                    Level::Notice | Level::Info => tracing::info!("{text}"),
-                    Level::Debug | Level::Debug2 => tracing::debug!("{text}"),
+                    Level::Warn => tracing::warn!("{safe_text}"),
+                    Level::Notice | Level::Info => tracing::info!("{safe_text}"),
+                    Level::Debug | Level::Debug2 => tracing::debug!("{safe_text}"),
                 }
+            } else if self.format == LogFormat::Json {
+                let mut line = String::with_capacity(safe_text.len() + 64);
+                line.push_str("{\"level\":");
+                let lvl = match level {
+                    Level::Emergency => "EMERG",
+                    Level::Alert => "ALERT",
+                    Level::Crit => "CRIT",
+                    Level::Error => "ERROR",
+                    Level::Warn => "WARN",
+                    Level::Notice => "NOTICE",
+                    Level::Info => "INFO",
+                    Level::Debug => "DEBUG",
+                    Level::Debug2 => "DEBUG2",
+                };
+                crate::cli::push_json_str(&mut line, lvl);
+                line.push_str(",\"message\":");
+                crate::cli::push_json_str(&mut line, &safe_text);
+                line.push('}');
+                eprintln!("{line}");
             } else {
-                eprintln!("cupsd: {text}");
+                eprintln!("cupsd: {safe_text}");
             }
         }
     }
@@ -359,11 +456,35 @@ pub const fn classify_ipp_op(code: u16) -> AccessCategory {
     }
 }
 
-/// Forward an [`ops::EventSignal`] to `cups_dbus::Notifier`.
-pub fn emit_dbus_event(notifier: &Notifier, sig: &EventSignal) {
-    use events::Event;
+/// Return `true` only when the destination's `<Policy>` explicitly makes
+/// `job-name` public to anonymous callers (`CRYPTO-18`).
+#[must_use]
+pub fn is_dbus_job_name_public(
+    cfg: &Config,
+    registry: &RwLock<printer::Registry>,
+    printer_name: Option<&str>,
+) -> bool {
+    let default_policy = cfg
+        .cupsd
+        .default_policy
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("default");
+    let policy_name = printer_name
+        .and_then(|name| {
+            let reg = registry
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            reg.find(name)
+                .and_then(|p| p.op_policy.clone())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| default_policy.to_string());
+    ops::is_job_name_public(&cfg.cupsd.policies, &policy_name)
+}
 
-    let printer_payload = || PrinterSignalPayload {
+fn build_dbus_printer_payload(sig: &EventSignal) -> PrinterSignalPayload {
+    PrinterSignalPayload {
         text: sig.text.clone(),
         printer_uri: sig.printer_uri.clone().unwrap_or_default(),
         printer_name: sig.printer.clone().unwrap_or_default(),
@@ -373,16 +494,57 @@ pub fn emit_dbus_event(notifier: &Notifier, sig: &EventSignal) {
             .clone()
             .unwrap_or_else(|| "none".into()),
         printer_is_accepting_jobs: sig.printer_accepting.unwrap_or(true),
-    };
+    }
+}
 
-    let job_payload = || JobSignalPayload {
-        printer: printer_payload(),
+/// Build the D-Bus [`JobSignalPayload`], redacting `job_name` to `""` unless
+/// `job_name_public` is explicitly `true` (`CRYPTO-18`).
+#[must_use]
+pub fn build_dbus_job_payload(sig: &EventSignal, job_name_public: bool) -> JobSignalPayload {
+    JobSignalPayload {
+        printer: build_dbus_printer_payload(sig),
         job_id: u32::try_from(sig.job_id.unwrap_or(0)).unwrap_or(0),
         job_state: u32::try_from(sig.job_state.unwrap_or(3)).unwrap_or(3),
         job_state_reasons: "none".into(),
-        job_name: sig.job_name.clone().unwrap_or_default(),
+        job_name: if job_name_public {
+            sig.job_name.clone().unwrap_or_default()
+        } else {
+            String::new()
+        },
         job_impressions_completed: 0,
-    };
+    }
+}
+
+/// Forward an [`ops::EventSignal`] to `cups_dbus::Notifier`, failing closed by
+/// redacting `job_name` to `""` when called without policy verification (`CRYPTO-18`).
+pub fn emit_dbus_event(notifier: &Notifier, sig: &EventSignal) {
+    emit_dbus_event_with_visibility(notifier, sig, false);
+}
+
+/// Forward an [`ops::EventSignal`] to `cups_dbus::Notifier`, emitting `job_name`
+/// only when the destination `<Policy>` explicitly makes `job-name` public to
+/// anonymous callers (`CRYPTO-18`).
+pub fn emit_dbus_event_for_config(
+    notifier: &Notifier,
+    sig: &EventSignal,
+    cfg: &Config,
+    registry: &RwLock<printer::Registry>,
+) {
+    let public = is_dbus_job_name_public(cfg, registry, sig.printer.as_deref());
+    emit_dbus_event_with_visibility(notifier, sig, public);
+}
+
+/// Forward an [`ops::EventSignal`] to `cups_dbus::Notifier` with an explicit
+/// `job_name_public` visibility flag (`CRYPTO-18`).
+pub fn emit_dbus_event_with_visibility(
+    notifier: &Notifier,
+    sig: &EventSignal,
+    job_name_public: bool,
+) {
+    use events::Event;
+
+    let printer_payload = || build_dbus_printer_payload(sig);
+    let job_payload = || build_dbus_job_payload(sig, job_name_public);
 
     let _ = match sig.event {
         Event::ServerStarted => notifier.emit_server(ServerEventKind::Started, sig.text.clone()),
@@ -754,6 +916,85 @@ mod tests {
             );
             assert_eq!(mode & 0o600, 0o600, "{name} expected owner rw");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bug82_bug83_crypto18_crypto22_sanitization_reload_rollback_and_dbus_redaction() {
+        // BUG-82 + CRYPTO-22: sanitize_and_redact_text strips ANSI escapes/newlines and URI creds.
+        let raw = "Connecting to ipp://alice:s3cr3t@printer.local:631/ipp/print\x1b[31m\nFORGED";
+        let clean = LogManager::sanitize_and_redact_text(raw);
+        assert!(!clean.contains("s3cr3t"), "{clean}");
+        assert!(!clean.contains('\x1b'), "{clean}");
+        assert!(!clean.contains('\n'), "{clean}");
+
+        // BUG-83: LogManager::reload rejects an unopenable target WITHOUT clobbering working sink.
+        let dir = tmp_dir("bug83_rollback");
+        let good_err = dir.join("error_log");
+        let bad_err_dir = dir.join("is_a_dir");
+        std::fs::create_dir_all(&bad_err_dir).unwrap();
+
+        let mut cfg = Config {
+            cupsd: cups_config::CupsdConfig::defaults(),
+            files: cups_config::CupsFilesConfig::defaults(),
+        };
+        cfg.cupsd.log_level = CfgLogLevel::Info;
+        cfg.files.error_log = Some(good_err.to_string_lossy().into_owned());
+        cfg.files.access_log = Some("none".into());
+        cfg.files.page_log = Some("none".into());
+
+        let mgr = LogManager::new(&cfg, LogFormat::Text, false);
+        mgr.err(Level::Info, "before reload");
+
+        let mut bad_cfg = cfg.clone();
+        bad_cfg.files.error_log = Some(bad_err_dir.to_string_lossy().into_owned());
+        assert!(mgr.reload(&bad_cfg).is_err());
+
+        // Previous working log sink MUST remain active after failed reload!
+        mgr.err(Level::Info, "after failed reload");
+        let logged = std::fs::read_to_string(&good_err).unwrap();
+        assert!(logged.contains("before reload"), "{logged}");
+        assert!(logged.contains("after failed reload"), "{logged}");
+
+        // CRYPTO-18: D-Bus job_name redaction honors JobPrivateValues / JobPrivateAccess!
+        let mut pol_cfg = Config {
+            cupsd: cups_config::CupsdConfig::defaults(),
+            files: cups_config::CupsFilesConfig::defaults(),
+        };
+        pol_cfg.cupsd.policies.push(cups_config::default_policy());
+        let reg = std::sync::RwLock::new(printer::Registry::default());
+        reg.write()
+            .unwrap()
+            .add(printer::Printer::new("p1", "ipp://127.0.0.1/ipp/print"));
+
+        // Default policy has JobPrivateValues default (which includes `job-name`) -> NOT public!
+        assert!(!is_dbus_job_name_public(&pol_cfg, &reg, Some("p1")));
+        let sig = EventSignal {
+            event: events::Event::JobCreated,
+            printer: Some("p1".into()),
+            printer_uri: Some("ipp://localhost/printers/p1".into()),
+            printer_state: Some(3),
+            printer_state_reasons: Some("none".into()),
+            printer_accepting: Some(true),
+            job_id: Some(7),
+            job_state: Some(3),
+            job_name: Some("Confidential-Payroll.pdf".into()),
+            text: "Job 7 created.".into(),
+        };
+        let redacted = build_dbus_job_payload(&sig, false);
+        assert_eq!(redacted.job_name, "");
+
+        // Public policy (`JobPrivateValues none` + `JobPrivateAccess all`) permits job_name.
+        let mut public_pol = cups_config::default_policy();
+        public_pol.name = "public".into();
+        public_pol.job_values = vec!["none".into()];
+        public_pol.job_access = vec!["all".into()];
+        pol_cfg.cupsd.policies.push(public_pol);
+        reg.write().unwrap().find_mut("p1").unwrap().op_policy = Some("public".into());
+        assert!(is_dbus_job_name_public(&pol_cfg, &reg, Some("p1")));
+        let visible = build_dbus_job_payload(&sig, true);
+        assert_eq!(visible.job_name, "Confidential-Payroll.pdf");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

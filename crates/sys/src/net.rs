@@ -238,6 +238,49 @@ pub fn socket_family(fd: RawFd) -> i32 {
     }
 }
 
+/// Query `IPV6_V6ONLY` via `getsockopt(2)` on a socket file descriptor
+/// (`CRYPTO-06` / `BUG-24`).
+///
+/// Returns `Some(true)` if the socket is IPv6-only (`IPV6_V6ONLY != 0`),
+/// `Some(false)` if dual-stack (`IPV6_V6ONLY == 0`), or `None` if `fd` is
+/// invalid, not an IPv6 socket, or the kernel rejects the query.
+#[must_use]
+pub fn socket_ipv6_v6only(fd: RawFd) -> Option<bool> {
+    if fd < 0 {
+        return None;
+    }
+    let mut val: libc::c_int = 0;
+    let mut len = libc::socklen_t::try_from(std::mem::size_of::<libc::c_int>())
+        .unwrap_or(libc::socklen_t::MAX);
+    // SAFETY: `val` and `len` are valid writable out-parameters for `getsockopt(2)`.
+    let rc = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::IPPROTO_IPV6,
+            libc::IPV6_V6ONLY,
+            (&raw mut val).cast::<libc::c_void>(),
+            &raw mut len,
+        )
+    };
+    if rc == 0 && (len as usize) == std::mem::size_of::<libc::c_int>() {
+        Some(val != 0)
+    } else {
+        None
+    }
+}
+
+/// Maximum usable byte length of a filesystem Unix domain socket path
+/// (`sizeof(sockaddr_un.sun_path) - 1`, excluding trailing NUL) (`BUG-112`).
+///
+/// Returns `107` on Linux and `103` on macOS/BSD.
+#[must_use]
+pub const fn max_sun_path() -> usize {
+    // SAFETY: `sun_path` is a fixed-size byte array field of `libc::sockaddr_un`;
+    // `size_of_val` on a zeroed POD value inspects only its compile-time type size.
+    let probe: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    std::mem::size_of_val(&probe.sun_path).saturating_sub(1)
+}
+
 /// Apply `SO_RCVTIMEO` and `SO_SNDTIMEO` to a socket file descriptor (`BUG-45`).
 ///
 /// Rejects zero durations (`InvalidInput`) so a non-zero sub-microsecond
@@ -293,5 +336,31 @@ mod tests {
     fn sockaddr_to_ip_rejects_null() {
         // SAFETY: null is the input under test; the function checks for it first.
         assert!(unsafe { sockaddr_to_ip(ptr::null()) }.is_none());
+    }
+
+    #[test]
+    fn max_sun_path_matches_platform_limit() {
+        let max_len = max_sun_path();
+        #[cfg(target_os = "linux")]
+        assert_eq!(max_len, 107);
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd"
+        ))]
+        assert_eq!(max_len, 103);
+        assert!((90..=255).contains(&max_len));
+    }
+
+    #[test]
+    fn socket_ipv6_v6only_reports_v6_and_rejects_invalid_fd() {
+        use std::os::fd::AsRawFd;
+        assert_eq!(socket_ipv6_v6only(-1), None);
+        let v4 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        assert_eq!(socket_ipv6_v6only(v4.as_raw_fd()), None);
+        if let Ok(v6) = std::net::TcpListener::bind("[::1]:0") {
+            assert!(socket_ipv6_v6only(v6.as_raw_fd()).is_some());
+        }
     }
 }

@@ -6,12 +6,11 @@
 //! and host conflicts (such as stock CUPS `AppArmor` profiles).
 
 use std::fmt::Write as _;
-use std::io::Read as _;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use cups_config::{Config, ListenAddr, Paths};
+use cups_config::{Config, Encryption, ListenAddr, Paths};
 
 use crate::cli::{effective_server_root, push_json_str, resolve_paths, CliArgs};
 
@@ -269,7 +268,7 @@ pub fn run_doctor(paths: &Paths, env: &DoctorEnv) -> DoctorReport {
 }
 
 fn check_directory(name: &str, path: &Path, required: bool, check_private: bool) -> DoctorCheck {
-    let Ok(meta) = std::fs::metadata(path) else {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
         return DoctorCheck {
             name: name.into(),
             status: if required {
@@ -281,6 +280,17 @@ fn check_directory(name: &str, path: &Path, required: bool, check_private: bool)
             hint: Some(format!("Create directory: mkdir -p {}", path.display())),
         };
     };
+    if meta.file_type().is_symlink() {
+        return DoctorCheck {
+            name: name.into(),
+            status: CheckStatus::Fail,
+            message: format!("{} is a symlink (expected real directory)", path.display()),
+            hint: Some(format!(
+                "Replace symlink {} with a real directory.",
+                path.display()
+            )),
+        };
+    }
     if !meta.is_dir() {
         return DoctorCheck {
             name: name.into(),
@@ -363,43 +373,79 @@ fn check_mime_db(data_dir: &Path, server_root: &Path) -> DoctorCheck {
 fn check_binaries(server_bin: &Path) -> DoctorCheck {
     let backend_dir = server_bin.join("backend");
     let filter_dir = server_bin.join("filter");
+    let cgi_dir = server_bin.join("cgi-bin");
     let cups_exec = server_bin.join("daemon").join("cups-exec");
+    let policy = pipeline::SecurityPolicy::for_euid(sys::euid());
 
     let mut backends = 0usize;
-    let mut insecure = Vec::new();
-    if let Ok(rd) = std::fs::read_dir(&backend_dir) {
-        for entry in rd.flatten() {
-            let p = entry.path();
-            if let Ok(m) = std::fs::metadata(&p) {
+    let mut filters = 0usize;
+    let mut cgis = 0usize;
+    let mut insecure: Vec<String> = Vec::new();
+
+    for (dir, label, counter) in [
+        (&backend_dir, "backend", &mut backends),
+        (&filter_dir, "filter", &mut filters),
+        (&cgi_dir, "cgi-bin", &mut cgis),
+    ] {
+        if let Ok(rd) = std::fs::read_dir(dir) {
+            for entry in rd.flatten() {
+                let p = entry.path();
+                let Ok(m) = std::fs::symlink_metadata(&p) else {
+                    continue;
+                };
+                if m.file_type().is_symlink() {
+                    insecure.push(format!("symlink {label} {}", p.display()));
+                    continue;
+                }
                 let mode = m.permissions().mode();
                 if m.is_file() && (mode & 0o111) != 0 {
-                    backends += 1;
-                    if (mode & 0o002) != 0 {
-                        insecure.push(p.display().to_string());
+                    *counter += 1;
+                    if let Err(e) =
+                        pipeline::verify_executable_metadata(&p, true, mode, m.uid(), &policy)
+                    {
+                        insecure.push(format!("{label} {} ({e})", p.display()));
                     }
                 }
             }
         }
     }
 
-    let filters = std::fs::read_dir(&filter_dir).ok().map_or(0, |rd| {
-        rd.flatten()
-            .filter(|e| {
-                std::fs::metadata(e.path())
-                    .is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
-            })
-            .count()
-    });
-
-    let has_cups_exec = std::fs::metadata(&cups_exec)
-        .is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0);
+    let has_cups_exec = match std::fs::symlink_metadata(&cups_exec) {
+        Ok(m) if m.file_type().is_symlink() => {
+            insecure.push(format!("symlink cups-exec {}", cups_exec.display()));
+            false
+        }
+        Ok(m) => {
+            let mode = m.permissions().mode();
+            if let Err(e) = pipeline::verify_executable_metadata(
+                &cups_exec,
+                m.is_file(),
+                mode,
+                m.uid(),
+                &policy,
+            ) {
+                insecure.push(format!("cups-exec {} ({e})", cups_exec.display()));
+                false
+            } else {
+                true
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => {
+            insecure.push(format!("cups-exec {} ({e})", cups_exec.display()));
+            false
+        }
+    };
 
     if !insecure.is_empty() {
         return DoctorCheck {
             name: "bin.executables".into(),
             status: CheckStatus::Fail,
-            message: format!("World-writable backend binary: {}", insecure.join(", ")),
-            hint: Some("Remove world-write permission (`chmod o-w`).".into()),
+            message: format!("Insecure executable(s): {}", insecure.join("; ")),
+            hint: Some(
+                "Ensure backend/, filter/, cgi-bin/, and daemon/cups-exec are non-symlink regular files without group/world write or setuid/setgid bits (`chmod 0755`, owned by root or daemon user)."
+                    .into(),
+            ),
         };
     }
 
@@ -408,7 +454,7 @@ fn check_binaries(server_bin: &Path) -> DoctorCheck {
             name: "bin.executables".into(),
             status: CheckStatus::Warn,
             message: format!(
-                "{backends} backend(s), {filters} filter(s), cups-exec={}",
+                "{backends} backend(s), {filters} filter(s), {cgis} cgi(s), cups-exec={}",
                 if has_cups_exec { "present" } else { "missing" }
             ),
             hint: Some(format!(
@@ -421,23 +467,38 @@ fn check_binaries(server_bin: &Path) -> DoctorCheck {
     DoctorCheck {
         name: "bin.executables".into(),
         status: CheckStatus::Pass,
-        message: format!("{backends} backend(s), {filters} filter(s), cups-exec present"),
+        message: format!(
+            "{backends} backend(s), {filters} filter(s), {cgis} cgi(s), cups-exec present"
+        ),
         hint: None,
     }
 }
 
 const CERT_EXPIRY_WARN_WINDOW: Duration = Duration::from_secs(30 * 86_400);
-const MAX_CERT_PEM_BYTES: usize = 1024 * 1024;
+const MAX_MTLS_PEM_BYTES: u64 = 1024 * 1024;
 
-fn inspect_cert_file_validity(crt: &Path) -> Option<cups_tls::CertValidity> {
-    let file = sys::open_readonly_nofollow(crt).ok()?;
-    let mut pem = Vec::new();
-    let max_read = u64::try_from(MAX_CERT_PEM_BYTES + 1).unwrap_or(u64::MAX);
-    file.take(max_read).read_to_end(&mut pem).ok()?;
-    if pem.len() > MAX_CERT_PEM_BYTES {
-        return None;
+fn config_needs_tls(cfg: &Config) -> bool {
+    if cfg.cupsd.listeners.iter().any(|l| l.ssl)
+        || matches!(
+            cfg.cupsd.default_encryption,
+            Encryption::Required | Encryption::Always
+        )
+    {
+        return true;
     }
-    cups_tls::inspect_leaf_cert_validity_pem(&pem).ok()
+    if cfg
+        .cupsd
+        .locations
+        .iter()
+        .any(|l| matches!(l.encryption, Encryption::Required | Encryption::Always))
+    {
+        return true;
+    }
+    cfg.cupsd.policies.iter().any(|pol| {
+        pol.ops
+            .iter()
+            .any(|o| matches!(o.loc.encryption, Encryption::Required | Encryption::Always))
+    })
 }
 
 fn evaluate_cert_validity(
@@ -508,13 +569,87 @@ fn check_tls(cfg: &Config, server_root: &Path) -> DoctorCheck {
     check_tls_at(cfg, server_root, SystemTime::now())
 }
 
+#[allow(clippy::too_many_lines)]
 fn check_tls_at(cfg: &Config, server_root: &Path, now: SystemTime) -> DoctorCheck {
     let ssl_dir = crate::server::effective_ssl_dir(cfg, server_root);
-    let crt = ssl_dir.join("server.crt");
-    let key = ssl_dir.join("server.key");
-    let has_ssl_listener = cfg.cupsd.listeners.iter().any(|l| l.ssl);
+    let tls_required = config_needs_tls(cfg);
 
-    if !crt.exists() && !key.exists() {
+    // Non-mutating TLS directory, cert, key, and auto-discovered client-CA/CRL inspection (`CRYPTO-41`).
+    let insp = cups_tls::inspect_at(&ssl_dir, now);
+
+    // Validate `SSLOptions` and any mTLS CA/CRL configuration without mutating disk.
+    let mut cfg_errors: Vec<String> = Vec::new();
+    match crate::server::build_tls_config(&cfg.cupsd.tls_options, &ssl_dir) {
+        Ok(tls_cfg) => {
+            match &tls_cfg.client_auth {
+                cups_tls::ClientAuth::RequiredCaFile(p)
+                | cups_tls::ClientAuth::OptionalCaFile(p) => {
+                    match sys::read_file_nofollow_bounded(p, MAX_MTLS_PEM_BYTES) {
+                        Ok(pem) => {
+                            if let Err(e) = cups_tls::validate_client_ca_pem_at(&pem, now) {
+                                cfg_errors.push(format!("invalid mTLS CA {}: {e}", p.display()));
+                            }
+                        }
+                        Err(e) => {
+                            cfg_errors.push(format!("unreadable mTLS CA {}: {e}", p.display()));
+                        }
+                    }
+                }
+                cups_tls::ClientAuth::RequiredCaPem(pem)
+                | cups_tls::ClientAuth::OptionalCaPem(pem) => {
+                    if let Err(e) = cups_tls::validate_client_ca_pem_at(pem, now) {
+                        cfg_errors.push(format!("invalid inline mTLS CA: {e}"));
+                    }
+                }
+                cups_tls::ClientAuth::None => {}
+            }
+            for crl in &tls_cfg.client_crls {
+                match crl {
+                    cups_tls::ClientCrl::File(p) => {
+                        match sys::read_file_nofollow_bounded(p, MAX_MTLS_PEM_BYTES) {
+                            Ok(pem) => {
+                                if let Err(e) = cups_tls::validate_client_crl_pem(&pem) {
+                                    cfg_errors
+                                        .push(format!("invalid mTLS CRL {}: {e}", p.display()));
+                                }
+                            }
+                            Err(e) => {
+                                cfg_errors
+                                    .push(format!("unreadable mTLS CRL {}: {e}", p.display()));
+                            }
+                        }
+                    }
+                    cups_tls::ClientCrl::Pem(pem) => {
+                        if let Err(e) = cups_tls::validate_client_crl_pem(pem) {
+                            cfg_errors.push(format!("invalid inline mTLS CRL: {e}"));
+                        }
+                    }
+                }
+            }
+        }
+        Err(e) => cfg_errors.push(format!("invalid TLS/mTLS configuration: {e}")),
+    }
+
+    if let Some(Err(ref e)) = insp.client_ca {
+        cfg_errors.push(format!("invalid client-ca.pem: {e}"));
+    }
+    if let Some(Err(ref e)) = insp.client_crl {
+        cfg_errors.push(format!("invalid client-crl.pem: {e}"));
+    }
+
+    if !cfg_errors.is_empty() {
+        return DoctorCheck {
+            name: "tls.identity".into(),
+            status: CheckStatus::Fail,
+            message: cfg_errors.join("; "),
+            hint: Some(
+                "Fix SSLOptions and verify mTLS client CA/CRL bundles are valid, non-expired regular PEM files."
+                    .into(),
+            ),
+        };
+    }
+
+    if insp.is_absent() && insp.errors.is_empty() {
         if cfg.files.create_self_signed_certs {
             return DoctorCheck {
                 name: "tls.identity".into(),
@@ -528,7 +663,7 @@ fn check_tls_at(cfg: &Config, server_root: &Path, now: SystemTime) -> DoctorChec
         }
         return DoctorCheck {
             name: "tls.identity".into(),
-            status: if has_ssl_listener {
+            status: if tls_required {
                 CheckStatus::Fail
             } else {
                 CheckStatus::Warn
@@ -543,29 +678,73 @@ fn check_tls_at(cfg: &Config, server_root: &Path, now: SystemTime) -> DoctorChec
         };
     }
 
-    match cups_tls::load(&ssl_dir) {
-        Ok(id) => {
-            let key_mode =
-                std::fs::symlink_metadata(&key).map_or(0, |m| m.permissions().mode() & 0o777);
-            evaluate_cert_validity(&ssl_dir, id.certs().len(), id.validity(), now, key_mode)
+    let key_mode = insp.key_mode.map_or(0, |m| m & 0o777);
+    if let Some(validity) = insp.leaf_validity {
+        if validity.is_expired_at(now) || validity.is_not_yet_valid_at(now) {
+            return evaluate_cert_validity(&ssl_dir, insp.cert_count, validity, now, key_mode);
         }
-        Err(e) => {
-            if let Some(validity) = inspect_cert_file_validity(&crt) {
-                if validity.is_expired_at(now) || validity.is_not_yet_valid_at(now) {
-                    let key_mode = std::fs::symlink_metadata(&key)
-                        .map_or(0, |m| m.permissions().mode() & 0o777);
-                    return evaluate_cert_validity(&ssl_dir, 0, validity, now, key_mode);
-                }
+    }
+
+    if !insp.is_ok() {
+        let detail = if insp.errors.is_empty() {
+            "TLS certificate/key validation failed".to_string()
+        } else {
+            insp.errors.join("; ")
+        };
+        return DoctorCheck {
+            name: "tls.identity".into(),
+            status: CheckStatus::Fail,
+            message: format!("Invalid TLS certificate/key in {}: {detail}", ssl_dir.display()),
+            hint: Some(
+                "Verify server.crt and server.key match, are regular non-symlink files, and have safe ownership/permissions (0600 or root:lp 0640)."
+                    .into(),
+            ),
+        };
+    }
+
+    if insp.dir_needs_tighten || insp.key_needs_tighten || !insp.warnings.is_empty() {
+        let mut warn_parts = insp.warnings.clone();
+        if warn_parts.is_empty() {
+            if insp.dir_needs_tighten {
+                warn_parts.push(format!(
+                    "ssl directory {} permissions {:04o} should be tightened to 0700",
+                    ssl_dir.display(),
+                    insp.dir_mode.unwrap_or(0)
+                ));
             }
-            DoctorCheck {
-                name: "tls.identity".into(),
-                status: CheckStatus::Fail,
-                message: format!("Invalid TLS certificate/key in {}: {e}", ssl_dir.display()),
-                hint: Some(
-                    "Verify server.crt and server.key match and are regular files (not symlinks)."
-                        .into(),
-                ),
+            if insp.key_needs_tighten {
+                warn_parts.push(format!(
+                    "server.key permissions {key_mode:04o} should be tightened to 0600"
+                ));
             }
+        }
+        return DoctorCheck {
+            name: "tls.identity".into(),
+            status: CheckStatus::Warn,
+            message: format!(
+                "TLS identity valid with permission warning(s) in {}: {}",
+                ssl_dir.display(),
+                warn_parts.join("; ")
+            ),
+            hint: Some(format!(
+                "Tighten permissions: chmod 0700 {} && chmod 0600 {}/server.key",
+                ssl_dir.display(),
+                ssl_dir.display()
+            )),
+        };
+    }
+
+    if let Some(validity) = insp.leaf_validity {
+        evaluate_cert_validity(&ssl_dir, insp.cert_count, validity, now, key_mode)
+    } else {
+        DoctorCheck {
+            name: "tls.identity".into(),
+            status: CheckStatus::Fail,
+            message: format!(
+                "Unable to parse leaf certificate validity in {}",
+                ssl_dir.display()
+            ),
+            hint: Some("Verify server.crt contains a valid X.509 certificate.".into()),
         }
     }
 }
@@ -633,7 +812,7 @@ fn check_host_conflicts(cfg: &Config, env: &DoctorEnv) -> DoctorCheck {
     }
     for ln in &cfg.cupsd.listeners {
         if let ListenAddr::Unix(ref sock) = ln.addr {
-            if sock.exists() {
+            if std::fs::symlink_metadata(sock).is_ok() {
                 warnings.push(format!(
                     "Unix socket {} already exists (another cupsd may be running)",
                     sock.display()
@@ -731,7 +910,7 @@ mod tests {
         let pam_file = base.join("pam_cups");
         std::fs::write(&pam_file, "auth required pam_unix.so\n").unwrap();
 
-        let (user_id, group_id) = pipeline::current_euid_egid();
+        let (user_id, group_id) = sys::current_euid_egid();
         let cur_user = sys::name_of_uid(user_id).unwrap_or_else(|| "nobody".into());
         let cur_group = sys::group_name_of_gid(group_id).unwrap_or_else(|| "nogroup".into());
         std::fs::write(
@@ -977,19 +1156,128 @@ mod tests {
         assert_eq!(ok.status, CheckStatus::Pass);
         assert!(ok.message.contains("valid "), "{}", ok.message);
 
-        // Symlinked server.crt must not be followed by `inspect_cert_file_validity`.
+        // Symlinked server.crt must not be followed by non-mutating `check_tls`.
         let real_crt = base.join("real.crt");
         std::fs::copy(ssl.join("server.crt"), &real_crt).unwrap();
         std::fs::remove_file(ssl.join("server.crt")).unwrap();
         std::os::unix::fs::symlink(&real_crt, ssl.join("server.crt")).unwrap();
-        assert!(inspect_cert_file_validity(&ssl.join("server.crt")).is_none());
         let sym_res = check_tls(&cfg, &base);
         assert_eq!(sym_res.status, CheckStatus::Fail);
 
-        // Oversized (>1 MiB) cert file returns None cleanly without allocating unbounded memory.
-        let big = base.join("huge.crt");
-        std::fs::write(&big, vec![b'A'; MAX_CERT_PEM_BYTES + 64]).unwrap();
-        assert!(inspect_cert_file_validity(&big).is_none());
+        // Oversized (>1 MiB) cert file fails cleanly without allocating unbounded memory.
+        std::fs::remove_file(ssl.join("server.crt")).unwrap();
+        std::fs::write(
+            ssl.join("server.crt"),
+            vec![b'A'; usize::try_from(MAX_MTLS_PEM_BYTES).unwrap() + 64],
+        )
+        .unwrap();
+        let big_res = check_tls(&cfg, &base);
+        assert_eq!(big_res.status, CheckStatus::Fail);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn crypto41_bug84_non_mutating_tls_inspection_and_binary_hardening() {
+        let base = tmp_dir("crypto41_bug84");
+        let ssl = base.join("ssl");
+        let bin = base.join("bin");
+        for d in [
+            &ssl,
+            &bin.join("backend"),
+            &bin.join("filter"),
+            &bin.join("cgi-bin"),
+            &bin.join("daemon"),
+        ] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let _ = cups_tls::load_or_create(&ssl, "localhost").unwrap();
+        // Deliberately loosen permissions on ssl dir and server.key to verify
+        // `doctor` reports `Warn` WITHOUT mutating permissions on disk (`CRYPTO-41`).
+        std::fs::set_permissions(&ssl, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(
+            ssl.join("server.key"),
+            std::fs::Permissions::from_mode(0o640),
+        )
+        .unwrap();
+
+        let mut cfg = Config {
+            cupsd: cups_config::CupsdConfig::defaults(),
+            files: cups_config::CupsFilesConfig::defaults(),
+        };
+        cfg.files.server_keychain = Some(ssl.to_string_lossy().into_owned());
+        cfg.files.server_bin = Some(bin.to_string_lossy().into_owned());
+
+        let tls_warn = check_tls(&cfg, &base);
+        assert_eq!(tls_warn.status, CheckStatus::Warn, "{tls_warn:?}");
+        // Permissions on disk MUST be completely unchanged!
+        assert_eq!(
+            std::fs::symlink_metadata(&ssl)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755
+        );
+        assert_eq!(
+            std::fs::symlink_metadata(ssl.join("server.key"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o640
+        );
+
+        // Tighten permissions back and test invalid SSLOptions & corrupt client-crl.pem -> Fail!
+        std::fs::set_permissions(&ssl, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(
+            ssl.join("server.key"),
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+        let mut bad_opts_cfg = cfg.clone();
+        bad_opts_cfg.cupsd.tls_options.max_version = cups_config::TlsVersion::Ssl3;
+        assert_eq!(check_tls(&bad_opts_cfg, &base).status, CheckStatus::Fail);
+
+        let mut ca_params = rcgen::CertificateParams::new(vec!["doc-ca".into()]).unwrap();
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let ca_kp = rcgen::KeyPair::generate().unwrap();
+        std::fs::write(
+            ssl.join("client-ca.pem"),
+            ca_params.self_signed(&ca_kp).unwrap().pem(),
+        )
+        .unwrap();
+        std::fs::write(ssl.join("client-crl.pem"), b"not-a-valid-crl").unwrap();
+        assert_eq!(check_tls(&cfg, &base).status, CheckStatus::Fail);
+
+        // BUG-84: check_binaries inspects filter/, cgi-bin/, backend/, and daemon/cups-exec.
+        let good_be = bin.join("backend").join("okbe");
+        std::fs::write(&good_be, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&good_be, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let good_flt = bin.join("filter").join("okflt");
+        std::fs::write(&good_flt, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&good_flt, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let good_cgi = bin.join("cgi-bin").join("admin.cgi");
+        std::fs::write(&good_cgi, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&good_cgi, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let good_exec = bin.join("daemon").join("cups-exec");
+        std::fs::write(&good_exec, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&good_exec, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(check_binaries(&bin).status, CheckStatus::Pass);
+
+        // World-writable filter -> Fail!
+        std::fs::set_permissions(&good_flt, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let flt_fail = check_binaries(&bin);
+        assert_eq!(flt_fail.status, CheckStatus::Fail, "{flt_fail:?}");
+        std::fs::set_permissions(&good_flt, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Symlinked cups-exec -> Fail!
+        let sym_target = base.join("exec_target");
+        std::fs::write(&sym_target, b"#!/bin/sh\n").unwrap();
+        std::fs::remove_file(&good_exec).unwrap();
+        std::os::unix::fs::symlink(&sym_target, &good_exec).unwrap();
+        let exec_fail = check_binaries(&bin);
+        assert_eq!(exec_fail.status, CheckStatus::Fail, "{exec_fail:?}");
 
         let _ = std::fs::remove_dir_all(&base);
     }
