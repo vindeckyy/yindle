@@ -359,7 +359,7 @@ impl Default for TlsOptions {
             deny_cbc: false,
             deny_tls10: false,
             no_system: false,
-            min_version: TlsVersion::V1_0,
+            min_version: TlsVersion::V1_2,
             max_version: TlsVersion::Max,
         }
     }

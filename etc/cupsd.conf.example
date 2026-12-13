@@ -16,6 +16,7 @@ BrowseLocalProtocols none
 DefaultAuthType Basic
 DefaultShared No
 WebInterface Yes
+SSLOptions MinTLS1.2 DenyCBC
 
 # Idle shutdown (socket-activated services).
 IdleExitTimeout 60
@@ -30,6 +31,7 @@ IdleExitTimeout 60
 <Location /admin>
   AuthType Default
   Require user @SYSTEM
+  Encryption Required
   Satisfy all
   Order allow,deny
   Allow from @LOCAL
@@ -38,6 +40,7 @@ IdleExitTimeout 60
 <Location /admin/conf>
   AuthType Default
   Require user @SYSTEM
+  Encryption Required
   Satisfy all
   Order allow,deny
   Allow from @LOCAL

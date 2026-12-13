@@ -1,6 +1,6 @@
-//! Case-insensitive ordered header collection with CRLF injection protection
-//! and automatic zeroization of credential-bearing headers (`Authorization`,
-//! `Proxy-Authorization`) on overwrite, removal, and drop.
+//! Case-insensitive ordered header collection with CRLF/CTL injection protection
+//! and automatic volatile zeroization of credential-bearing headers (`Authorization`,
+//! `Proxy-Authorization`, `Cookie`, `Set-Cookie`) on overwrite, removal, and drop.
 //!
 //! Upstream keeps headers in `http_t` fields (`httpFields()`); we keep
 //! an ordered vec — ordered because `Connection: Upgrade` +
@@ -9,33 +9,16 @@
 
 use std::fmt;
 
-/// Zeroize a byte slice in place with compiler barriers to resist dead-store elimination.
-pub(crate) fn zeroize_bytes(buf: &mut [u8]) {
-    buf.fill(0);
-    std::hint::black_box(&mut *buf);
-    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
-}
-
-/// Zeroize the full allocation (including spare capacity) of a `Vec<u8>`.
-pub(crate) fn zeroize_vec(buf: &mut Vec<u8>) {
-    let cap = buf.capacity();
-    if cap > 0 {
-        buf.resize(cap, 0);
-        zeroize_bytes(buf.as_mut_slice());
-    }
-    buf.clear();
-}
-
-/// Zeroize the backing buffer of a `String` without reallocating.
-pub(crate) fn zeroize_string(s: &mut String) {
-    let mut bytes = std::mem::take(s).into_bytes();
-    zeroize_vec(&mut bytes);
-}
+pub(crate) use sys::{zeroize_bytes, zeroize_string, zeroize_vec};
 
 /// Returns `true` for credential-bearing HTTP headers whose values must be
-/// redacted in `Debug` output and zeroized in memory on removal/drop.
+/// redacted in `Debug` output and volatile-zeroized in memory on overwrite,
+/// removal, and drop (`CRYPTO-44`).
 fn is_sensitive_header(name: &str) -> bool {
-    name.eq_ignore_ascii_case("authorization") || name.eq_ignore_ascii_case("proxy-authorization")
+    name.eq_ignore_ascii_case("authorization")
+        || name.eq_ignore_ascii_case("proxy-authorization")
+        || name.eq_ignore_ascii_case("cookie")
+        || name.eq_ignore_ascii_case("set-cookie")
 }
 
 /// Error returned when a header name or value violates HTTP/1.1 framing rules.
@@ -44,7 +27,7 @@ pub enum HeaderError {
     /// Header name is empty or contains non-token bytes (whitespace, `:`, CTLs, etc.).
     #[error("invalid HTTP header name")]
     InvalidName,
-    /// Header value contains `\r`, `\n`, or `\0` (response-splitting risk).
+    /// Header value contains disallowed control bytes (`< 0x20` other than `\t`, or `0x7f` DEL).
     #[error("invalid HTTP header value")]
     InvalidValue,
 }
@@ -77,16 +60,18 @@ pub fn is_valid_header_name(name: &str) -> bool {
         })
 }
 
-/// Returns `true` if `value` contains no `\r`, `\n`, or `\0` bytes.
+/// Returns `true` if `value` contains no disallowed RFC 9110 §5.5 control bytes
+/// (rejects `0x00..=0x1f` except `\t` (`0x09`), and `0x7f` DEL; `BUG-50`).
 #[must_use]
 pub fn is_valid_header_value(value: &str) -> bool {
-    !value.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
+    !value.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f)
 }
 
 /// An ordered, case-insensitive header list.
 ///
-/// Automatically zeroizes `Authorization` and `Proxy-Authorization` values on
-/// overwrite, removal, and [`Drop`], and redacts them in [`fmt::Debug`].
+/// Automatically volatile-zeroizes `Authorization`, `Proxy-Authorization`,
+/// `Cookie`, and `Set-Cookie` values on overwrite, removal, and [`Drop`], and
+/// redacts them in [`fmt::Debug`].
 #[derive(Clone, Default)]
 pub struct Headers {
     entries: Vec<(String, String)>,
@@ -119,7 +104,7 @@ impl Headers {
     }
 
     /// Zeroize all credential-bearing header values (`Authorization`,
-    /// `Proxy-Authorization`) in place.
+    /// `Proxy-Authorization`, `Cookie`, `Set-Cookie`) in place with volatile writes.
     pub fn zeroize_sensitive(&mut self) {
         for (name, val) in &mut self.entries {
             if is_sensitive_header(name) {
@@ -240,6 +225,10 @@ impl Headers {
 
     /// Apply baseline defense-in-depth HTTP security headers (preserving any
     /// caller-supplied `Content-Security-Policy`).
+    ///
+    /// `Strict-Transport-Security` (HSTS) is intentionally **not** set here
+    /// because self-signed CUPS certificates cause browser HSTS lockout;
+    /// CA-signed HTTPS deployments can opt in via [`Self::apply_hsts`] (`CRYPTO-45`).
     pub fn apply_security_headers(&mut self) {
         self.set("X-Content-Type-Options", "nosniff");
         self.set("X-Frame-Options", "DENY");
@@ -250,5 +239,16 @@ impl Headers {
                 "default-src 'self'; frame-ancestors 'none'",
             );
         }
+    }
+
+    /// Opt-in `Strict-Transport-Security` (HSTS) header for CA-signed HTTPS
+    /// deployments (`CRYPTO-45`).
+    pub fn apply_hsts(&mut self, max_age_secs: u64, include_subdomains: bool) {
+        let val = if include_subdomains {
+            format!("max-age={max_age_secs}; includeSubDomains")
+        } else {
+            format!("max-age={max_age_secs}")
+        };
+        self.set("Strict-Transport-Security", val);
     }
 }

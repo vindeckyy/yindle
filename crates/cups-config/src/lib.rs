@@ -16,13 +16,15 @@ mod lexer;
 mod types;
 mod vars;
 
-pub use acl::{parse_aaa, Diag, Location, Severity};
+pub use acl::{parse_aaa, parse_aaa_with_resolver, Diag, Location, Severity};
 pub use audit::{
-    audit_config, audit_paths, audit_readers, uncovered_mutating_ops, AuditSeverity,
-    AuditedDirective, ConfigAuditReport, DirectiveStatus, SecurityFinding, MUTATING_IPP_OPS,
+    audit_config, audit_paths, audit_readers, audit_readers_no_dns, audit_readers_with_resolvers,
+    uncovered_mutating_ops, AuditSeverity, AuditedDirective, ConfigAuditReport, DirectiveStatus,
+    SecurityFinding, MUTATING_IPP_OPS,
 };
 pub use config::{
-    default_listeners, default_policy, is_prohibited_env, read_cups_files_conf, read_cupsd_conf,
+    default_listeners, default_policy, is_prohibited_env, is_valid_env_name, no_dns_resolver,
+    read_cups_files_conf, read_cupsd_conf, read_cupsd_conf_no_dns, read_cupsd_conf_with_resolver,
     CupsFilesConfig, CupsdConfig, DiagSink, Diagnostic, Diagnostics, Policy, PolicyOp,
     PROHIBITED_ENV,
 };
@@ -79,6 +81,37 @@ pub fn parse_cupsd_conf<R: std::io::BufRead>(r: R, filename: &str) -> (CupsdConf
         ..Diagnostics::default()
     };
     read_cupsd_conf(r, filename, &mut cfg, &mut diags);
+    (cfg, diags)
+}
+
+/// Parse `cupsd.conf` from a reader without performing live DNS queries (`BUG-62`).
+pub fn parse_cupsd_conf_no_dns<R: std::io::BufRead>(
+    r: R,
+    filename: &str,
+) -> (CupsdConfig, Diagnostics) {
+    let mut cfg = CupsdConfig::defaults();
+    let mut diags = Diagnostics {
+        fatal: cfg.fatal_errors,
+        ..Diagnostics::default()
+    };
+    read_cupsd_conf_no_dns(r, filename, &mut cfg, &mut diags);
+    (cfg, diags)
+}
+
+/// Parse `cupsd.conf` from a reader using a caller-supplied hostname resolver (`BUG-62`).
+pub fn parse_cupsd_conf_with_resolver<R: std::io::BufRead>(
+    r: R,
+    filename: &str,
+    fatal: FatalErrors,
+    resolve_host: &dyn Fn(&str) -> Result<Vec<std::net::IpAddr>, String>,
+) -> (CupsdConfig, Diagnostics) {
+    let mut cfg = CupsdConfig::defaults();
+    cfg.fatal_errors = fatal;
+    let mut diags = Diagnostics {
+        fatal,
+        ..Diagnostics::default()
+    };
+    read_cupsd_conf_with_resolver(r, filename, &mut cfg, &mut diags, resolve_host);
     (cfg, diags)
 }
 
@@ -340,20 +373,8 @@ pub(crate) fn check_config_file_permissions(
 }
 
 #[cfg(unix)]
-fn parse_euid_from_proc_status(status: &str) -> Option<u32> {
-    status
-        .lines()
-        .find_map(|line| line.strip_prefix("Uid:"))
-        .and_then(|rest| rest.split_whitespace().nth(1))
-        .and_then(|s| s.parse().ok())
-}
-
-#[cfg(unix)]
 pub(crate) fn current_effective_uid() -> u32 {
-    std::fs::read_to_string("/proc/self/status")
-        .ok()
-        .and_then(|s| parse_euid_from_proc_status(&s))
-        .unwrap_or(0)
+    sys::euid()
 }
 
 /// Load + validate `cups-files.conf` then `cupsd.conf` from `paths`,
@@ -453,27 +474,8 @@ pub fn load(paths: &Paths) -> LoadOutcome {
         }
     }
 
-    // Default policy synthesis (conf.c ~1441).
-    let dp_ok = cupsd
-        .default_policy
-        .as_deref()
-        .is_some_and(|name| cupsd.policies.iter().any(|p| p.name == name));
-    if !dp_ok {
-        if let Some(name) = &cupsd.default_policy {
-            diags.entries.push(Diagnostic {
-                severity: Severity::Error,
-                file: paths.cupsd_conf.to_string_lossy().to_string(),
-                line: 0,
-                message: format!("Default policy \"{name}\" not found."),
-            });
-        }
-        if !cupsd.policies.iter().any(|p| p.name == "default") {
-            let mut pol = default_policy();
-            config::apply_default_encryption_to_policy(&mut pol, cupsd.default_encryption);
-            cupsd.policies.push(pol);
-        }
-        cupsd.default_policy = Some("default".to_string());
-    }
+    // Default policy synthesis and explicit DefaultPolicy validation (conf.c ~1441).
+    config::finalize_default_policy(&mut cupsd, &paths.cupsd_conf.to_string_lossy(), &mut diags);
 
     default_listeners(&mut cupsd);
 
@@ -514,20 +516,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parse_euid_from_proc_status_cases() {
-        assert_eq!(
-            parse_euid_from_proc_status("Name:\tcupsd\nUid:\t1000\t0\t0\t0\n"),
-            Some(0)
-        );
-        assert_eq!(
-            parse_euid_from_proc_status("Uid:\t1000\t1000\t1000\t1000\n"),
-            Some(1000)
-        );
-        assert_eq!(parse_euid_from_proc_status("NoUidLine: 1\n"), None);
-        assert_eq!(
-            parse_euid_from_proc_status("Uid:\t1000\tnotanumber\n"),
-            None
-        );
+    fn current_effective_uid_matches_sys_euid() {
+        assert_eq!(current_effective_uid(), sys::euid());
     }
 
     #[test]

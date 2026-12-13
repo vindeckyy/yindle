@@ -145,17 +145,51 @@ impl Response {
         self.headers.apply_security_headers();
     }
 
+    /// Attach opt-in `Strict-Transport-Security` (HSTS) for CA-signed HTTPS
+    /// deployments (`CRYPTO-45`).
+    #[must_use]
+    pub fn with_hsts(mut self, max_age_secs: u64, include_subdomains: bool) -> Self {
+        self.apply_hsts(max_age_secs, include_subdomains);
+        self
+    }
+
+    /// Mutably attach opt-in `Strict-Transport-Security` (HSTS) (`CRYPTO-45`).
+    pub fn apply_hsts(&mut self, max_age_secs: u64, include_subdomains: bool) {
+        self.headers.apply_hsts(max_age_secs, include_subdomains);
+    }
+
+    /// Build a `101 Switching Protocols` RFC 2817 TLS upgrade acknowledgement
+    /// advertising the given TLS protocol token (e.g. `"TLS/1.2"` or `"TLS/1.3"`,
+    /// `CRYPTO-45`).
+    #[must_use]
+    pub fn switching_protocols_tls(upgrade_token: &str) -> Self {
+        let mut r = Self::status(StatusCode::SWITCHING_PROTOCOLS);
+        r.headers.set("Connection", "Upgrade");
+        r.headers.set("Upgrade", upgrade_token);
+        r
+    }
+
+    /// Build a `426 Upgrade Required` response advertising the given TLS protocol
+    /// token (e.g. `"TLS/1.2"` or `"TLS/1.3"`, `CRYPTO-45`).
+    #[must_use]
+    pub fn upgrade_required_tls(upgrade_token: &str) -> Self {
+        let mut r = Self::status(StatusCode::UPGRADE_REQUIRED);
+        r.headers.set("Connection", "Upgrade");
+        r.headers.set("Upgrade", upgrade_token);
+        r
+    }
+
     /// Serialize onto the wire. `keep_alive` determines `Connection:`
     /// emission (upstream only sends `Connection: close` when closing
     /// — HTTP/1.1 clients assume persistence).
     ///
     /// Always computes `Content-Length` strictly from `self.body.len()` (omitted
-    /// on 1xx informational and 204 No Content responses per RFC 9112 §6.3) and
-    /// strips handler-supplied `Content-Length` and hop-by-hop framing headers
-    /// (`Transfer-Encoding`, `Keep-Alive`, `TE`, `Trailer`, `Proxy-Connection`)
-    /// to prevent HTTP response smuggling/splitting.
+    /// on 1xx informational, 204 No Content, and 304 Not Modified responses per
+    /// RFC 9112 §6.3) and strips handler-supplied `Content-Length` and hop-by-hop
+    /// framing headers (`Transfer-Encoding`, `Keep-Alive`, `TE`, `Trailer`,
+    /// `Proxy-Connection`) to prevent HTTP response smuggling/splitting.
     ///
-    /// Defense-in-depth: skips any header whose name or value contains CR/LF/NUL.
+    /// Defense-in-depth: skips any header whose name or value contains disallowed CTLs.
     #[must_use]
     pub fn encode(&self, head_only: bool, keep_alive: bool) -> Vec<u8> {
         let mut out = Vec::with_capacity(256 + self.body.len());
@@ -183,10 +217,11 @@ impl Response {
             out.extend_from_slice(v.as_bytes());
             out.extend_from_slice(b"\r\n");
         }
-        // RFC 9112 §6.3: omit Content-Length and body on 1xx informational
-        // and 204 No Content responses; otherwise always compute from body.len().
-        let no_body_status =
-            (100..200).contains(&self.status.0) || self.status == StatusCode::NO_CONTENT;
+        // RFC 9112 §6.3 Rule 1 (`BUG-03`): omit synthesized Content-Length and
+        // message body on 1xx informational, 204 No Content, and 304 Not Modified.
+        let no_body_status = (100..200).contains(&self.status.0)
+            || self.status == StatusCode::NO_CONTENT
+            || self.status == StatusCode::NOT_MODIFIED;
         if !no_body_status {
             out.extend_from_slice(format!("Content-Length: {}\r\n", self.body.len()).as_bytes());
         }

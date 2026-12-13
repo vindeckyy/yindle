@@ -269,4 +269,16 @@ impl Request {
         }
         v.parse().ok()
     }
+
+    /// Valid RFC 2817 `TLS/<digit>.<digit>` tokens offered across all `Upgrade`
+    /// headers on this request (`CRYPTO-45`).
+    #[must_use]
+    pub fn tls_upgrade_tokens(&self) -> Vec<&str> {
+        self.headers
+            .get_all("upgrade")
+            .flat_map(|v| v.split(','))
+            .map(str::trim)
+            .filter(|tok| crate::server::is_valid_tls_upgrade_token(tok))
+            .collect()
+    }
 }
