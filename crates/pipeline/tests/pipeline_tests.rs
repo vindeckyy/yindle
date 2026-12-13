@@ -1239,6 +1239,7 @@ fn sandbox_rules_ops_exit_codes_and_ppd_options() {
     assert!(!is_network_backend_scheme("file"));
 
     assert_eq!(sandbox_profile_name(Sandboxing::Off, false), "none");
+    assert_eq!(sandbox_profile_name(Sandboxing::Off, true), "off-backend");
     assert_eq!(sandbox_profile_name(Sandboxing::Relaxed, false), "relaxed");
     assert_eq!(
         sandbox_profile_name(Sandboxing::Relaxed, true),

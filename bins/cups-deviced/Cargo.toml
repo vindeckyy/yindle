@@ -9,3 +9,5 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+cups-config = { path = "../../crates/cups-config" }
+sys = { path = "../../crates/sys", package = "yindle-sys" }

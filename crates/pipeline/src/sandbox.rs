@@ -478,7 +478,8 @@ pub const fn sandbox_profile_name_for_stage(
     allow_network: bool,
 ) -> &'static str {
     match (mode, is_backend, allow_network) {
-        (Sandboxing::Off, _, _) => "none",
+        (Sandboxing::Off, false, _) => "none",
+        (Sandboxing::Off, true, _) => "off-backend",
         (Sandboxing::Relaxed, false, _) => "relaxed",
         (Sandboxing::Relaxed, true, false) => "relaxed-backend",
         (Sandboxing::Relaxed, true, true) => "relaxed-net-backend",

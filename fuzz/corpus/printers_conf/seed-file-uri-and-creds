@@ -1,0 +1,11 @@
+<Printer file-sink>
+DeviceURI file:///tmp/output.prn
+Info File backend test
+State Idle
+Accepting Yes
+</Printer>
+<Printer cred-queue>
+DeviceURI ipps://alice:s3cr3tPass@printer.corp.example:631/ipp/print?token=xyz
+State Stopped
+StateMessage Authentication required
+</Printer>

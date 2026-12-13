@@ -179,6 +179,7 @@ pub fn parse_cli(argv: &[String]) -> Result<CliAction, String> {
     let mut out = CliArgs::default();
     let mut idx = 1usize;
     let mut positional_only = false;
+    let mut saw_input = false;
 
     while idx < argv.len() {
         let arg = &argv[idx];
@@ -226,9 +227,12 @@ pub fn parse_cli(argv: &[String]) -> Result<CliAction, String> {
             continue;
         }
 
-        if out.input_file.is_some() {
+        // BUG-105: Track `saw_input` so `- file.txt` and `- -` are rejected as
+        // duplicate positional inputs instead of silently ignoring `-`.
+        if saw_input {
             return Err(format!("unexpected extra argument '{arg}'"));
         }
+        saw_input = true;
         if arg != "-" {
             out.input_file = Some(PathBuf::from(arg));
         }

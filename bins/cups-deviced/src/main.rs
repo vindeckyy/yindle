@@ -1,16 +1,33 @@
 //! `cups-deviced` — hardened device discovery helper (`scheduler/deviced.c`).
 //!
 //! Security & reliability hardening:
-//!  * Validates the backend directory and every backend binary using
-//!    `symlink_metadata` (never executes symlinks, skips group/world-writable
-//!    files, enforces trusted ownership).
-//!  * Runs every backend with `env_clear()` and a minimal safe environment.
-//!  * Executes all backends concurrently under a real shared deadline and
-//!    actively kills + reaps timed-out children so none leak as orphans.
+//!  * Uses `sys::euid()` directly (never `/proc/self`) (`CRYPTO-16`).
+//!  * Pins the backend directory via `sys::open_dir_nofollow` and validates
+//!    `mode & 0o022 == 0` plus trusted ownership (`uid == 0 || uid == euid`)
+//!    (`CRYPTO-16`).
+//!  * Pins every backend binary via `sys::open_exec_nofollow`, rejecting
+//!    symlinks, non-regular files, non-executable files, group/world-writable
+//!    files, setuid/setgid (`0o6000`), and untrusted owners (`CRYPTO-16`).
+//!  * Invokes backends through `cups-exec` when available (and fails closed
+//!    when running as root without `cups-exec`), dropping to the configured
+//!    unprivileged CUPS user/group (`lp`) for every non-`0700` backend per CUPS
+//!    `backend(7)` (`CRYPTO-16`).
+//!  * Bounds backend stdout to `MAX_BACKEND_OUTPUT_BYTES` via `Read::take` and
+//!    caps individual lines at `MAX_BACKEND_LINE_BYTES` (`8 KiB`) without
+//!    unbounded heap allocation (`BUG-103`).
+//!  * Places each backend in its own process group (`process_group(0)`) and
+//!    terminates the entire process group via `sys::kill_process_group(..., SIGKILL)`
+//!    on timeout, device limit, or output cap breach so forked grandchildren
+//!    never leak or hang `h.join()` (`BUG-103`).
 
 use std::collections::BTreeMap;
 use std::env;
-use std::io::{BufRead, BufReader, Write};
+use std::fs::File;
+use std::io::{self, BufRead, BufReader, Read, Write};
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
@@ -18,6 +35,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const MAX_BACKEND_OUTPUT_BYTES: usize = 1024 * 1024;
+const MAX_BACKEND_LINE_BYTES: usize = 8 * 1024;
 const SAFE_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 const ENV_ALLOWLIST: &[&str] = &[
     "LANG",
@@ -32,50 +50,179 @@ const ENV_ALLOWLIST: &[&str] = &[
     "SNMP_CONF",
 ];
 
+/// Return the calling process's effective UID directly via `geteuid(2)` (`CRYPTO-16`).
 #[cfg(unix)]
 fn current_uid() -> u32 {
-    use std::os::unix::fs::MetadataExt;
-    std::fs::metadata("/proc/self").map_or(0, |m| m.uid())
+    sys::euid()
 }
 
-/// Validate that a backend binary is a regular file (not a symlink),
-/// executable, neither group- nor world-writable, and owned by root or
-/// `trusted_uid`.
+/// Metadata captured atomically from a pinned backend executable descriptor.
+#[derive(Debug)]
+struct PinnedBackend {
+    path: PathBuf,
+    mode: u32,
+    uid: u32,
+    dev: u64,
+    ino: u64,
+    /// Keeps the validated executable descriptor pinned until spawn completes.
+    _exec_fd: sys::ExecutableFd,
+}
+
+/// Pin and validate a backend executable via `sys::open_exec_nofollow`:
+/// regular file (never a symlink), executable, not group/world-writable,
+/// not setuid/setgid (`0o6000`), and owned by root or `trusted_uid` (`CRYPTO-16`).
 #[cfg(unix)]
-fn is_safe_backend(path: &Path, trusted_uid: u32) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    let Ok(meta) = std::fs::symlink_metadata(path) else {
-        return false;
-    };
-    if !meta.file_type().is_file() {
-        return false;
+fn open_safe_backend(path: &Path, trusted_uid: u32) -> Option<PinnedBackend> {
+    let exec_fd = sys::open_exec_nofollow(path).ok()?;
+    if !exec_fd.is_file() {
+        return None;
     }
-    let mode = meta.mode();
+    let mode = exec_fd.mode();
     let is_exec = (mode & 0o111) != 0;
     let is_group_or_world_writable = (mode & 0o022) != 0;
-    let uid = meta.uid();
+    let is_setid = (mode & 0o6000) != 0;
+    let uid = exec_fd.uid();
     let trusted_owner = uid == 0 || uid == trusted_uid;
-    is_exec && !is_group_or_world_writable && trusted_owner
+    if !is_exec || is_group_or_world_writable || is_setid || !trusted_owner {
+        return None;
+    }
+    let dev = exec_fd.dev();
+    let ino = exec_fd.ino();
+    Some(PinnedBackend {
+        path: exec_fd.path().to_path_buf(),
+        mode,
+        uid,
+        dev,
+        ino,
+        _exec_fd: exec_fd,
+    })
 }
 
-#[cfg(not(unix))]
-fn is_safe_backend(path: &Path, _trusted_uid: u32) -> bool {
-    std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file())
+/// Validate that a backend binary meets all `CRYPTO-16` safety requirements.
+#[cfg(all(unix, test))]
+fn is_safe_backend(path: &Path, trusted_uid: u32) -> bool {
+    open_safe_backend(path, trusted_uid).is_some()
 }
 
-/// Validate the backend directory itself (not a symlink, not world-writable).
+/// Pin and validate the backend directory via `sys::open_dir_nofollow`:
+/// must be a real directory (not a symlink), neither group- nor world-writable
+/// (`mode & 0o022 == 0`), and owned by root or `trusted_uid` (`CRYPTO-16`).
 #[cfg(unix)]
-fn is_safe_backend_dir(dir: &Path) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    let Ok(meta) = std::fs::symlink_metadata(dir) else {
-        return false;
-    };
-    meta.file_type().is_dir() && (meta.mode() & 0o002) == 0
+fn pin_safe_backend_dir(dir: &Path, trusted_uid: u32) -> Option<(File, u64, u64)> {
+    let dir_file = sys::open_dir_nofollow(dir).ok()?;
+    let meta = dir_file.metadata().ok()?;
+    if !meta.file_type().is_dir() {
+        return None;
+    }
+    let mode = meta.mode();
+    if (mode & 0o022) != 0 {
+        return None;
+    }
+    let uid = meta.uid();
+    if uid != 0 && uid != trusted_uid {
+        return None;
+    }
+    let dev = meta.dev();
+    let ino = meta.ino();
+    Some((dir_file, dev, ino))
 }
 
-#[cfg(not(unix))]
-fn is_safe_backend_dir(dir: &Path) -> bool {
-    std::fs::symlink_metadata(dir).is_ok_and(|m| m.file_type().is_dir())
+#[cfg(all(unix, test))]
+fn is_safe_backend_dir(dir: &Path, trusted_uid: u32) -> bool {
+    pin_safe_backend_dir(dir, trusted_uid).is_some()
+}
+
+/// Per CUPS `backend(7)`, only root-owned `0700` (no group/world permissions)
+/// backends run as `uid 0`; all other backends (e.g. `0755` `snmp`, `dnssd`,
+/// `ipp`, `lpd`) must drop privileges to the unprivileged CUPS user/group.
+#[must_use]
+#[allow(clippy::verbose_bit_mask)]
+const fn is_root_only_backend(mode: u32, owner_uid: u32) -> bool {
+    owner_uid == 0 && (mode & 0o077) == 0
+}
+
+/// Resolve the unprivileged CUPS `(uid, gid)` used when running discovery as root.
+///
+/// Checks `cups-files.conf` under `CUPS_SERVERROOT` (default `/etc/cups`),
+/// falling back to system `lp` / `_lp` / `nobody` accounts. Never returns `uid 0`
+/// or `gid 0`.
+fn resolve_unprivileged_ids(parent_env: &[(String, String)]) -> Option<(u32, u32)> {
+    let server_root = parent_env
+        .iter()
+        .find(|(k, _)| k == "CUPS_SERVERROOT")
+        .map(|(_, v)| v.as_str())
+        .filter(|v| !v.is_empty())
+        .unwrap_or("/etc/cups");
+    let files_conf = Path::new(server_root).join("cups-files.conf");
+    if let Ok(f) = sys::open_readonly_nofollow(&files_conf) {
+        let mut cfg = cups_config::CupsFilesConfig::defaults();
+        let mut fatal = cups_config::FatalErrors::default();
+        let mut diags = cups_config::Diagnostics {
+            fatal,
+            ..cups_config::Diagnostics::default()
+        };
+        let ok = cups_config::read_cups_files_conf(
+            BufReader::new(f),
+            &files_conf.to_string_lossy(),
+            &mut cfg,
+            server_root,
+            &mut fatal,
+            &mut diags,
+            &sys::gid_of,
+            &sys::uid_of,
+        );
+        if ok && !diags.has_errors() && cfg.user != 0 {
+            let gid = if cfg.group != 0 {
+                Some(cfg.group)
+            } else {
+                sys::name_of_uid(cfg.user)
+                    .and_then(|name| sys::user_primary_gid(&name))
+                    .filter(|&g| g != 0)
+            };
+            if let Some(g) = gid {
+                return Some((cfg.user, g));
+            }
+        }
+    }
+
+    for candidate in ["lp", "_lp", "nobody"] {
+        if let Some(u) = sys::resolve_user_by_name(candidate) {
+            if u.uid != 0 && u.gid != 0 {
+                return Some((u.uid, u.gid));
+            }
+        }
+    }
+    None
+}
+
+/// Locate and security-validate `cups-exec` alongside `cups-deviced` or under
+/// `CUPS_SERVERBIN/daemon/cups-exec`.
+fn resolve_cups_exec(
+    backend_dir: &Path,
+    parent_env: &[(String, String)],
+    trusted_uid: u32,
+) -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some((_, sb)) = parent_env
+        .iter()
+        .find(|(k, v)| k == "CUPS_SERVERBIN" && !v.is_empty())
+    {
+        candidates.push(PathBuf::from(sb).join("daemon").join("cups-exec"));
+    }
+    if let Some(parent) = backend_dir.parent() {
+        candidates.push(parent.join("daemon").join("cups-exec"));
+    }
+    if let Ok(exe) = env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("cups-exec"));
+        }
+    }
+    for cand in candidates {
+        if let Some(pinned) = open_safe_backend(&cand, trusted_uid) {
+            return Some(pinned.path);
+        }
+    }
+    None
 }
 
 /// Build the minimal safe environment passed to discovered backend processes.
@@ -93,28 +240,129 @@ fn safe_backend_env(parent: &[(String, String)]) -> BTreeMap<String, String> {
     env_map
 }
 
-fn collect_backends(dir: &Path, trusted_uid: u32) -> Vec<PathBuf> {
-    if !is_safe_backend_dir(dir) {
+fn collect_pinned_backends(dir: &Path, trusted_uid: u32) -> Vec<PinnedBackend> {
+    let Some((_dir_fd, dir_dev, dir_ino)) = pin_safe_backend_dir(dir, trusted_uid) else {
         eprintln!(
             "cups-deviced: refusing unsafe backend directory {}",
             dir.display()
         );
         return Vec::new();
+    };
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    // Verify the directory inode did not swap between pin and read_dir.
+    let Ok(check_meta) = std::fs::symlink_metadata(dir) else {
+        return Vec::new();
+    };
+    if check_meta.dev() != dir_dev || check_meta.ino() != dir_ino {
+        eprintln!(
+            "cups-deviced: backend directory changed during scan: {}",
+            dir.display()
+        );
+        return Vec::new();
     }
-    let mut backends: Vec<PathBuf> = std::fs::read_dir(dir)
-        .map(|rd| {
-            rd.flatten()
-                .map(|e| e.path())
-                .filter(|p| is_safe_backend(p, trusted_uid))
-                .collect()
-        })
-        .unwrap_or_default();
-    backends.sort();
-    backends
+
+    let mut paths: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+    paths.sort();
+    paths
+        .into_iter()
+        .filter_map(|p| open_safe_backend(&p, trusted_uid))
+        .collect()
+}
+
+/// Construct the spawn [`Command`] for a validated backend (`CRYPTO-16`, `BUG-103`).
+///
+/// - When `cups-exec` is available, routes execution through `cups-exec` so the
+///   kernel executes the pinned inode via `execveat(AT_EMPTY_PATH)` and applies
+///   full privilege drop (`initgroups`/`setgroups` + `setresgid` + `setresuid` +
+///   `PR_SET_NO_NEW_PRIVS` + `set_non_dumpable`).
+/// - When `trusted_uid == 0` (root):
+///   * `0700` root-owned backends run via `cups-exec off-backend 0 <gid> 0 ...`
+///     (retaining `uid 0` while dropping GID + supplementary groups via `CRYPTO-15`).
+///   * All non-`0700` backends drop to `unpriv_ids` via `cups-exec off <uid> <gid> 0 ...`.
+///   * Fails closed if `cups-exec` or non-zero `unpriv_ids` are missing (never
+///     executes unprivileged discovery backends as `uid 0`).
+/// - Places every spawned child in its own process group (`process_group(0)`).
+fn build_backend_command(
+    backend: &PinnedBackend,
+    trusted_uid: u32,
+    unpriv_ids: Option<(u32, u32)>,
+    cups_exec: Option<&Path>,
+    safe_env: &BTreeMap<String, String>,
+) -> Result<Command, String> {
+    let backend_str = backend.path.to_string_lossy().into_owned();
+    let mut cmd = if let Some(exec_bin) = cups_exec {
+        let mut c = Command::new(exec_bin);
+        if trusted_uid == 0 {
+            if is_root_only_backend(backend.mode, backend.uid) {
+                let gid_arg = unpriv_ids
+                    .filter(|&(_, g)| g != 0)
+                    .map_or_else(|| "0".to_string(), |(_, g)| g.to_string());
+                c.args([
+                    "off-backend",
+                    "0",
+                    &gid_arg,
+                    "0",
+                    &backend_str,
+                    &backend_str,
+                ]);
+            } else {
+                let Some((u, g)) = unpriv_ids.filter(|&(u, g)| u != 0 && g != 0) else {
+                    return Err(format!(
+                        "refusing to run non-0700 backend {} as root without unprivileged CUPS user/group",
+                        backend.path.display()
+                    ));
+                };
+                c.args([
+                    "off",
+                    &u.to_string(),
+                    &g.to_string(),
+                    "0",
+                    &backend_str,
+                    &backend_str,
+                ]);
+            }
+        } else {
+            c.args(["off", "-", "-", "0", &backend_str, &backend_str]);
+        }
+        c
+    } else if trusted_uid == 0 {
+        return Err(format!(
+            "refusing to run backend {} as root without cups-exec",
+            backend.path.display()
+        ));
+    } else {
+        // Re-verify inode identity against our pinned descriptor right before direct
+        // unprivileged spawn when `cups-exec` is absent (e.g. unit test environments).
+        let Some(recheck) = open_safe_backend(&backend.path, trusted_uid) else {
+            return Err(format!(
+                "backend {} failed re-validation before spawn",
+                backend.path.display()
+            ));
+        };
+        if recheck.dev != backend.dev || recheck.ino != backend.ino {
+            return Err(format!(
+                "backend {} changed inode before spawn",
+                backend.path.display()
+            ));
+        }
+        Command::new(&backend.path)
+    };
+
+    cmd.env_clear()
+        .envs(safe_env)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    cmd.process_group(0);
+    Ok(cmd)
 }
 
 enum Event {
     Line(String),
+    LimitExceeded(usize),
     Eof(usize),
 }
 
@@ -126,9 +374,97 @@ fn sanitize_output_line(line: &str) -> String {
         .to_string()
 }
 
+/// Outcome of reading a single bounded line from a capped backend pipe.
+enum BoundedLine {
+    /// Complete or EOF-terminated line fitting within `MAX_BACKEND_LINE_BYTES`.
+    Line(String),
+    /// Line exceeded `MAX_BACKEND_LINE_BYTES` and was drained/skipped.
+    TooLong,
+    /// Total stream output exceeded `MAX_BACKEND_OUTPUT_BYTES`.
+    TotalCapExceeded,
+    /// Clean EOF (or I/O error).
+    Eof,
+}
+
+/// Read one `\n`-terminated line from `reader` without ever allocating more than
+/// `MAX_BACKEND_LINE_BYTES` bytes in memory, enforcing `MAX_BACKEND_OUTPUT_BYTES`
+/// across the entire stream (`BUG-103`).
+fn read_bounded_line(
+    reader: &mut impl BufRead,
+    total_read: &mut usize,
+    buf: &mut Vec<u8>,
+) -> BoundedLine {
+    buf.clear();
+    let mut line_too_long = false;
+    let mut saw_any = false;
+
+    loop {
+        let avail = match reader.fill_buf() {
+            Ok([]) => {
+                if !saw_any {
+                    return BoundedLine::Eof;
+                }
+                break;
+            }
+            Ok(slice) => slice,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return BoundedLine::Eof,
+        };
+        saw_any = true;
+
+        let (take, hit_nl) = match avail.iter().position(|&b| b == b'\n') {
+            Some(pos) => (pos + 1, true),
+            None => (avail.len(), false),
+        };
+
+        *total_read = total_read.saturating_add(take);
+        if *total_read > MAX_BACKEND_OUTPUT_BYTES {
+            reader.consume(take);
+            return BoundedLine::TotalCapExceeded;
+        }
+
+        if !line_too_long {
+            let payload = if hit_nl {
+                &avail[..take - 1]
+            } else {
+                &avail[..take]
+            };
+            if buf.len().saturating_add(payload.len()) > MAX_BACKEND_LINE_BYTES {
+                line_too_long = true;
+                buf.clear();
+            } else {
+                buf.extend_from_slice(payload);
+            }
+        }
+        reader.consume(take);
+
+        if hit_nl {
+            break;
+        }
+    }
+
+    if line_too_long {
+        BoundedLine::TooLong
+    } else {
+        BoundedLine::Line(String::from_utf8_lossy(buf).into_owned())
+    }
+}
+
+/// Terminate an entire backend process group (`SIGKILL`) and reap the direct child
+/// so forked grandchildren never keep stdout pipes open or leak as orphans (`BUG-103`).
+fn kill_and_reap(child: &mut Child) {
+    #[cfg(unix)]
+    {
+        let _ = sys::kill_process_group(child.id(), sys::SIGKILL);
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 /// Spawn all validated backends concurrently, stream valid discovery lines up
-/// to `limit` before `timeout`, and kill + reap any children still running when
-/// the deadline expires or `limit` is reached.
+/// to `limit` before `timeout`, and kill + reap any children (and their process
+/// groups) still running when the deadline expires, `limit` is reached, or a
+/// backend exceeds its output cap.
 fn run_discovery(
     dir: &Path,
     limit: usize,
@@ -137,58 +473,104 @@ fn run_discovery(
     parent_env: &[(String, String)],
     out: &mut impl Write,
 ) -> usize {
-    let backends = collect_backends(dir, trusted_uid);
+    let cups_exec = resolve_cups_exec(dir, parent_env, trusted_uid);
+    run_discovery_with_exec(
+        dir,
+        limit,
+        timeout,
+        trusted_uid,
+        parent_env,
+        cups_exec.as_deref(),
+        out,
+    )
+}
+
+/// Spawn a bounded stdout reader thread for one backend (`BUG-103`).
+fn spawn_stdout_reader(
+    idx: usize,
+    stdout: Option<std::process::ChildStdout>,
+    tx: mpsc::Sender<Event>,
+) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
+        let mut capped = false;
+        if let Some(pipe) = stdout {
+            // BUG-103: Cap raw pipe bytes BEFORE buffering so a newline-free
+            // flood can never allocate unbounded heap memory.
+            let limited = pipe.take((MAX_BACKEND_OUTPUT_BYTES as u64).saturating_add(1));
+            let mut reader = BufReader::new(limited);
+            let mut total = 0usize;
+            let mut line_buf = Vec::with_capacity(256);
+            loop {
+                match read_bounded_line(&mut reader, &mut total, &mut line_buf) {
+                    BoundedLine::Eof => break,
+                    BoundedLine::TotalCapExceeded => {
+                        capped = true;
+                        break;
+                    }
+                    BoundedLine::TooLong => {}
+                    BoundedLine::Line(line) => {
+                        let clean = sanitize_output_line(&line);
+                        if !clean.is_empty() && tx.send(Event::Line(clean)).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        let ev = if capped {
+            Event::LimitExceeded(idx)
+        } else {
+            Event::Eof(idx)
+        };
+        let _ = tx.send(ev);
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_discovery_with_exec(
+    dir: &Path,
+    limit: usize,
+    timeout: Duration,
+    trusted_uid: u32,
+    parent_env: &[(String, String)],
+    cups_exec: Option<&Path>,
+    out: &mut impl Write,
+) -> usize {
+    let backends = collect_pinned_backends(dir, trusted_uid);
     if backends.is_empty() {
         return 0;
     }
 
     let safe_env = safe_backend_env(parent_env);
+    let unpriv_ids = if trusted_uid == 0 {
+        resolve_unprivileged_ids(parent_env)
+    } else {
+        None
+    };
+
     let (tx, rx) = mpsc::channel::<Event>();
     let mut children: Vec<Option<Child>> = Vec::with_capacity(backends.len());
     let mut readers = Vec::with_capacity(backends.len());
     let mut active = 0usize;
 
     for b in backends {
-        let mut cmd = Command::new(&b);
-        cmd.env_clear()
-            .envs(&safe_env)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+        let mut cmd = match build_backend_command(&b, trusted_uid, unpriv_ids, cups_exec, &safe_env)
+        {
+            Ok(c) => c,
+            Err(msg) => {
+                eprintln!("cups-deviced: {msg}");
+                continue;
+            }
+        };
         match cmd.spawn() {
             Ok(mut child) => {
                 let idx = children.len();
                 let stdout = child.stdout.take();
                 children.push(Some(child));
                 active += 1;
-                let tx_i = tx.clone();
-                let handle = thread::spawn(move || {
-                    if let Some(pipe) = stdout {
-                        let mut reader = BufReader::new(pipe);
-                        let mut total = 0usize;
-                        let mut line = String::new();
-                        loop {
-                            line.clear();
-                            match reader.read_line(&mut line) {
-                                Ok(0) | Err(_) => break,
-                                Ok(n) => {
-                                    total = total.saturating_add(n);
-                                    if total > MAX_BACKEND_OUTPUT_BYTES {
-                                        break;
-                                    }
-                                    let clean = sanitize_output_line(&line);
-                                    if !clean.is_empty() && tx_i.send(Event::Line(clean)).is_err() {
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    let _ = tx_i.send(Event::Eof(idx));
-                });
-                readers.push(handle);
+                readers.push(spawn_stdout_reader(idx, stdout, tx.clone()));
             }
-            Err(e) => eprintln!("cups-deviced: cannot run {}: {e}", b.display()),
+            Err(e) => eprintln!("cups-deviced: cannot run {}: {e}", b.path.display()),
         }
     }
     drop(tx);
@@ -211,6 +593,12 @@ fn run_discovery(
                     emitted += 1;
                 }
             }
+            Ok(Event::LimitExceeded(idx)) => {
+                if let Some(mut c) = children[idx].take() {
+                    kill_and_reap(&mut c);
+                }
+                active -= 1;
+            }
             Ok(Event::Eof(idx)) => {
                 if let Some(mut c) = children[idx].take() {
                     let _ = c.wait();
@@ -221,11 +609,11 @@ fn run_discovery(
         }
     }
 
-    // Kill and reap every child still running so no orphans or zombies remain.
+    // Kill entire process group and reap every child still running so no
+    // grandchildren keep stdout open or leak as orphans (`BUG-103`).
     for slot in &mut children {
         if let Some(mut c) = slot.take() {
-            let _ = c.kill();
-            let _ = c.wait();
+            kill_and_reap(&mut c);
         }
     }
     // Drop receiver before joining so reader threads unblock immediately.
@@ -282,42 +670,137 @@ mod tests {
     }
 
     #[test]
-    fn safe_backend_rejects_symlinks_writable_and_nonexec() {
+    fn safe_backend_rejects_symlinks_writable_setid_and_unsafe_dirs() {
         let dir = env::temp_dir().join(format!("pw-deviced-perm-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         let uid = current_uid();
+        assert_eq!(uid, sys::euid());
+
         let good = dir.join("01-good");
         let group_w = dir.join("02-groupw");
         let world_w = dir.join("03-worldw");
         let noexec = dir.join("04-noexec");
         let link = dir.join("05-symlink");
+        let setuid = dir.join("06-setuid");
+        let setgid = dir.join("07-setgid");
 
         make_exec(&good, "#!/bin/sh\n", 0o755);
         make_exec(&group_w, "#!/bin/sh\n", 0o775);
         make_exec(&world_w, "#!/bin/sh\n", 0o757);
         make_exec(&noexec, "#!/bin/sh\n", 0o644);
         std::os::unix::fs::symlink(&good, &link).unwrap();
+        make_exec(&setuid, "#!/bin/sh\n", 0o4755);
+        make_exec(&setgid, "#!/bin/sh\n", 0o2755);
 
         assert!(is_safe_backend(&good, uid));
         assert!(!is_safe_backend(&group_w, uid));
         assert!(!is_safe_backend(&world_w, uid));
         assert!(!is_safe_backend(&noexec, uid));
         assert!(!is_safe_backend(&link, uid));
+        // CRYPTO-16: Reject setuid/setgid (`0o6000`) binaries.
+        if (std::fs::symlink_metadata(&setuid).unwrap().mode() & 0o4000) != 0 {
+            assert!(!is_safe_backend(&setuid, uid));
+        }
+        if (std::fs::symlink_metadata(&setgid).unwrap().mode() & 0o2000) != 0 {
+            assert!(!is_safe_backend(&setgid, uid));
+        }
         // Wrong owner check (when not root).
         if uid != 0 {
             assert!(!is_safe_backend(&good, uid.wrapping_add(1)));
+            // CRYPTO-16: Directory owned by untrusted uid rejected.
+            assert!(!is_safe_backend_dir(&dir, uid.wrapping_add(1)));
         }
 
-        let found = collect_backends(&dir, uid);
+        let found: Vec<PathBuf> = collect_pinned_backends(&dir, uid)
+            .into_iter()
+            .map(|b| b.path)
+            .collect();
         assert_eq!(found, vec![good]);
 
-        // World-writable directory rejected.
+        // CRYPTO-16: Symlinked backend directory rejected.
+        let dir_link = env::temp_dir().join(format!("pw-deviced-dirlink-{}", std::process::id()));
+        let _ = std::fs::remove_file(&dir_link);
+        std::os::unix::fs::symlink(&dir, &dir_link).unwrap();
+        assert!(!is_safe_backend_dir(&dir_link, uid));
+        let _ = std::fs::remove_file(&dir_link);
+
+        // CRYPTO-16: Group-writable (`0o775`) AND world-writable (`0o777`) directories rejected.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o775)).unwrap();
+        assert!(!is_safe_backend_dir(&dir, uid));
+        assert!(collect_pinned_backends(&dir, uid).is_empty());
+
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
-        assert!(!is_safe_backend_dir(&dir));
-        assert_eq!(collect_backends(&dir, uid), Vec::<PathBuf>::new());
+        assert!(!is_safe_backend_dir(&dir, uid));
+        assert!(collect_pinned_backends(&dir, uid).is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn crypto_16_root_privilege_drop_command_construction() {
+        let dir = env::temp_dir().join(format!("pw-deviced-cmd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let b_path = dir.join("snmp");
+        make_exec(&b_path, "#!/bin/sh\n", 0o755);
+        let exec_fd = sys::open_exec_nofollow(&b_path).unwrap();
+        let safe_env = safe_backend_env(&[]);
+        let fake_exec = Path::new("/usr/lib/cups/daemon/cups-exec");
+
+        // 1. Root + 0755 backend MUST drop to unprivileged (uid, gid) via `cups-exec off`.
+        let pinned_0755 = PinnedBackend {
+            path: b_path.clone(),
+            mode: 0o100_755,
+            uid: 0,
+            dev: exec_fd.dev(),
+            ino: exec_fd.ino(),
+            _exec_fd: exec_fd,
+        };
+        let cmd_unpriv =
+            build_backend_command(&pinned_0755, 0, Some((7, 7)), Some(fake_exec), &safe_env)
+                .expect("0755 via cups-exec");
+        assert_eq!(cmd_unpriv.get_program(), fake_exec);
+        let args: Vec<String> = cmd_unpriv
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(args[0], "off");
+        assert_eq!(args[1], "7");
+        assert_eq!(args[2], "7");
+
+        // 2. Root + 0755 backend without unpriv ids OR without cups-exec FAILS CLOSED.
+        assert!(build_backend_command(&pinned_0755, 0, None, Some(fake_exec), &safe_env).is_err());
+        assert!(build_backend_command(&pinned_0755, 0, Some((7, 7)), None, &safe_env).is_err());
+
+        // 3. Root + 0700 root-owned backend runs via `cups-exec off-backend 0 <gid>`.
+        let exec_fd2 = sys::open_exec_nofollow(&b_path).unwrap();
+        let pinned_0700 = PinnedBackend {
+            path: b_path.clone(),
+            mode: 0o100_700,
+            uid: 0,
+            dev: exec_fd2.dev(),
+            ino: exec_fd2.ino(),
+            _exec_fd: exec_fd2,
+        };
+        let cmd_root =
+            build_backend_command(&pinned_0700, 0, Some((7, 7)), Some(fake_exec), &safe_env)
+                .expect("0700 via cups-exec");
+        let root_args: Vec<String> = cmd_root
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(root_args[0], "off-backend");
+        assert_eq!(root_args[1], "0");
+        assert_eq!(root_args[2], "7");
+
+        assert!(is_root_only_backend(0o100_700, 0));
+        assert!(!is_root_only_backend(0o100_755, 0));
+        assert!(!is_root_only_backend(0o100_700, 1000));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -348,16 +831,51 @@ mod tests {
     }
 
     #[test]
-    fn concurrent_discovery_clears_env_respects_limit_and_kills_timed_out_child() {
+    fn bug_103_bounded_line_caps_memory_and_total_bytes() {
+        // 1. Single line > MAX_BACKEND_LINE_BYTES (8 KiB) followed by a valid line:
+        //    the huge line is skipped without unbounded allocation, and the next line succeeds.
+        let mut payload = vec![b'A'; MAX_BACKEND_LINE_BYTES + 256];
+        payload.push(b'\n');
+        payload.extend_from_slice(b"network ipp://10.0.0.5/ipp \"HP\" \"Ok\"\n");
+        let mut reader = BufReader::new(io::Cursor::new(payload));
+        let mut total = 0usize;
+        let mut buf = Vec::new();
+        assert!(matches!(
+            read_bounded_line(&mut reader, &mut total, &mut buf),
+            BoundedLine::TooLong
+        ));
+        match read_bounded_line(&mut reader, &mut total, &mut buf) {
+            BoundedLine::Line(s) => assert!(s.contains("ipp://10.0.0.5/ipp")),
+            _ => panic!("expected valid line after oversized line"),
+        }
+
+        // 2. Newline-free stream exceeding MAX_BACKEND_OUTPUT_BYTES triggers TotalCapExceeded
+        //    with strictly bounded memory!
+        let huge = vec![b'X'; MAX_BACKEND_OUTPUT_BYTES + 64];
+        let limited = io::Cursor::new(huge).take((MAX_BACKEND_OUTPUT_BYTES as u64) + 1);
+        let mut reader2 = BufReader::new(limited);
+        let mut total2 = 0usize;
+        let mut buf2 = Vec::new();
+        assert!(matches!(
+            read_bounded_line(&mut reader2, &mut total2, &mut buf2),
+            BoundedLine::TotalCapExceeded
+        ));
+        assert!(buf2.len() <= MAX_BACKEND_LINE_BYTES);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn concurrent_discovery_clears_env_respects_limit_and_kills_grandchild_pgrp() {
         let dir = env::temp_dir().join(format!("pw-deviced-run-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        let pid_file = dir.join("sleeper.pid");
+        let pid_file = dir.join("grandchild.pid");
         let fast = dir.join("01-fast");
         let env_check = dir.join("02-envcheck");
-        let slow = dir.join("03-slow");
+        let grandchild_fork = dir.join("03-grandchild");
+        let flood = dir.join("04-flood");
 
         make_exec(
             &fast,
@@ -369,12 +887,21 @@ mod tests {
             "#!/bin/sh\nif [ -z \"$LD_PRELOAD\" ] && [ -z \"$SECRET_LEAK\" ]; then\n  echo 'network socket://10.0.0.2 \"Safe\" \"EnvClean\"'\nfi\n",
             0o755,
         );
+        // BUG-103: Backend forks a background grandchild inheriting stdout!
+        // Without `process_group(0)` + `kill_process_group(..., SIGKILL)`, `h.join()`
+        // would hang for the full 60 seconds waiting for the grandchild's stdout EOF.
         make_exec(
-            &slow,
+            &grandchild_fork,
             &format!(
-                "#!/bin/sh\necho $$ > \"{}\"\nexec sleep 60\n",
+                "#!/bin/sh\nsleep 60 &\necho $! > \"{}\"\nwait\n",
                 pid_file.display()
             ),
+            0o755,
+        );
+        // BUG-103: Backend emits >1 MiB without newlines (must terminate quickly, no OOM).
+        make_exec(
+            &flood,
+            "#!/bin/sh\nhead -c 2097152 /dev/zero | tr '\\0' 'A'\n",
             0o755,
         );
 
@@ -384,18 +911,19 @@ mod tests {
         ];
         let start = Instant::now();
         let mut out = Vec::new();
-        let count = run_discovery(
+        let count = run_discovery_with_exec(
             &dir,
             0,
             Duration::from_millis(600),
             current_uid(),
             &parent_env,
+            None,
             &mut out,
         );
         let elapsed = start.elapsed();
         assert!(
             elapsed < Duration::from_secs(5),
-            "took too long: {elapsed:?}"
+            "took too long (grandchild pipe hang?): {elapsed:?}"
         );
         assert_eq!(count, 2);
 
@@ -404,25 +932,25 @@ mod tests {
         assert!(text.contains("network socket://10.0.0.2"));
         assert!(!text.contains("singleword"));
 
-        // Verify the timed-out sleeper child was actually killed (not orphaned)!
+        // Verify the timed-out grandchild process was actually killed via process group SIGKILL!
         if let Ok(pid_str) = std::fs::read_to_string(&pid_file) {
-            let pid = pid_str.trim();
-            // Give the kernel a few ms to clear /proc/<pid>.
-            thread::sleep(Duration::from_millis(50));
-            assert!(
-                !Path::new(&format!("/proc/{pid}")).exists(),
-                "timed-out child pid {pid} leaked!"
-            );
+            if let Ok(gc_pid) = pid_str.trim().parse::<u32>() {
+                thread::sleep(Duration::from_millis(50));
+                // Signal 0 checks existence: ESRCH confirms the grandchild is dead.
+                let alive = sys::kill_pid(gc_pid, 0).is_ok();
+                assert!(!alive, "timed-out grandchild pid {gc_pid} leaked!");
+            }
         }
 
         // Test limit=1 stops after 1 line and cleans up children.
         let mut out_lim = Vec::new();
-        let c_lim = run_discovery(
+        let c_lim = run_discovery_with_exec(
             &dir,
             1,
             Duration::from_secs(2),
             current_uid(),
             &parent_env,
+            None,
             &mut out_lim,
         );
         assert_eq!(c_lim, 1);

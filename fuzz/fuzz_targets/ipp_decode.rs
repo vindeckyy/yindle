@@ -42,19 +42,20 @@ fuzz_target!(|data: &[u8]| {
             .expect("strict DecodeLimits succeeded but default failed");
         assert_eq!(msg_strict, msg_def);
         assert_eq!(consumed_strict, consumed_def);
-        if let Ok(bytes) = ipp_codec::encode(msg_strict) {
-            if let Ok((_, consumed2)) = ipp_codec::decode_with_limits(&bytes, &strict) {
-                assert!(consumed2 <= bytes.len());
-            }
-        }
+        let bytes =
+            ipp_codec::encode(msg_strict).expect("strict-decoded IPP message must re-encode");
+        let (msg2, consumed2) = ipp_codec::decode_with_limits(&bytes, &strict)
+            .expect("re-encoded IPP message must re-decode under strict limits");
+        assert_eq!(consumed2, bytes.len());
+        assert_eq!(&msg2, msg_strict);
     }
 
     if let Ok((msg, consumed)) = default_res {
         assert!(consumed <= data.len());
-        if let Ok(bytes) = ipp_codec::encode(&msg) {
-            if let Ok((_, consumed2)) = ipp_codec::decode(&bytes) {
-                assert!(consumed2 <= bytes.len());
-            }
-        }
+        let bytes = ipp_codec::encode(&msg).expect("default-decoded IPP message must re-encode");
+        let (msg2, consumed2) = ipp_codec::decode(&bytes)
+            .expect("re-encoded IPP message must re-decode under default limits");
+        assert_eq!(consumed2, bytes.len());
+        assert_eq!(msg2, msg);
     }
 });

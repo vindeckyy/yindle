@@ -24,6 +24,14 @@ use std::path::{Component, Path, PathBuf};
 const MAX_SCAN_DEPTH: usize = 16;
 const MAX_INCLUDE_DEPTH: usize = 16;
 const MAX_PPD_BYTES: usize = 16 * 1024 * 1024; // 16 MiB
+/// Cumulative expanded `.drv` byte cap across all `#include`s (`BUG-42`).
+const MAX_DRV_EXPANDED_BYTES: usize = 4 * 1024 * 1024; // 4 MiB
+/// Cumulative expanded `.drv` line cap across all `#include`s (`BUG-42`).
+const MAX_DRV_EXPANDED_LINES: usize = 65_536;
+/// Cumulative `#include` invocation cap across a `.drv` traversal (`BUG-42`).
+const MAX_DRV_INCLUDES: usize = 1024;
+const GENERIC_DRV_NAME: &str = "drv:///sample.drv/generic.ppd";
+const GENERIC_LSB_NAME: &str = "lsb/usr/cupsfilters/Generic-IPP-Everywhere-Printer.ppd";
 
 /// One driver/PPD database entry for `list` output.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,7 +48,7 @@ struct Ppd {
 }
 
 /// A parsed `.drv` model block.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct DrvModel {
     model_name: String,
     pc_file_name: String,
@@ -125,7 +133,21 @@ fn safe_resolve_under(root: &Path, rel: &str) -> Option<PathBuf> {
 }
 
 fn read_file_bounded(path: &Path, limit: usize) -> Option<Vec<u8>> {
+    // BUG-104: Open via `sys::open_no_symlinks` with `O_NONBLOCK | O_NOCTTY`
+    // and verify `is_file()` atomically after open to eliminate symlink/FIFO TOCTOU.
+    #[cfg(unix)]
+    let f = {
+        let f =
+            sys::open_no_symlinks(path, libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOCTTY).ok()?;
+        if !f.metadata().ok()?.is_file() {
+            return None;
+        }
+        sys::clear_nonblock(&f).ok()?;
+        f
+    };
+    #[cfg(not(unix))]
     let f = std::fs::File::open(path).ok()?;
+
     let mut out = Vec::new();
     let mut limited = f.take((limit as u64).saturating_add(1));
     limited.read_to_end(&mut out).ok()?;
@@ -312,6 +334,7 @@ fn inflate_huffman_block(
     lit_tree: &HuffmanTree,
     dist_tree: &HuffmanTree,
     out: &mut Vec<u8>,
+    member_start: usize,
     max_out: usize,
 ) -> Result<(), &'static str> {
     const LEN_BASE: [usize; 29] = [
@@ -353,7 +376,7 @@ fn inflate_huffman_block(
                 }
                 let extra_d = usize::try_from(br.read_bits(DIST_EXTRA[dsym])?).unwrap_or(0);
                 let dist = DIST_BASE[dsym] + extra_d;
-                if dist == 0 || dist > out.len() {
+                if dist == 0 || dist > out.len().saturating_sub(member_start) {
                     return Err("invalid back-reference distance");
                 }
                 if out.len().saturating_add(length) > max_out {
@@ -383,96 +406,108 @@ fn crc32_ieee(data: &[u8]) -> u32 {
     !crc
 }
 
-/// Decompress an RFC 1952 `.gz` payload with a strict output cap and CRC32 check.
+/// Decompress one or more concatenated RFC 1952 `.gz` members with a strict
+/// cumulative output cap and per-member CRC32/ISIZE verification (`BUG-104`).
 fn gunzip_bounded(input: &[u8], max_out: usize) -> Result<Vec<u8>, &'static str> {
-    if input.len() < 18 || input[0] != 0x1f || input[1] != 0x8b || input[2] != 8 {
+    if input.is_empty() {
         return Err("invalid gzip header");
     }
-    let flg = input[3];
-    let mut pos = 10usize;
-    if flg & 0x04 != 0 {
-        // FEXTRA
-        if pos + 2 > input.len() {
-            return Err("truncated gzip FEXTRA");
-        }
-        let xlen = usize::from(u16::from_le_bytes([input[pos], input[pos + 1]]));
-        pos = pos.checked_add(2 + xlen).ok_or("gzip FEXTRA overflow")?;
-    }
-    if flg & 0x08 != 0 {
-        // FNAME (NUL-terminated)
-        let nul = input
-            .get(pos..)
-            .ok_or("truncated FNAME")?
-            .iter()
-            .position(|&b| b == 0)
-            .ok_or("unterminated FNAME")?;
-        pos += nul + 1;
-    }
-    if flg & 0x10 != 0 {
-        // FCOMMENT (NUL-terminated)
-        let nul = input
-            .get(pos..)
-            .ok_or("truncated FCOMMENT")?
-            .iter()
-            .position(|&b| b == 0)
-            .ok_or("unterminated FCOMMENT")?;
-        pos += nul + 1;
-    }
-    if flg & 0x02 != 0 {
-        // FHCRC
-        pos += 2;
-    }
-    if pos >= input.len() {
-        return Err("truncated gzip stream");
-    }
-
-    let mut br = BitReader::new(&input[pos..]);
     let mut out = Vec::new();
-    loop {
-        let bfinal = br.read_bits(1)?;
-        let btype = br.read_bits(2)?;
-        match btype {
-            0 => {
-                br.align_byte();
-                let len = br.read_u16_le_aligned()?;
-                let nlen = br.read_u16_le_aligned()?;
-                if len != !nlen {
-                    return Err("corrupt stored DEFLATE block");
-                }
-                let count = usize::from(len);
-                if out.len().saturating_add(count) > max_out {
-                    return Err("decompressed output exceeds limit");
-                }
-                for _ in 0..count {
-                    out.push(br.read_u8_aligned()?);
-                }
-            }
-            1 => {
-                let (lt, dt) = fixed_trees()?;
-                inflate_huffman_block(&mut br, &lt, &dt, &mut out, max_out)?;
-            }
-            2 => {
-                let (lt, dt) = read_dynamic_trees(&mut br)?;
-                inflate_huffman_block(&mut br, &lt, &dt, &mut out, max_out)?;
-            }
-            _ => return Err("invalid DEFLATE block type"),
+    let mut rest = input;
+
+    while !rest.is_empty() {
+        if rest.len() < 18 || rest[0] != 0x1f || rest[1] != 0x8b || rest[2] != 8 {
+            return Err("invalid gzip header");
         }
-        if bfinal != 0 {
-            break;
+        let flg = rest[3];
+        let mut pos = 10usize;
+        if flg & 0x04 != 0 {
+            // FEXTRA
+            if pos + 2 > rest.len() {
+                return Err("truncated gzip FEXTRA");
+            }
+            let xlen = usize::from(u16::from_le_bytes([rest[pos], rest[pos + 1]]));
+            pos = pos.checked_add(2 + xlen).ok_or("gzip FEXTRA overflow")?;
         }
+        if flg & 0x08 != 0 {
+            // FNAME (NUL-terminated)
+            let nul = rest
+                .get(pos..)
+                .ok_or("truncated FNAME")?
+                .iter()
+                .position(|&b| b == 0)
+                .ok_or("unterminated FNAME")?;
+            pos += nul + 1;
+        }
+        if flg & 0x10 != 0 {
+            // FCOMMENT (NUL-terminated)
+            let nul = rest
+                .get(pos..)
+                .ok_or("truncated FCOMMENT")?
+                .iter()
+                .position(|&b| b == 0)
+                .ok_or("unterminated FCOMMENT")?;
+            pos += nul + 1;
+        }
+        if flg & 0x02 != 0 {
+            // FHCRC
+            pos += 2;
+        }
+        if pos >= rest.len() {
+            return Err("truncated gzip stream");
+        }
+
+        let member_start = out.len();
+        let mut br = BitReader::new(&rest[pos..]);
+        loop {
+            let bfinal = br.read_bits(1)?;
+            let btype = br.read_bits(2)?;
+            match btype {
+                0 => {
+                    br.align_byte();
+                    let len = br.read_u16_le_aligned()?;
+                    let nlen = br.read_u16_le_aligned()?;
+                    if len != !nlen {
+                        return Err("corrupt stored DEFLATE block");
+                    }
+                    let count = usize::from(len);
+                    if out.len().saturating_add(count) > max_out {
+                        return Err("decompressed output exceeds limit");
+                    }
+                    for _ in 0..count {
+                        out.push(br.read_u8_aligned()?);
+                    }
+                }
+                1 => {
+                    let (lt, dt) = fixed_trees()?;
+                    inflate_huffman_block(&mut br, &lt, &dt, &mut out, member_start, max_out)?;
+                }
+                2 => {
+                    let (lt, dt) = read_dynamic_trees(&mut br)?;
+                    inflate_huffman_block(&mut br, &lt, &dt, &mut out, member_start, max_out)?;
+                }
+                _ => return Err("invalid DEFLATE block type"),
+            }
+            if bfinal != 0 {
+                break;
+            }
+        }
+
+        br.align_byte();
+        let trailer = br.remaining_aligned_bytes();
+        if trailer.len() < 8 {
+            return Err("truncated gzip trailer");
+        }
+        let want_crc = u32::from_le_bytes([trailer[0], trailer[1], trailer[2], trailer[3]]);
+        let want_size = u32::from_le_bytes([trailer[4], trailer[5], trailer[6], trailer[7]]);
+        let member_bytes = &out[member_start..];
+        let actual_size = u32::try_from(member_bytes.len() & 0xffff_ffff).unwrap_or(0);
+        if crc32_ieee(member_bytes) != want_crc || actual_size != want_size {
+            return Err("gzip CRC/size mismatch");
+        }
+        rest = &trailer[8..];
     }
 
-    br.align_byte();
-    let trailer = br.remaining_aligned_bytes();
-    if trailer.len() < 8 {
-        return Err("truncated gzip trailer");
-    }
-    let want_crc = u32::from_le_bytes([trailer[0], trailer[1], trailer[2], trailer[3]]);
-    let want_size = u32::from_le_bytes([trailer[4], trailer[5], trailer[6], trailer[7]]);
-    let actual_size = u32::try_from(out.len() & 0xffff_ffff).unwrap_or(0);
-    if crc32_ieee(&out) != want_crc || actual_size != want_size {
-        return Err("gzip CRC/size mismatch");
-    }
     Ok(out)
 }
 
@@ -616,15 +651,36 @@ fn parse_include_directive(line: &str) -> Option<&str> {
     None
 }
 
-/// Load a `.drv` file expanding bounded, root-contained `#include` directives.
+/// Cumulative expansion budget stopping exponential `#include` DAG bombs (`BUG-42`).
+struct DrvExpandBudget {
+    remaining_bytes: usize,
+    remaining_lines: usize,
+    remaining_includes: usize,
+    exceeded: bool,
+}
+
+impl Default for DrvExpandBudget {
+    fn default() -> Self {
+        Self {
+            remaining_bytes: MAX_DRV_EXPANDED_BYTES,
+            remaining_lines: MAX_DRV_EXPANDED_LINES,
+            remaining_includes: MAX_DRV_INCLUDES,
+            exceeded: false,
+        }
+    }
+}
+
+/// Load a `.drv` file expanding bounded, root-contained `#include` directives
+/// with cumulative byte, line, and include-invocation caps (`BUG-42`).
 fn load_drv_expanded(
     path: &Path,
     drv_root: &Path,
     depth: usize,
     active_includes: &mut HashSet<PathBuf>,
+    budget: &mut DrvExpandBudget,
     out_lines: &mut Vec<String>,
 ) {
-    if depth > MAX_INCLUDE_DEPTH {
+    if budget.exceeded || depth > MAX_INCLUDE_DEPTH {
         return;
     }
     let Ok(canon) = std::fs::canonicalize(path) else {
@@ -638,8 +694,16 @@ fn load_drv_expanded(
         let cur_dir = canon.parent().unwrap_or(drv_root);
         let canon_root = std::fs::canonicalize(drv_root).unwrap_or_else(|_| drv_root.to_path_buf());
         for raw in text.lines() {
+            if budget.exceeded {
+                break;
+            }
             let trimmed = raw.trim();
             if let Some(inc) = parse_include_directive(trimmed) {
+                if budget.remaining_includes == 0 {
+                    budget.exceeded = true;
+                    break;
+                }
+                budget.remaining_includes -= 1;
                 // Resolve relative to current subdir (within drv_root), else drv_root.
                 let sub_rel = cur_dir
                     .strip_prefix(&canon_root)
@@ -656,10 +720,18 @@ fn load_drv_expanded(
                         &canon_root,
                         depth + 1,
                         active_includes,
+                        budget,
                         out_lines,
                     );
                 }
             } else {
+                let line_bytes = raw.len().saturating_add(1);
+                if budget.remaining_lines == 0 || line_bytes > budget.remaining_bytes {
+                    budget.exceeded = true;
+                    break;
+                }
+                budget.remaining_lines -= 1;
+                budget.remaining_bytes -= line_bytes;
                 out_lines.push(raw.to_string());
             }
         }
@@ -667,13 +739,276 @@ fn load_drv_expanded(
     active_includes.remove(&canon);
 }
 
-/// Parse a `.drv` file (with `#include` support) into its model blocks.
-#[allow(clippy::too_many_lines)]
+/// Tokenize a `.drv` directive argument list into quoted (`"..."`) and bare
+/// whitespace-delimited tokens (supporting both `Attribute 1284DeviceID "" "..."`
+/// and `Attribute "1284DeviceID" "" "..."`, `BUG-104`).
+fn parse_drv_tokens(rest: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut chars = rest.chars().peekable();
+    while let Some(&c) = chars.peek() {
+        if c.is_whitespace() {
+            chars.next();
+            continue;
+        }
+        if c == '"' {
+            chars.next();
+            let mut val = String::new();
+            while let Some(ch) = chars.next() {
+                if ch == '\\' {
+                    if let Some(esc) = chars.next() {
+                        val.push(esc);
+                    }
+                } else if ch == '"' {
+                    break;
+                } else {
+                    val.push(ch);
+                }
+            }
+            tokens.push(val);
+        } else {
+            let mut val = String::new();
+            while let Some(&ch) = chars.peek() {
+                if ch.is_whitespace() || ch == '"' {
+                    break;
+                }
+                val.push(ch);
+                chars.next();
+            }
+            tokens.push(val);
+        }
+    }
+    tokens
+}
+
+/// Parse a `Duplex <mode>` value: `none`/`false`/`0`/`off` disables duplex,
+/// while `normal`/`rotated`/`flip`/`true`/`1` enables it (`BUG-104`).
+fn parse_drv_duplex(rest: &str) -> bool {
+    let tok = arg1(rest);
+    if tok.is_empty() {
+        return true;
+    }
+    !matches!(
+        tok.to_ascii_lowercase().as_str(),
+        "none" | "false" | "0" | "off"
+    )
+}
+
+/// Split a single `.drv` line into `(statements, open_braces, close_braces)`
+/// ignoring braces inside quoted strings or `//` comments.
+enum DrvItem {
+    OpenBrace,
+    CloseBrace,
+    Directive(String),
+}
+
+fn split_drv_line(line: &str) -> Vec<DrvItem> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_quote = false;
+    let mut escape = false;
+    let mut chars = line.chars().peekable();
+
+    let flush = |buf: &mut String, out: &mut Vec<DrvItem>| {
+        let trimmed = buf.trim();
+        if !trimmed.is_empty() {
+            out.push(DrvItem::Directive(trimmed.to_string()));
+        }
+        buf.clear();
+    };
+
+    while let Some(c) = chars.next() {
+        if in_quote {
+            cur.push(c);
+            if escape {
+                escape = false;
+            } else if c == '\\' {
+                escape = true;
+            } else if c == '"' {
+                in_quote = false;
+            }
+            continue;
+        }
+        if c == '/' && chars.peek() == Some(&'/') {
+            break;
+        }
+        match c {
+            '"' => {
+                in_quote = true;
+                cur.push(c);
+            }
+            '{' => {
+                flush(&mut cur, &mut out);
+                out.push(DrvItem::OpenBrace);
+            }
+            '}' => {
+                flush(&mut cur, &mut out);
+                out.push(DrvItem::CloseBrace);
+            }
+            _ => cur.push(c),
+        }
+    }
+    flush(&mut cur, &mut out);
+    out
+}
+
+#[derive(Clone, Default)]
+struct DrvScope {
+    model: DrvModel,
+    has_model_name: bool,
+    has_pc_file_name: bool,
+    had_child_scope: bool,
+}
+
+impl DrvScope {
+    fn child_from(&self) -> Self {
+        let mut model = self.model.clone();
+        model.model_name.clear();
+        model.pc_file_name.clear();
+        Self {
+            model,
+            has_model_name: false,
+            has_pc_file_name: false,
+            had_child_scope: false,
+        }
+    }
+}
+
+fn active_drv_model<'a>(
+    scopes: &'a mut [DrvScope],
+    flat_cur: &'a mut Option<DrvModel>,
+) -> &'a mut DrvModel {
+    if scopes.len() > 1 {
+        &mut scopes.last_mut().expect("non-empty scopes").model
+    } else if let Some(m) = flat_cur.as_mut() {
+        m
+    } else {
+        &mut scopes[0].model
+    }
+}
+
+fn apply_drv_directive(
+    line: &str,
+    scopes: &mut [DrvScope],
+    flat_cur: &mut Option<DrvModel>,
+    pending_pc: &mut Option<String>,
+    models: &mut Vec<DrvModel>,
+) {
+    let (kw, rest) = line
+        .split_once(|c: char| c.is_whitespace())
+        .map_or((line, ""), |(k, r)| (k, r.trim()));
+    let kw = kw.trim_start_matches('*');
+    let in_brace = scopes.len() > 1;
+
+    match kw {
+        "Manufacturer" => active_drv_model(scopes, flat_cur).manufacturer = arg1(rest),
+        "Version" => active_drv_model(scopes, flat_cur).version = arg1(rest),
+        "Attribute" => {
+            // BUG-104: Support both quoted and unquoted attribute names:
+            // `Attribute 1284DeviceID "" "MFG:...;"` and `Attribute "1284DeviceID" "" "MFG:...;"`.
+            let toks = parse_drv_tokens(rest);
+            if toks.len() >= 3 && toks[0].eq_ignore_ascii_case("1284DeviceID") {
+                active_drv_model(scopes, flat_cur)
+                    .device_id
+                    .clone_from(&toks[2]);
+            }
+        }
+        "ModelName" => {
+            let name = arg1(rest);
+            if in_brace {
+                let top_idx = scopes.len() - 1;
+                if scopes[top_idx].has_model_name {
+                    let prev = scopes[top_idx].model.clone();
+                    if !prev.model_name.is_empty() || !prev.pc_file_name.is_empty() {
+                        models.push(prev);
+                    }
+                    let parent_idx = top_idx - 1;
+                    scopes[top_idx] = scopes[parent_idx].child_from();
+                }
+                scopes[top_idx].model.model_name = name;
+                scopes[top_idx].has_model_name = true;
+                if let Some(pc) = pending_pc.take() {
+                    if scopes[top_idx].model.pc_file_name.is_empty() {
+                        scopes[top_idx].model.pc_file_name = pc;
+                        scopes[top_idx].has_pc_file_name = true;
+                    }
+                }
+            } else {
+                if let Some(prev) = flat_cur.take() {
+                    models.push(prev);
+                }
+                let mut m = scopes[0].model.clone();
+                m.model_name = name;
+                if let Some(pc) = pending_pc.take() {
+                    m.pc_file_name = pc;
+                }
+                *flat_cur = Some(m);
+            }
+        }
+        "PCFileName" => {
+            let pc = arg1(rest);
+            if in_brace {
+                let top = scopes.last_mut().expect("non-empty scopes");
+                if top.has_pc_file_name && top.has_model_name {
+                    *pending_pc = Some(pc);
+                } else {
+                    top.model.pc_file_name = pc;
+                    top.has_pc_file_name = true;
+                }
+            } else if let Some(m) = flat_cur.as_mut() {
+                if m.pc_file_name.is_empty() {
+                    m.pc_file_name = pc;
+                } else {
+                    // BUG-104: `PCFileName` before the next `ModelName` must NOT
+                    // overwrite the previous model's `pc_file_name`.
+                    *pending_pc = Some(pc);
+                }
+            } else {
+                // BUG-104: `PCFileName` before the first `ModelName` is buffered.
+                *pending_pc = Some(pc);
+            }
+        }
+        "MediaSize" => {
+            let v = line.split_whitespace().nth(1).unwrap_or("").to_string();
+            if !v.is_empty() {
+                active_drv_model(scopes, flat_cur).media_sizes.push(v);
+            }
+        }
+        "Resolution" => active_drv_model(scopes, flat_cur)
+            .resolutions
+            .push(line.to_string()),
+        "ColorModel" => active_drv_model(scopes, flat_cur)
+            .color_models
+            .push(line.to_string()),
+        "Filter" => active_drv_model(scopes, flat_cur)
+            .filters
+            .push(rest.to_string()),
+        "HWMargins" => {
+            let nums: Vec<f64> = rest
+                .split_whitespace()
+                .filter_map(|t| t.parse::<f64>().ok())
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .collect();
+            if nums.len() >= 4 {
+                active_drv_model(scopes, flat_cur).hw_margins =
+                    Some([nums[0], nums[1], nums[2], nums[3]]);
+            }
+        }
+        "Duplex" => {
+            // BUG-104: Respect `Duplex none`/`false`/`0` and scope to current block/model.
+            active_drv_model(scopes, flat_cur).duplex = parse_drv_duplex(rest);
+        }
+        _ => {}
+    }
+}
+
+/// Parse a `.drv` file (with bounded `#include` expansion and `{ ... }` scoping)
+/// into its model blocks (`BUG-42`, `BUG-104`).
 fn parse_drv(path: &Path, drv_root: &Path) -> Vec<DrvModel> {
     let mut lines = Vec::new();
     let mut active = HashSet::new();
-    load_drv_expanded(path, drv_root, 0, &mut active, &mut lines);
-    if lines.is_empty() {
+    let mut budget = DrvExpandBudget::default();
+    load_drv_expanded(path, drv_root, 0, &mut active, &mut budget, &mut lines);
+    if budget.exceeded || lines.is_empty() {
         return Vec::new();
     }
     let canon_root = std::fs::canonicalize(drv_root).unwrap_or_else(|_| drv_root.to_path_buf());
@@ -684,132 +1019,57 @@ fn parse_drv(path: &Path, drv_root: &Path) -> Vec<DrvModel> {
         .to_string_lossy()
         .replace('\\', "/");
 
-    let mut shared = DrvModel {
-        drv_rel: rel,
-        ..Default::default()
-    };
+    let mut root_scope = DrvScope::default();
+    root_scope.model.drv_rel = rel;
+    let mut scopes = vec![root_scope];
     let mut models: Vec<DrvModel> = Vec::new();
-    let mut cur: Option<DrvModel> = None;
-    let mut pending_media: Vec<String> = Vec::new();
-    let mut pending_res: Vec<String> = Vec::new();
-    let mut pending_color: Vec<String> = Vec::new();
-    let mut pending_filters: Vec<String> = Vec::new();
-    let mut pending_duplex = false;
+    let mut flat_cur: Option<DrvModel> = None;
+    let mut pending_pc: Option<String> = None;
 
     for raw in &lines {
-        let line = raw.trim();
-        if line.is_empty() || line.starts_with("//") || line.starts_with('#') {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with("//") || trimmed.starts_with('#') {
             continue;
         }
-        let (kw, rest) = line
-            .split_once(|c: char| c.is_whitespace())
-            .map_or((line, ""), |(k, r)| (k, r.trim()));
-        match kw.trim_start_matches('*') {
-            "Manufacturer" => shared.manufacturer = arg1(rest),
-            "Version" => shared.version = arg1(rest),
-            "Attribute" => {
-                // `Attribute "1284DeviceID" "" "MFG:...;"`
-                let quoted: Vec<&str> = rest.split('"').collect();
-                if quoted.len() >= 6 && quoted[1].eq_ignore_ascii_case("1284DeviceID") {
-                    let val = quoted[5].to_string();
-                    if let Some(m) = cur.as_mut() {
-                        m.device_id = val;
-                    } else {
-                        shared.device_id = val;
+        for item in split_drv_line(trimmed) {
+            match item {
+                DrvItem::OpenBrace => {
+                    if let Some(prev) = flat_cur.take() {
+                        models.push(prev);
+                    }
+                    if let Some(parent) = scopes.last_mut() {
+                        parent.had_child_scope = true;
+                        let child = parent.child_from();
+                        scopes.push(child);
                     }
                 }
-            }
-            "ModelName" => {
-                if let Some(mut m) = cur.take() {
-                    m.media_sizes.append(&mut pending_media);
-                    m.resolutions.append(&mut pending_res);
-                    m.color_models.append(&mut pending_color);
-                    m.filters.append(&mut pending_filters);
-                    m.duplex = pending_duplex;
-                    models.push(m);
-                }
-                let mut m = shared.clone_shallow();
-                m.model_name = arg1(rest);
-                cur = Some(m);
-                pending_media.clone_from(&shared.media_sizes);
-                pending_res.clone_from(&shared.resolutions);
-                pending_color.clone_from(&shared.color_models);
-                pending_filters.clone_from(&shared.filters);
-                pending_duplex = shared.duplex;
-            }
-            "PCFileName" => {
-                if let Some(m) = cur.as_mut() {
-                    m.pc_file_name = arg1(rest);
-                }
-            }
-            "MediaSize" => {
-                let v = line.split_whitespace().nth(1).unwrap_or("").to_string();
-                if cur.is_none() {
-                    shared.media_sizes.push(v.clone());
-                }
-                pending_media.push(v);
-            }
-            "Resolution" => {
-                if cur.is_none() {
-                    shared.resolutions.push(line.to_string());
-                }
-                pending_res.push(line.to_string());
-            }
-            "ColorModel" => {
-                if cur.is_none() {
-                    shared.color_models.push(line.to_string());
-                }
-                pending_color.push(line.to_string());
-            }
-            "Filter" => {
-                if cur.is_none() {
-                    shared.filters.push(rest.to_string());
-                }
-                pending_filters.push(rest.to_string());
-            }
-            "HWMargins" => {
-                let nums: Vec<f64> = rest
-                    .split_whitespace()
-                    .filter_map(|t| t.parse().ok())
-                    .collect();
-                if nums.len() >= 4 {
-                    let m = [nums[0], nums[1], nums[2], nums[3]];
-                    if let Some(cm) = cur.as_mut() {
-                        cm.hw_margins = Some(m);
-                    } else {
-                        shared.hw_margins = Some(m);
+                DrvItem::CloseBrace => {
+                    if scopes.len() > 1 {
+                        if let Some(scope) = scopes.pop() {
+                            if (scope.has_model_name || scope.has_pc_file_name)
+                                && !scope.had_child_scope
+                            {
+                                models.push(scope.model);
+                            }
+                        }
                     }
                 }
+                DrvItem::Directive(dir) => {
+                    apply_drv_directive(
+                        &dir,
+                        &mut scopes,
+                        &mut flat_cur,
+                        &mut pending_pc,
+                        &mut models,
+                    );
+                }
             }
-            "Duplex" => {
-                shared.duplex = true;
-                pending_duplex = true;
-            }
-            _ => {}
         }
     }
-    if let Some(mut m) = cur.take() {
-        m.media_sizes.append(&mut pending_media);
-        m.resolutions.append(&mut pending_res);
-        m.color_models.append(&mut pending_color);
-        m.filters.append(&mut pending_filters);
-        m.duplex = pending_duplex;
+    if let Some(m) = flat_cur.take() {
         models.push(m);
     }
     models
-}
-
-impl DrvModel {
-    fn clone_shallow(&self) -> Self {
-        Self {
-            manufacturer: self.manufacturer.clone(),
-            device_id: self.device_id.clone(),
-            version: self.version.clone(),
-            drv_rel: self.drv_rel.clone(),
-            hw_margins: self.hw_margins,
-            ..Default::default()
-        }
-    }
 }
 
 /// Scan `cur` recursively under `root` for `.drv` files with symlink-loop,
@@ -848,7 +1108,10 @@ fn scan_drv_dir(
         }
         if canon_p.is_dir() {
             scan_drv_dir(&canon_root, &canon_p, depth + 1, visited, out);
-        } else if canon_p.is_file() && canon_p.extension().is_some_and(|x| x == "drv") {
+        } else if canon_p.is_file()
+            && canon_p.extension().is_some_and(|x| x == "drv")
+            && visited.insert(canon_p.clone())
+        {
             for m in parse_drv(&canon_p, &canon_root) {
                 if m.pc_file_name.is_empty() {
                     continue;
@@ -917,6 +1180,10 @@ fn scan_ppd_dir(
         if canon_p.is_dir() {
             scan_ppd_dir(&canon_root, &canon_p, depth + 1, visited, out);
         } else if canon_p.is_file() {
+            // BUG-104: Deduplicate intra-root symlinked PPDs by canonical path.
+            if !visited.insert(canon_p.clone()) {
+                continue;
+            }
             let fname = canon_p.file_name().and_then(|s| s.to_str()).unwrap_or("");
             let is_ppd = Path::new(fname)
                 .extension()
@@ -1033,7 +1300,9 @@ fn media_size_points(name: &str) -> Option<(f64, f64)> {
     if let Some(rest) = name.strip_prefix('w') {
         if let Some((w, h)) = rest.split_once('h') {
             if let (Ok(w), Ok(h)) = (w.parse::<f64>(), h.parse::<f64>()) {
-                return Some((w, h));
+                if w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0 {
+                    return Some((w, h));
+                }
             }
         }
     }
@@ -1211,6 +1480,40 @@ fn driverless_ppd() -> &'static str {
      *CloseUI: *Duplex\n"
 }
 
+fn generic_fallback_ppd() -> &'static str {
+    "*PPD-Adobe: \"4.3\"\n\
+     *FormatVersion: \"4.3\"\n\
+     *FileVersion: \"1.0\"\n\
+     *LanguageVersion: English\n\
+     *LanguageEncoding: ISOLatin1\n\
+     *PCFileName: \"generic.ppd\"\n\
+     *Manufacturer: \"Generic\"\n\
+     *Product: \"(Generic IPP Everywhere Printer)\"\n\
+     *ModelName: \"Generic IPP Everywhere Printer\"\n\
+     *NickName: \"Generic IPP Everywhere Printer\"\n\
+     *ShortNickName: \"Generic IPP Everywhere Printer\"\n\
+     *DefaultColorSpace: Gray\n\
+     *ColorDevice: True\n\
+     *cupsFilter2: \"application/vnd.cups-pdf application/pdf 0 -\"\n\
+     *cupsFilter2: \"image/jpeg image/jpeg 0 -\"\n\
+     *cupsFilter2: \"image/pwg-raster image/pwg-raster 0 -\"\n\
+     *cupsFilter2: \"image/urf image/urf 0 -\"\n\
+     *OpenUI *PageSize/Media Size: PickOne\n\
+     *OrderDependency: 10 AnySetup *PageSize\n\
+     *DefaultPageSize: Letter\n\
+     *PageSize Letter/US Letter: \"<</PageSize[612 792]>>setpagedevice\"\n\
+     *PageSize Legal/US Legal: \"<</PageSize[612 1008]>>setpagedevice\"\n\
+     *PageSize A4/A4: \"<</PageSize[595 842]>>setpagedevice\"\n\
+     *CloseUI: *PageSize\n\
+     *OpenUI *Duplex/2-Sided Printing: PickOne\n\
+     *OrderDependency: 20 AnySetup *Duplex\n\
+     *DefaultDuplex: None\n\
+     *Duplex None/Off: \"<</Duplex false>>setpagedevice\"\n\
+     *Duplex DuplexNoTumble/Long-Edge (Portrait): \"<</Duplex true/Tumble false>>setpagedevice\"\n\
+     *Duplex DuplexTumble/Short-Edge (Landscape): \"<</Duplex true/Tumble true>>setpagedevice\"\n\
+     *CloseUI: *Duplex\n"
+}
+
 // ---------- `list` filter parsing & matching ----------
 
 const KNOWN_FILTERS: &[&str] = &[
@@ -1250,6 +1553,10 @@ fn pct_decode(s: &str) -> String {
 
 /// Parse `list` filter options (handles both percent-encoded tokens and
 /// space-separated `key=multi word value` options passed by `cupsd`).
+///
+/// Terminates any active `cur_key` whenever an unknown `key=val` token is
+/// encountered so extra IPP query options never corrupt the preceding filter
+/// value (`BUG-104`).
 fn parse_list_filters(opts: &str) -> HashMap<String, String> {
     let mut map = HashMap::new();
     let mut cur_key: Option<String> = None;
@@ -1257,15 +1564,16 @@ fn parse_list_filters(opts: &str) -> HashMap<String, String> {
 
     for tok in opts.split_whitespace() {
         if let Some((k, v)) = tok.split_once('=') {
+            if let Some(prev_k) = cur_key.take() {
+                map.insert(prev_k, pct_decode(cur_val.trim()));
+            }
+            cur_val.clear();
             let k_lower = k.to_ascii_lowercase();
             if KNOWN_FILTERS.contains(&k_lower.as_str()) {
-                if let Some(prev_k) = cur_key.take() {
-                    map.insert(prev_k, pct_decode(cur_val.trim()));
-                }
                 cur_key = Some(k_lower);
                 cur_val = v.to_string();
-                continue;
             }
+            continue;
         }
         if cur_key.is_some() {
             if !cur_val.is_empty() {
@@ -1392,6 +1700,16 @@ fn run_cli(
     ppd_env: Option<&str>,
     out: &mut impl Write,
 ) -> i32 {
+    run_cli_with_err(args, drv_env, ppd_env, out, &mut io::stderr())
+}
+
+fn run_cli_with_err(
+    args: &[String],
+    drv_env: Option<&str>,
+    ppd_env: Option<&str>,
+    out: &mut impl Write,
+    err_out: &mut impl Write,
+) -> i32 {
     let mode = args.get(1).map_or("", String::as_str);
     let drv_dirs = drv_roots_from(drv_env, ppd_env);
     let ppd_dirs: Vec<PathBuf> = ppd_env
@@ -1424,6 +1742,7 @@ fn run_cli(
         }
         "cat" => {
             let name = args.get(2).map_or("", String::as_str);
+            let safe_name = sanitize_record_field(name);
             match name {
                 "everywhere" => {
                     let _ = out.write_all(driverless_ppd().as_bytes());
@@ -1433,8 +1752,12 @@ fn run_cli(
                     if let Some(p) = drv_ppd_in(name, &drv_dirs) {
                         let _ = out.write_all(p.as_bytes());
                         0
+                    } else if name == GENERIC_DRV_NAME {
+                        // BUG-104: Serve built-in fallback PPD for `drv:///sample.drv/generic.ppd`.
+                        let _ = out.write_all(generic_fallback_ppd().as_bytes());
+                        0
                     } else {
-                        eprintln!("ERROR: PPD \"{name}\" not found.");
+                        let _ = writeln!(err_out, "ERROR: PPD \"{safe_name}\" not found.");
                         1
                     }
                 }
@@ -1442,16 +1765,20 @@ fn run_cli(
                     if let Some(bytes) = read_ppd_cat(name, &ppd_dirs) {
                         let _ = out.write_all(&bytes);
                         0
+                    } else if name == GENERIC_LSB_NAME {
+                        // BUG-104: Also serve built-in fallback PPD for advertised `generic_entry()`.
+                        let _ = out.write_all(generic_fallback_ppd().as_bytes());
+                        0
                     } else {
-                        eprintln!("ERROR: PPD \"{name}\" not found.");
+                        let _ = writeln!(err_out, "ERROR: PPD \"{safe_name}\" not found.");
                         1
                     }
                 }
             }
         }
         _ => {
-            eprintln!("Usage: cups-driverd cat ppd-name");
-            eprintln!("Usage: cups-driverd list request_id limit options");
+            let _ = writeln!(err_out, "Usage: cups-driverd cat ppd-name");
+            let _ = writeln!(err_out, "Usage: cups-driverd list request_id limit options");
             1
         }
     }
@@ -1515,16 +1842,25 @@ mod tests {
         assert_eq!(parse_include_directive("Manufacturer \"X\""), None);
         // Include expansion: depth exceeded and unresolvable path bail out.
         let mut active = HashSet::new();
+        let mut budget = DrvExpandBudget::default();
         let mut out: Vec<String> = Vec::new();
         load_drv_expanded(
             &base.join("x.drv"),
             &base,
             MAX_INCLUDE_DEPTH + 1,
             &mut active,
+            &mut budget,
             &mut out,
         );
         assert_eq!(out.len(), 0);
-        load_drv_expanded(&base.join("missing.drv"), &base, 0, &mut active, &mut out);
+        load_drv_expanded(
+            &base.join("missing.drv"),
+            &base,
+            0,
+            &mut active,
+            &mut budget,
+            &mut out,
+        );
         assert_eq!(out.len(), 0);
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -1934,6 +2270,203 @@ mod tests {
 
         // Sanitize embedded quotes/newlines.
         assert_eq!(sanitize_record_field("A \"B\"\r\nC\x07"), "A B  C");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn bug_42_exponential_drv_include_dag_bomb_aborts_bounded() {
+        let base = std::env::temp_dir().join(format!("pw-driverd-dag-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        // 17-level 4-way diamond DAG: 4^16 ~= 4.3 billion lines without cumulative caps!
+        for lvl in 0..16 {
+            let next = format!("d{}.drv", lvl + 1);
+            let content = format!(
+                "#include \"{next}\"\n#include \"{next}\"\n#include \"{next}\"\n#include \"{next}\"\n"
+            );
+            std::fs::write(base.join(format!("d{lvl}.drv")), content).unwrap();
+        }
+        std::fs::write(
+            base.join("d16.drv"),
+            "Manufacturer \"Bomb\"\nModelName \"Leaf\"\nPCFileName \"leaf.ppd\"\n",
+        )
+        .unwrap();
+
+        let mut active = HashSet::new();
+        let mut budget = DrvExpandBudget::default();
+        let mut lines = Vec::new();
+        load_drv_expanded(
+            &base.join("d0.drv"),
+            &base,
+            0,
+            &mut active,
+            &mut budget,
+            &mut lines,
+        );
+        assert!(
+            budget.exceeded,
+            "DAG bomb must trip cumulative include/line budget"
+        );
+        assert!(lines.len() <= MAX_DRV_EXPANDED_LINES);
+        // `parse_drv` fails closed when budget is exceeded.
+        assert!(parse_drv(&base.join("d0.drv"), &base).is_empty());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn bug_104_fallback_filters_drv_scopes_stderr_gzip_dims_and_dedupe() {
+        // 1. Built-in fallback PPD for `drv:///sample.drv/generic.ppd` AND `generic_entry()`.
+        for target in [GENERIC_DRV_NAME, GENERIC_LSB_NAME] {
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            assert_eq!(
+                run_cli_with_err(
+                    &["cups-driverd".into(), "cat".into(), target.into()],
+                    None,
+                    None,
+                    &mut out,
+                    &mut err,
+                ),
+                0,
+                "expected fallback cat for {target}"
+            );
+            let text = String::from_utf8(out).unwrap();
+            assert!(text.contains("*PPD-Adobe: \"4.3\""));
+            assert!(text.contains("*Manufacturer: \"Generic\""));
+        }
+
+        // 2. `parse_list_filters` terminates `cur_key` on unknown `key=val`.
+        let f = parse_list_filters("ppd-make=HP requested-attributes=all extra ppd-type=drv");
+        assert_eq!(f.get("ppd-make").map(String::as_str), Some("HP"));
+        assert_eq!(f.get("ppd-type").map(String::as_str), Some("drv"));
+        assert!(!f.contains_key("requested-attributes"));
+
+        // 3. `.drv` scopes, `Duplex none`, pending `PCFileName`, unquoted `Attribute`.
+        let base = std::env::temp_dir().join(format!("pw-driverd-104-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let drv_dir = base.join("drv");
+        let ppd_dir = base.join("ppd");
+        std::fs::create_dir_all(&drv_dir).unwrap();
+        std::fs::create_dir_all(&ppd_dir).unwrap();
+
+        std::fs::write(
+            drv_dir.join("scoped.drv"),
+            r#"
+Manufacturer "Acme"
+{
+  PCFileName "first.ppd"
+  ModelName "Acme First"
+  Attribute 1284DeviceID "" "MFG:Acme;MDL:First;"
+  Duplex normal
+}
+{
+  ModelName "Acme Second"
+  PCFileName "second.ppd"
+  Duplex none
+}
+{
+  ModelName "Acme Third"
+  PCFileName "third.ppd"
+}
+"#,
+        )
+        .unwrap();
+        let models = parse_drv(&drv_dir.join("scoped.drv"), &drv_dir);
+        assert_eq!(models.len(), 3);
+        assert_eq!(models[0].model_name, "Acme First");
+        assert_eq!(models[0].pc_file_name, "first.ppd");
+        assert_eq!(models[0].device_id, "MFG:Acme;MDL:First;");
+        assert!(models[0].duplex);
+        assert_eq!(models[1].model_name, "Acme Second");
+        assert_eq!(models[1].pc_file_name, "second.ppd");
+        assert!(!models[1].duplex, "Duplex none must disable duplex");
+        assert_eq!(models[2].model_name, "Acme Third");
+        assert_eq!(models[2].pc_file_name, "third.ppd");
+        assert!(
+            !models[2].duplex,
+            "Duplex normal inside block 1 must not leak to block 3"
+        );
+        assert!(!compile_ppd(&models[1]).contains("*OpenUI *Duplex"));
+
+        // Also flat file with `PCFileName` before `ModelName` (both first and second models).
+        std::fs::write(
+            drv_dir.join("flat_pc.drv"),
+            "Manufacturer \"Flat\"\nPCFileName \"f1.ppd\"\nModelName \"F1\"\nPCFileName \"f2.ppd\"\nModelName \"F2\"\n",
+        )
+        .unwrap();
+        let flat_models = parse_drv(&drv_dir.join("flat_pc.drv"), &drv_dir);
+        assert_eq!(flat_models.len(), 2);
+        assert_eq!(flat_models[0].pc_file_name, "f1.ppd");
+        assert_eq!(flat_models[1].pc_file_name, "f2.ppd");
+
+        // 4. Stderr `name` sanitization (no CR/LF/control injection).
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run_cli_with_err(
+                &[
+                    "cups-driverd".into(),
+                    "cat".into(),
+                    "drv:///bad.drv/x\r\nFAKE: log\x07".into(),
+                ],
+                None,
+                None,
+                &mut out,
+                &mut err,
+            ),
+            1
+        );
+        let err_text = String::from_utf8(err).unwrap();
+        assert_eq!(
+            err_text.lines().count(),
+            1,
+            "stderr injection leaked newline: {err_text:?}"
+        );
+        assert!(!err_text.contains('\r'));
+        assert!(!err_text.contains('\x07'));
+
+        // 5. Finite positive media dims only.
+        for bad_dim in [
+            "wNaNh100",
+            "w100hNaN",
+            "winfh100",
+            "w100h-inf",
+            "w-10h20",
+            "w10h-20",
+            "w0h100",
+            "w100h0",
+        ] {
+            assert!(
+                media_size_points(bad_dim).is_none(),
+                "expected reject for {bad_dim}"
+            );
+        }
+        assert_eq!(media_size_points("w288h432"), Some((288.0, 432.0)));
+
+        // 6. Multi-member concatenated gzip streams decompress completely (and enforce max_out).
+        let mut multi_gz = make_stored_gzip(b"*PPD-Adobe: \"4.3\"\n");
+        multi_gz.extend_from_slice(&make_stored_gzip(b"*Manufacturer: \"Multi\"\n"));
+        let decoded = gunzip_bounded(&multi_gz, MAX_PPD_BYTES).expect("multi-member gzip");
+        assert_eq!(decoded, b"*PPD-Adobe: \"4.3\"\n*Manufacturer: \"Multi\"\n");
+        assert!(gunzip_bounded(&multi_gz, 20).is_err());
+
+        // 7. Deduplicate intra-root symlinked PPDs in `scan_ppd_dir`.
+        let real_ppd = ppd_dir.join("real.ppd");
+        std::fs::write(
+            &real_ppd,
+            "*PPD-Adobe: \"4.3\"\n*Manufacturer: \"Dedup\"\n*ModelName: \"One\"\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&real_ppd, ppd_dir.join("alias.ppd")).unwrap();
+        let mut seen = HashSet::new();
+        let mut scanned = Vec::new();
+        scan_ppd_dir(&ppd_dir, &ppd_dir, 0, &mut seen, &mut scanned);
+        assert_eq!(scanned.len(), 1, "symlinked PPD must be deduplicated");
+
         let _ = std::fs::remove_dir_all(&base);
     }
 }

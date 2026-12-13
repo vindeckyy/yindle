@@ -2,9 +2,11 @@
 //! via `getifaddrs(3)` (for `@LOCAL` and `@IF(name)` ACL matching).
 
 use std::ffi::CStr;
+use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::os::fd::RawFd;
 use std::ptr;
+use std::time::Duration;
 
 /// A local network interface address & netmask discovered via `getifaddrs(3)`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -234,6 +236,53 @@ pub fn socket_family(fd: RawFd) -> i32 {
     } else {
         -1
     }
+}
+
+/// Apply `SO_RCVTIMEO` and `SO_SNDTIMEO` to a socket file descriptor (`BUG-45`).
+///
+/// Rejects zero durations (`InvalidInput`) so a non-zero sub-microsecond
+/// duration never collapses to an infinite kernel timeout (`{0, 0}`).
+/// Returns `ENOTSOCK` when `fd` is not a socket (e.g. a pipe or regular file).
+pub fn set_socket_timeouts(fd: RawFd, timeout: Duration) -> io::Result<()> {
+    if fd < 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid negative file descriptor",
+        ));
+    }
+    if timeout.is_zero() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "socket timeout must be non-zero",
+        ));
+    }
+    let secs = libc::time_t::try_from(timeout.as_secs()).unwrap_or(libc::time_t::MAX);
+    let mut micros = libc::suseconds_t::try_from(timeout.subsec_micros()).unwrap_or(0);
+    if secs == 0 && micros == 0 {
+        micros = 1;
+    }
+    let tv = libc::timeval {
+        tv_sec: secs,
+        tv_usec: micros,
+    };
+    let tv_len = libc::socklen_t::try_from(std::mem::size_of::<libc::timeval>())
+        .unwrap_or(libc::socklen_t::MAX);
+    for opt in [libc::SO_RCVTIMEO, libc::SO_SNDTIMEO] {
+        // SAFETY: `tv` is an initialized `libc::timeval` and `tv_len` matches its size.
+        let rc = unsafe {
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                opt,
+                (&raw const tv).cast::<libc::c_void>(),
+                tv_len,
+            )
+        };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

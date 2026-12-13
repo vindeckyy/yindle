@@ -12,3 +12,10 @@ workspace = true
 
 [dependencies.ipp-codec]
 path = "../../crates/ipp-codec"
+
+[dependencies.sys]
+path = "../../crates/sys"
+package = "yindle-sys"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

@@ -1,0 +1,22 @@
+<DefaultPrinter laser>
+UUID urn:uuid:11111111-2222-3333-4444-555555555555
+Info Office LaserJet
+Location Floor 2
+MakeModel Generic IPP Everywhere Printer
+DeviceURI ipp://printer.example.local:631/ipp/print
+State Idle
+StateTime 1700000000
+Accepting Yes
+Shared Yes
+JobSheets none none
+QuotaPeriod 86400
+PageLimit 100
+KLimit 50000
+OpPolicy default
+ErrorPolicy stop-printer
+AllowUser alice
+AllowUser @staff
+DenyUser mallory
+Option media iso_a4_210x297mm
+Option sides two-sided-long-edge
+</DefaultPrinter>

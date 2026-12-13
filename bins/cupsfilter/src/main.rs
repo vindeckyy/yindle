@@ -62,6 +62,87 @@ impl Drop for TempFileGuard {
     }
 }
 
+/// Parse a `cups-files.conf` file, propagating fatal configuration and syntax
+/// errors instead of silently discarding them (`BUG-105`).
+fn parse_cups_files_strict(
+    path: &Path,
+    server_root: &Path,
+) -> io::Result<(CupsFilesConfig, cups_config::FatalErrors)> {
+    let ff = sys::open_readonly_nofollow(path)?;
+    let mut files_cfg = CupsFilesConfig::defaults();
+    let mut fatal = cups_config::FatalErrors::default();
+    let mut diags = cups_config::Diagnostics {
+        fatal,
+        ..cups_config::Diagnostics::default()
+    };
+    let ok = cups_config::read_cups_files_conf(
+        BufReader::new(ff),
+        &path.to_string_lossy(),
+        &mut files_cfg,
+        &server_root.to_string_lossy(),
+        &mut fatal,
+        &mut diags,
+        &sys::gid_of,
+        &sys::uid_of,
+    );
+    if !ok || diags.has_errors() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("fatal errors in '{}'", path.display()),
+        ));
+    }
+    Ok((files_cfg, fatal))
+}
+
+fn load_explicit_cupsd_conf(conf_path: &Path) -> io::Result<(Config, PathBuf)> {
+    let f = File::open(conf_path).map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!("unable to open config '{}': {e}", conf_path.display()),
+        )
+    })?;
+    let parent = conf_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let server_root = parent.to_path_buf();
+
+    let mut files_cfg = CupsFilesConfig::defaults();
+    let mut fatal_mask = cups_config::FatalErrors::default();
+    let sibling_files = parent.join("cups-files.conf");
+    if sibling_files.is_file() {
+        let (parsed_files, files_fatal) = parse_cups_files_strict(&sibling_files, &server_root)?;
+        files_cfg = parsed_files;
+        fatal_mask = files_fatal;
+    }
+
+    let mut cupsd_cfg = CupsdConfig::defaults();
+    cupsd_cfg.fatal_errors = fatal_mask;
+    let mut diags = cups_config::Diagnostics {
+        fatal: fatal_mask,
+        ..cups_config::Diagnostics::default()
+    };
+    let cupsd_ok = cups_config::read_cupsd_conf(
+        BufReader::new(f),
+        &conf_path.to_string_lossy(),
+        &mut cupsd_cfg,
+        &mut diags,
+    );
+    if !cupsd_ok || diags.has_errors() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("syntax errors in '{}'", conf_path.display()),
+        ));
+    }
+    Ok((
+        Config {
+            cupsd: cupsd_cfg,
+            files: files_cfg,
+        },
+        server_root,
+    ))
+}
+
 /// Load effective `cups-config` settings from `-c <cupsd.conf>` (plus sibling
 /// `cups-files.conf`) or defaults, applying `CUPS_*` environment overrides.
 fn load_effective_config<S: std::hash::BuildHasher>(
@@ -79,43 +160,26 @@ fn load_effective_config<S: std::hash::BuildHasher>(
         .map_or_else(|| PathBuf::from("/etc/cups"), PathBuf::from);
 
     if let Some(conf_path) = cupsd_conf {
-        let f = File::open(conf_path).map_err(|e| {
-            io::Error::new(
-                e.kind(),
-                format!("unable to open config '{}': {e}", conf_path.display()),
-            )
-        })?;
-        let parent = conf_path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        server_root = parent.to_path_buf();
-
-        let sibling_files = parent.join("cups-files.conf");
-        if sibling_files.is_file() {
-            let ff = File::open(&sibling_files)?;
-            let (files_cfg, _fatal, _diags) = cups_config::parse_cups_files_conf(
-                BufReader::new(ff),
-                &sibling_files.to_string_lossy(),
-                &server_root.to_string_lossy(),
-            );
-            cfg.files = files_cfg;
-        }
-
-        let (cupsd_cfg, diags) =
-            cups_config::parse_cupsd_conf(BufReader::new(f), &conf_path.to_string_lossy());
-        if diags.has_errors() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("syntax errors in '{}'", conf_path.display()),
-            ));
-        }
-        cfg.cupsd = cupsd_cfg;
+        let (loaded, root) = load_explicit_cupsd_conf(conf_path)?;
+        cfg = loaded;
+        server_root = root;
     } else {
         let paths = Paths::resolve(Some(&server_root));
-        if paths.cupsd_conf.is_file() || paths.cups_files_conf.is_file() {
+        if paths.cupsd_conf.is_file() {
             let outcome = cups_config::load(&paths);
+            if !outcome.ok {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "fatal errors in configuration under '{}'",
+                        server_root.display()
+                    ),
+                ));
+            }
             cfg = outcome.config;
+        } else if paths.cups_files_conf.is_file() {
+            let (files_cfg, _) = parse_cups_files_strict(&paths.cups_files_conf, &server_root)?;
+            cfg.files = files_cfg;
         }
     }
 
@@ -348,11 +412,30 @@ fn resolve_ppd_path(args: &CliArgs, server_root: &Path) -> Option<PathBuf> {
     None
 }
 
+/// Decode raw PPD bytes as UTF-8, ISO-8859-1 (`*LanguageEncoding: ISOLatin1`),
+/// or UTF-8 lossy so valid legacy vendor PPDs never fail on non-UTF-8 bytes (`BUG-105`).
+fn decode_ppd_bytes(bytes: &[u8]) -> String {
+    if let Ok(utf8) = std::str::from_utf8(bytes) {
+        return utf8.to_string();
+    }
+    let lossy = String::from_utf8_lossy(bytes);
+    let is_latin1 = lossy.lines().any(|line| {
+        line.trim()
+            .strip_prefix("*LanguageEncoding:")
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("ISOLatin1"))
+    });
+    if is_latin1 {
+        bytes.iter().map(|&b| char::from(b)).collect()
+    } else {
+        lossy.into_owned()
+    }
+}
+
+/// Read up to `MAX_PPD_BYTES` from a PPD file (`MAX_PPD_BYTES + 1` cap returning
+/// `InvalidData` if exceeded, never silently truncating, `BUG-105`).
 fn read_ppd_text(path: &Path) -> io::Result<String> {
-    let f = sys::open_readonly_nofollow(path)?;
-    let mut text = String::new();
-    f.take(MAX_PPD_BYTES).read_to_string(&mut text)?;
-    Ok(text)
+    let bytes = sys::read_file_nofollow_bounded(path, MAX_PPD_BYTES)?;
+    Ok(decode_ppd_bytes(&bytes))
 }
 
 fn format_status_message(msg: &StatusMessage) -> String {
@@ -761,6 +844,11 @@ application/octet-stream application/vnd.cups-raw 0 -
             )
             .expect("write mime.convs");
 
+            // CRYPTO-13: Under non-root `Sandboxing::Strict`, `pipeline` fails closed
+            // when `cups-exec` is absent; unit tests run filters under `Sandboxing relaxed`.
+            fs::write(server_root.join("cups-files.conf"), "Sandboxing relaxed\n")
+                .expect("write default test cups-files.conf");
+
             Self {
                 root,
                 server_root,
@@ -929,6 +1017,10 @@ application/octet-stream application/vnd.cups-raw 0 -
             vec!["cupsfilter", "-p", ""],
             vec!["cupsfilter", "-U", ""],
             vec!["cupsfilter", "f1", "f2"],
+            // BUG-105: `-` consumes the positional input slot.
+            vec!["cupsfilter", "-", "file.txt"],
+            vec!["cupsfilter", "-", "-"],
+            vec!["cupsfilter", "file.txt", "-"],
         ] {
             assert!(parse_cli(&argv(&bad)).is_err(), "expected err for {bad:?}");
         }
@@ -1387,5 +1479,45 @@ printf 'FOO(%s)' "$(cat)"
             });
             assert!(formatted.contains("[f0] m"));
         }
+
+        // BUG-105: ISOLatin1 PPD decodes losslessly, >MAX_PPD_BYTES fails with InvalidData,
+        // and fatal errors in sibling `cups-files.conf` propagate.
+        let latin1_ppd = te.root.join("latin1.ppd");
+        let mut latin1_bytes =
+            b"*PPD-Adobe: \"4.3\"\n*LanguageEncoding: ISOLatin1\n*ModelName: \"Caf".to_vec();
+        latin1_bytes.push(0xE9); // 'é' in ISO-8859-1
+        latin1_bytes.extend_from_slice(b" \xA9 2026\"\n*cupsFilter: \"text/plain 10 texttopdf\"\n");
+        fs::write(&latin1_ppd, &latin1_bytes).expect("write latin1 ppd");
+        let decoded_ppd = read_ppd_text(&latin1_ppd).expect("ISOLatin1 PPD must decode");
+        assert!(decoded_ppd.contains("Café © 2026"));
+
+        let huge_ppd = te.root.join("huge.ppd");
+        let mut huge_bytes = vec![b'A'; usize::try_from(MAX_PPD_BYTES).unwrap() + 1];
+        huge_bytes[0] = b'*';
+        fs::write(&huge_ppd, &huge_bytes).expect("write huge ppd");
+        let huge_err = read_ppd_text(&huge_ppd).unwrap_err();
+        assert_eq!(huge_err.kind(), io::ErrorKind::InvalidData);
+
+        let bad_files_dir = te.root.join("bad-files-etc");
+        fs::create_dir_all(&bad_files_dir).expect("mkdir bad-files-etc");
+        let ok_cupsd = bad_files_dir.join("cupsd.conf");
+        fs::write(&ok_cupsd, "LogLevel info\n").expect("write ok cupsd.conf");
+        fs::write(
+            bad_files_dir.join("cups-files.conf"),
+            "Sandboxing invalid-mode\n",
+        )
+        .expect("write bad cups-files.conf");
+        assert!(
+            load_effective_config(Some(&ok_cupsd), &HashMap::new()).is_err(),
+            "fatal errors in sibling cups-files.conf must fail closed"
+        );
+        let bad_files_env = HashMap::from([(
+            "CUPS_SERVERROOT".to_string(),
+            bad_files_dir.to_string_lossy().into_owned(),
+        )]);
+        assert!(
+            load_effective_config(None, &bad_files_env).is_err(),
+            "fatal errors in default cups-files.conf must fail closed"
+        );
     }
 }

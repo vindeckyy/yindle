@@ -20,45 +20,17 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 const DEFAULT_MAX_JOB_SIZE: u64 = 100 * 1024 * 1024; // 100 MiB
 const MAX_CONTROL_SIZE: usize = 64 * 1024;
+const MAX_DATA_FILES_PER_JOB: usize = 64;
 const MAX_LINE_LEN: usize = 4096;
 const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
 const MAX_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
+const MAX_INTERIM_RESPONSES: usize = 8;
 const STREAM_BUF_SIZE: usize = 16 * 1024;
-
-static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-/// Platform-accurate `O_NOFOLLOW` for safe temp spool creation.
-#[cfg(all(
-    target_os = "linux",
-    any(
-        target_arch = "arm",
-        target_arch = "aarch64",
-        target_arch = "powerpc",
-        target_arch = "powerpc64",
-        target_arch = "m68k"
-    )
-))]
-const O_NOFOLLOW: i32 = 0x8000;
-
-#[cfg(all(
-    target_os = "linux",
-    not(any(
-        target_arch = "arm",
-        target_arch = "aarch64",
-        target_arch = "powerpc",
-        target_arch = "powerpc64",
-        target_arch = "m68k"
-    ))
-))]
-const O_NOFOLLOW: i32 = 0x20000;
-
-#[cfg(all(unix, not(target_os = "linux")))]
-const O_NOFOLLOW: i32 = 0x100;
 
 /// Runtime configuration (injectable for tests).
 #[derive(Debug, Clone)]
@@ -68,10 +40,15 @@ struct Config {
     connect_timeout: Duration,
     io_timeout: Duration,
     spool_dir: PathBuf,
+    /// Optional RAII private `0700` spool directory kept alive for this process (`BUG-102`).
+    _private_spool_dir: Option<Arc<sys::TempDir>>,
+    /// Remote RFC 1179 `0x05` job cancellation is disabled by default (`BUG-102`)
+    /// and must be opted in via `--allow-remove-jobs` or `CUPS_LPD_ALLOW_REMOVE_JOBS=1`.
+    allow_remove_jobs: bool,
 }
 
 impl Config {
-    fn from_env() -> Option<Self> {
+    fn from_env_and_args(args: &[String]) -> Option<Self> {
         let ipp_port = parse_ipp_port(env::var("IPP_PORT").ok().as_deref())?;
         let max_job_size = env::var("CUPS_LPD_MAX_SIZE")
             .ok()
@@ -83,14 +60,54 @@ impl Config {
             .and_then(|v| v.parse::<u64>().ok())
             .filter(|&n| n > 0)
             .unwrap_or(60);
+        let allow_remove_jobs = args.iter().skip(1).any(|a| a == "--allow-remove-jobs")
+            || env::var("CUPS_LPD_ALLOW_REMOVE_JOBS").is_ok_and(|v| {
+                matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
+            });
+
+        let (spool_dir, private_spool_dir) = resolve_spool_dir();
+
         Some(Self {
             ipp_port,
             max_job_size,
             connect_timeout: Duration::from_secs(10),
             io_timeout: Duration::from_secs(io_secs),
-            spool_dir: env::temp_dir(),
+            spool_dir,
+            _private_spool_dir: private_spool_dir,
+            allow_remove_jobs,
         })
     }
+
+    #[cfg(test)]
+    fn from_env() -> Option<Self> {
+        Self::from_env_and_args(&[])
+    }
+}
+
+/// Choose a private temporary spool directory (`CUPS_LPD_SPOOL_DIR`,
+/// `$CUPS_REQUESTROOT/tmp`, or a fresh `0o700` `sys::TempDir`, `BUG-102`).
+fn resolve_spool_dir() -> (PathBuf, Option<Arc<sys::TempDir>>) {
+    if let Ok(explicit) = env::var("CUPS_LPD_SPOOL_DIR") {
+        if !explicit.is_empty() {
+            let p = PathBuf::from(explicit);
+            if p.is_dir() {
+                return (p, None);
+            }
+        }
+    }
+    if let Ok(req_root) = env::var("CUPS_REQUESTROOT") {
+        if !req_root.is_empty() {
+            let p = PathBuf::from(req_root).join("tmp");
+            if p.is_dir() {
+                return (p, None);
+            }
+        }
+    }
+    if let Ok(priv_dir) = sys::TempDir::new("cups-lpd-") {
+        let p = priv_dir.path().to_path_buf();
+        return (p, Some(Arc::new(priv_dir)));
+    }
+    (env::temp_dir(), None)
 }
 
 /// Strictly parse `IPP_PORT` (`1..=65535`); rejects header-injection payloads.
@@ -133,30 +150,59 @@ fn sanitize_text(s: &str, max_len: usize) -> String {
     out.trim().to_string()
 }
 
-/// RAII temporary spool file (`0600`, `O_CREAT | O_EXCL | O_NOFOLLOW`),
-/// automatically removed on drop.
+/// Read into `buf`, retrying on `io::ErrorKind::Interrupted` (`EINTR`, `BUG-102`).
+fn read_retry(reader: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {
+    loop {
+        match reader.read(buf) {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            other => return other,
+        }
+    }
+}
+
+/// Format random bytes as lowercase hexadecimal.
+fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(char::from(HEX[usize::from(b >> 4)]));
+        out.push(char::from(HEX[usize::from(b & 0x0f)]));
+    }
+    out
+}
+
+/// Unlinked temporary spool file (`0600`, CSPRNG name via `sys::fill_random`,
+/// `O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC`, unlinked immediately after open
+/// so disk space is always reclaimed even on `SIGTERM`/`SIGKILL`, `BUG-102`).
 struct TempSpool {
-    path: PathBuf,
     file: File,
     len: u64,
 }
 
 impl TempSpool {
     fn create(dir: &Path) -> io::Result<Self> {
-        let pid = std::process::id();
-        for _ in 0..128 {
-            let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-            let path = dir.join(format!("cups-lpd-{pid}-{seq}.tmp"));
+        let mut rnd = [0u8; 16];
+        for _ in 0..32 {
+            sys::fill_random(&mut rnd)?;
+            let name = format!("cups-lpd-{}.tmp", hex_encode(&rnd));
+            let path = dir.join(name);
             let mut opts = OpenOptions::new();
             opts.read(true).write(true).create_new(true);
             #[cfg(unix)]
             {
                 use std::os::unix::fs::OpenOptionsExt;
-                opts.mode(0o600).custom_flags(O_NOFOLLOW);
+                opts.mode(0o600)
+                    .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
             }
             match opts.open(&path) {
                 Ok(file) => {
-                    return Ok(Self { path, file, len: 0 });
+                    // BUG-102: Unlink immediately after opening so no temp file can
+                    // ever leak on signals/crashes or be accessed by path.
+                    if let Err(err) = std::fs::remove_file(&path) {
+                        drop(file);
+                        return Err(err);
+                    }
+                    return Ok(Self { file, len: 0 });
                 }
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
                 Err(e) => return Err(e),
@@ -168,13 +214,13 @@ impl TempSpool {
         ))
     }
 
-    /// Stream exactly `size` bytes from `inp` into the temp file.
+    /// Stream exactly `size` bytes from `inp` into the temp file, retrying `EINTR` (`BUG-102`).
     fn fill_exact(&mut self, inp: &mut impl Read, size: u64) -> io::Result<()> {
         let mut remaining = size;
         let mut buf = [0u8; STREAM_BUF_SIZE];
         while remaining > 0 {
             let want = usize::try_from(remaining.min(buf.len() as u64)).unwrap_or(buf.len());
-            let n = inp.read(&mut buf[..want])?;
+            let n = read_retry(inp, &mut buf[..want])?;
             if n == 0 {
                 return Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
@@ -188,12 +234,6 @@ impl TempSpool {
         self.file.seek(SeekFrom::Start(0))?;
         self.len = size;
         Ok(())
-    }
-}
-
-impl Drop for TempSpool {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
     }
 }
 
@@ -298,7 +338,7 @@ fn ipp_call(
         let mut remaining = spool.len;
         while remaining > 0 {
             let want = usize::try_from(remaining.min(buf.len() as u64)).unwrap_or(buf.len());
-            let n = spool.file.read(&mut buf[..want]).ok()?;
+            let n = read_retry(&mut spool.file, &mut buf[..want]).ok()?;
             if n == 0 {
                 return None;
             }
@@ -318,7 +358,14 @@ fn read_http_line(reader: &mut impl BufRead, budget: &mut usize) -> Option<Strin
         if *budget == 0 {
             return None;
         }
-        let avail = reader.fill_buf().ok()?;
+        // BUG-102: Retry `fill_buf` on `EINTR` instead of aborting.
+        let avail = loop {
+            match reader.fill_buf() {
+                Ok(buf) => break buf,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(_) => return None,
+            }
+        };
         if avail.is_empty() {
             return (!line.is_empty()).then(|| {
                 String::from_utf8_lossy(&line)
@@ -347,8 +394,26 @@ fn read_http_line(reader: &mut impl BufRead, budget: &mut usize) -> Option<Strin
 fn read_http_response_body(stream: &mut impl Read) -> Option<Vec<u8>> {
     let mut reader = BufReader::new(stream);
     let mut budget = MAX_HTTP_HEADER_BYTES;
-    let status_line = read_http_line(&mut reader, &mut budget)?;
-    let status: u16 = status_line.split_whitespace().nth(1)?.parse().ok()?;
+    // BUG-102: Skip bounded `1xx` interim responses (e.g. `100 Continue`).
+    let mut interim_count = 0usize;
+    let status = loop {
+        let status_line = read_http_line(&mut reader, &mut budget)?;
+        let code: u16 = status_line.split_whitespace().nth(1)?.parse().ok()?;
+        if (100..200).contains(&code) {
+            interim_count += 1;
+            if interim_count > MAX_INTERIM_RESPONSES {
+                return None;
+            }
+            loop {
+                let hdr = read_http_line(&mut reader, &mut budget)?;
+                if hdr.is_empty() {
+                    break;
+                }
+            }
+            continue;
+        }
+        break code;
+    };
     if !(200..300).contains(&status) {
         return None;
     }
@@ -444,20 +509,23 @@ fn op_group(port: u16, queue: &str) -> Group {
     g
 }
 
-/// Read a bounded `\n`-terminated LPD command line.
+/// Read a bounded `\n`-terminated LPD command line, counting ALL consumed bytes
+/// (including `\r`) against `MAX_LINE_LEN` (`BUG-45`).
 fn read_line(inp: &mut impl Read) -> Option<String> {
     let mut line = Vec::new();
+    let mut total_bytes = 0usize;
     let mut b = [0u8; 1];
     loop {
         inp.read_exact(&mut b).ok()?;
         if b[0] == b'\n' {
             break;
         }
+        total_bytes += 1;
+        if total_bytes > MAX_LINE_LEN {
+            return None;
+        }
         if b[0] != b'\r' {
             line.push(b[0]);
-        }
-        if line.len() > MAX_LINE_LEN {
-            return None;
         }
     }
     Some(String::from_utf8_lossy(&line).into_owned())
@@ -479,7 +547,30 @@ fn parse_subfile_header(hdr: &str) -> Option<(u64, String)> {
     Some((size, name.to_string()))
 }
 
-/// `02` — receive a printer job (supports control-before-data AND data-before-control).
+/// Consume the mandatory trailing LF after RFC 1179 §6.1 `0x01` Abort (`BUG-45`).
+/// Returns `Ok(eof_after_cmd)` or `Err(())` if the line exceeds `MAX_LINE_LEN` or errors.
+fn consume_abort_eol(inp: &mut impl Read) -> Result<bool, ()> {
+    let mut consumed = 0usize;
+    let mut b = [0u8; 1];
+    loop {
+        match inp.read_exact(&mut b) {
+            Ok(()) => {
+                if b[0] == b'\n' {
+                    return Ok(false);
+                }
+                consumed += 1;
+                if consumed > MAX_LINE_LEN {
+                    return Err(());
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(true),
+            Err(_) => return Err(()),
+        }
+    }
+}
+
+/// `02` — receive a printer job (supports control-before-data, data-before-control,
+/// multi-file jobs in either order, and RFC 1179 `0x01 LF` abort, `BUG-45`).
 #[allow(clippy::too_many_lines)]
 fn receive_job(cfg: &Config, inp: &mut impl Read, out: &mut impl Write) {
     let Some(queue) = read_line(inp) else {
@@ -493,7 +584,8 @@ fn receive_job(cfg: &Config, inp: &mut impl Read, out: &mut impl Write) {
     send_ack(out, true);
 
     let mut control: Option<ControlMeta> = None;
-    let mut data_spool: Option<TempSpool> = None;
+    let mut data_spools: Vec<TempSpool> = Vec::new();
+    let mut total_spool_bytes: u64 = 0;
 
     loop {
         let mut sub = [0u8; 1];
@@ -503,10 +595,19 @@ fn receive_job(cfg: &Config, inp: &mut impl Read, out: &mut impl Write) {
         }
         match sub[0] {
             0x01 => {
-                // Abort job
+                // RFC 1179 §6.1 Abort job (`0x01 LF`): consume trailing `\n` (`BUG-45`).
                 control = None;
-                data_spool = None;
-                send_ack(out, true);
+                data_spools.clear();
+                total_spool_bytes = 0;
+                if let Ok(eof_after) = consume_abort_eol(inp) {
+                    send_ack(out, true);
+                    if eof_after {
+                        break;
+                    }
+                } else {
+                    send_ack(out, false);
+                    return;
+                }
             }
             0x02 => {
                 // Receive control file
@@ -537,18 +638,26 @@ fn receive_job(cfg: &Config, inp: &mut impl Read, out: &mut impl Write) {
                     send_ack(out, false);
                     return;
                 }
-                control = Some(parse_control_file(&String::from_utf8_lossy(&buf)));
-
-                if let Some(mut spool) = data_spool.take() {
-                    let meta = control.take().unwrap_or_default();
-                    let ok = submit_print_job(cfg, &queue, &meta, &mut spool);
-                    send_ack(out, ok);
-                } else {
+                let meta = parse_control_file(&String::from_utf8_lossy(&buf));
+                if data_spools.is_empty() {
+                    control = Some(meta);
                     send_ack(out, true);
+                } else {
+                    // BUG-45: Submit ALL buffered data files using the control metadata
+                    // and retain `control` in case additional data files follow.
+                    let mut all_ok = true;
+                    for mut spool in data_spools.drain(..) {
+                        if !submit_print_job(cfg, &queue, &meta, &mut spool) {
+                            all_ok = false;
+                        }
+                    }
+                    total_spool_bytes = 0;
+                    control = Some(meta);
+                    send_ack(out, all_ok);
                 }
             }
             0x03 => {
-                // Receive data file (streamed to bounded temp spool file)
+                // Receive data file (streamed to bounded unlinked temp spool file)
                 let Some(hdr) = read_line(inp) else {
                     send_ack(out, false);
                     return;
@@ -557,7 +666,14 @@ fn receive_job(cfg: &Config, inp: &mut impl Read, out: &mut impl Write) {
                     send_ack(out, false);
                     return;
                 };
-                if size > cfg.max_job_size {
+                let Some(next_total) = total_spool_bytes.checked_add(size) else {
+                    send_ack(out, false);
+                    return;
+                };
+                if size > cfg.max_job_size
+                    || next_total > cfg.max_job_size
+                    || data_spools.len() >= MAX_DATA_FILES_PER_JOB
+                {
                     send_ack(out, false);
                     return;
                 }
@@ -575,11 +691,15 @@ fn receive_job(cfg: &Config, inp: &mut impl Read, out: &mut impl Write) {
                     send_ack(out, false);
                     return;
                 }
-                if let Some(meta) = control.take() {
-                    let ok = submit_print_job(cfg, &queue, &meta, &mut spool);
+                if let Some(ref meta) = control {
+                    // BUG-45: Keep `control` active so subsequent data files in a
+                    // multi-file job inherit the same control metadata instead of
+                    // falling back to default `"lpd"` metadata.
+                    let ok = submit_print_job(cfg, &queue, meta, &mut spool);
                     send_ack(out, ok);
                 } else {
-                    data_spool = Some(spool);
+                    total_spool_bytes = next_total;
+                    data_spools.push(spool);
                     send_ack(out, true);
                 }
             }
@@ -590,10 +710,12 @@ fn receive_job(cfg: &Config, inp: &mut impl Read, out: &mut impl Write) {
         }
     }
 
-    // If EOF arrived with data but no control file, submit with default metadata.
-    if let Some(mut spool) = data_spool.take() {
+    // If EOF arrived with buffered data files and no control file, submit all of them.
+    if !data_spools.is_empty() {
         let meta = control.unwrap_or_default();
-        let _ = submit_print_job(cfg, &queue, &meta, &mut spool);
+        for mut spool in data_spools {
+            let _ = submit_print_job(cfg, &queue, &meta, &mut spool);
+        }
     }
 }
 
@@ -834,12 +956,17 @@ fn queue_state(cfg: &Config, inp: &mut impl Read, out: &mut impl Write, long: bo
     }
 }
 
-/// `05` — remove jobs via IPP `Cancel-Job`.
+/// `05` — remove jobs via IPP `Cancel-Job` (disabled by default behind
+/// `cfg.allow_remove_jobs`, `BUG-102`).
 fn remove_jobs(cfg: &Config, inp: &mut impl Read, out: &mut impl Write) {
     let Some(line) = read_line(inp) else {
         send_ack(out, false);
         return;
     };
+    if !cfg.allow_remove_jobs {
+        send_ack(out, false);
+        return;
+    }
     let mut parts = line.split_whitespace();
     let Some(queue) = parts.next() else {
         send_ack(out, false);
@@ -849,9 +976,12 @@ fn remove_jobs(cfg: &Config, inp: &mut impl Read, out: &mut impl Write) {
         send_ack(out, false);
         return;
     }
+    // BUG-102: Fall back to `"lpd"` whenever `agent` is absent or sanitizes to empty.
     let agent = parts
         .next()
-        .map_or_else(|| "lpd".to_string(), |a| sanitize_text(a, 127));
+        .map(|a| sanitize_text(a, 127))
+        .filter(|a| !a.is_empty())
+        .unwrap_or_else(|| "lpd".to_string());
     let targets: Vec<&str> = parts.collect();
 
     let mut job_ids: Vec<i32> = targets
@@ -927,11 +1057,23 @@ fn session(cfg: &Config, inp: &mut impl Read, out: &mut impl Write) -> std::proc
     std::process::ExitCode::SUCCESS
 }
 
+#[cfg(unix)]
+fn apply_client_io_timeouts(timeout: Duration) {
+    use std::os::fd::AsRawFd;
+    // BUG-45: Apply SO_RCVTIMEO/SO_SNDTIMEO to client socket fds 0 and 1
+    // (gracefully ignored when stdin/stdout are pipes or regular files).
+    let _ = sys::set_socket_timeouts(io::stdin().as_raw_fd(), timeout);
+    let _ = sys::set_socket_timeouts(io::stdout().as_raw_fd(), timeout);
+}
+
 fn main() -> std::process::ExitCode {
-    let Some(cfg) = Config::from_env() else {
+    let args: Vec<String> = env::args().collect();
+    let Some(cfg) = Config::from_env_and_args(&args) else {
         eprintln!("cups-lpd: invalid IPP_PORT configuration");
         return std::process::ExitCode::FAILURE;
     };
+    #[cfg(unix)]
+    apply_client_io_timeouts(cfg.io_timeout);
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut inp = stdin.lock();
@@ -977,7 +1119,15 @@ mod tests {
             connect_timeout: Duration::from_secs(5),
             io_timeout: Duration::from_secs(5),
             spool_dir: env::temp_dir(),
+            _private_spool_dir: None,
+            allow_remove_jobs: false,
         }
+    }
+
+    fn test_cfg_allow_remove(port: u16, max_job_size: u64) -> Config {
+        let mut cfg = test_cfg(port, max_job_size);
+        cfg.allow_remove_jobs = true;
+        cfg
     }
 
     #[test]
@@ -1092,7 +1242,7 @@ mod tests {
             }
 
             let mut out = Vec::new();
-            let cfg = test_cfg(port, 1024 * 1024);
+            let cfg = test_cfg_allow_remove(port, 1024 * 1024);
             assert_eq!(
                 session(&cfg, &mut Cursor::new(wire), &mut out),
                 std::process::ExitCode::SUCCESS
@@ -1192,7 +1342,7 @@ mod tests {
             s.write_all(&enc).unwrap();
         });
 
-        let cfg = test_cfg(port, 1024 * 1024);
+        let cfg = test_cfg_allow_remove(port, 1024 * 1024);
 
         // Short queue state (0x03)
         let mut out_short = Vec::new();
@@ -1497,7 +1647,7 @@ mod tests {
             s5.write_all(&r5).unwrap();
         });
 
-        let cfg_live = test_cfg(port, 1024 * 1024);
+        let cfg_live = test_cfg_allow_remove(port, 1024 * 1024);
         let mut out_solo = Vec::new();
         assert_eq!(
             session(
@@ -1557,5 +1707,223 @@ mod tests {
         assert_eq!(out_rm_down, vec![1]);
 
         srv.join().unwrap();
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn bug_45_cr_flood_abort_lf_and_multifile_jobs() {
+        // 1. Infinite/oversized `\r` flood is bounded by MAX_LINE_LEN.
+        let mut cr_flood = vec![b'\r'; MAX_LINE_LEN + 10];
+        cr_flood.push(b'\n');
+        assert!(read_line(&mut Cursor::new(cr_flood)).is_none());
+
+        // 2. RFC 1179 `0x01\n` Abort consumes trailing `\n`, allowing subsequent
+        //    control+data subcommands on the same session to succeed.
+        // 3. Multi-file jobs work in BOTH orders (2 data files before control, AND
+        //    control before 2 data files) submitting ALL files with control metadata!
+        for data_first in [true, false] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let srv = thread::spawn(move || {
+                let mut payloads = Vec::new();
+                for _ in 0..2 {
+                    let (mut s, _) = listener.accept().unwrap();
+                    let (_, body) = read_http_req(&mut s);
+                    let (msg, off) = ipp_codec::decode(&body).unwrap();
+                    assert_eq!(msg.code, ops::op::PRINT_JOB);
+                    assert_eq!(
+                        msg.find(tags::OPERATION, "requesting-user-name")
+                            .unwrap()
+                            .values[0],
+                        Value::Name(Text::from("carol"))
+                    );
+                    assert_eq!(
+                        msg.find(tags::OPERATION, "job-name").unwrap().values[0],
+                        Value::Name(Text::from("MultiDoc"))
+                    );
+                    payloads.push(body[off..].to_vec());
+                    let enc = ipp_codec::encode(&IppMessage::new(ops::status::OK)).unwrap();
+                    let hdr = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", enc.len());
+                    s.write_all(hdr.as_bytes()).unwrap();
+                    s.write_all(&enc).unwrap();
+                }
+                payloads
+            });
+
+            let ctrl = b"Hhost1\nPcarol\nJMultiDoc\nldfA001h\n";
+            let d1 = b"DOC-ONE";
+            let d2 = b"DOC-TWO";
+            let mut wire = Vec::new();
+            wire.extend_from_slice(b"\x02office\n");
+            // First send an aborted partial job followed by `\x01\n`!
+            wire.extend_from_slice(b"\x033 dfA000h\nabc\0");
+            wire.extend_from_slice(b"\x01\n");
+
+            let push_ctrl = |w: &mut Vec<u8>| {
+                w.push(0x02);
+                w.extend_from_slice(format!("{} cfA001h\n", ctrl.len()).as_bytes());
+                w.extend_from_slice(ctrl);
+                w.push(0);
+            };
+            let push_data = |w: &mut Vec<u8>, name: &str, data: &[u8]| {
+                w.push(0x03);
+                w.extend_from_slice(format!("{} {name}\n", data.len()).as_bytes());
+                w.extend_from_slice(data);
+                w.push(0);
+            };
+            if data_first {
+                push_data(&mut wire, "dfA001h", d1);
+                push_data(&mut wire, "dfA002h", d2);
+                push_ctrl(&mut wire);
+            } else {
+                push_ctrl(&mut wire);
+                push_data(&mut wire, "dfA001h", d1);
+                push_data(&mut wire, "dfA002h", d2);
+            }
+
+            let mut out = Vec::new();
+            let cfg = test_cfg(port, 1024 * 1024);
+            assert_eq!(
+                session(&cfg, &mut Cursor::new(wire), &mut out),
+                std::process::ExitCode::SUCCESS
+            );
+            assert!(
+                out.iter().all(|&b| b == 0),
+                "expected all ACKs for data_first={data_first}, got {out:?}"
+            );
+            let received = srv.join().unwrap();
+            assert_eq!(received, vec![d1.to_vec(), d2.to_vec()]);
+        }
+
+        // 4. Cumulative size limit across buffered multi-file spools NACKs cleanly.
+        let cfg_tiny = test_cfg(1, 10);
+        let mut out_cap = Vec::new();
+        assert_eq!(
+            session(
+                &cfg_tiny,
+                &mut Cursor::new(b"\x02lp\n\x036 dfA001h\n123456\0\x036 dfA002h\n".to_vec()),
+                &mut out_cap,
+            ),
+            std::process::ExitCode::SUCCESS
+        );
+        assert_eq!(out_cap, vec![0, 0, 0, 1]);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn bug_102_unlinked_spool_remove_disabled_agent_fallback_eintr_and_100_continue() {
+        struct FlakyEintrReader<'a> {
+            data: &'a [u8],
+            pos: usize,
+            flip: bool,
+        }
+        impl Read for FlakyEintrReader<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.flip = !self.flip;
+                if self.flip {
+                    return Err(io::Error::new(io::ErrorKind::Interrupted, "eintr"));
+                }
+                if self.pos >= self.data.len() {
+                    return Ok(0);
+                }
+                buf[0] = self.data[self.pos];
+                self.pos += 1;
+                Ok(1)
+            }
+        }
+
+        // 1. TempSpool creates inside private dir and unlinks immediately after open.
+        let priv_dir = sys::TempDir::new("cups-lpd-test-").unwrap();
+        let mut sp = TempSpool::create(priv_dir.path()).unwrap();
+        assert_eq!(
+            std::fs::read_dir(priv_dir.path()).unwrap().count(),
+            0,
+            "TempSpool must unlink immediately on open"
+        );
+        sp.fill_exact(&mut Cursor::new(b"hello".to_vec()), 5)
+            .unwrap();
+        let mut back = Vec::new();
+        sp.file.read_to_end(&mut back).unwrap();
+        assert_eq!(back, b"hello");
+
+        // 2. Remote `0x05` cancel is disabled by default (`allow_remove_jobs == false`).
+        let cfg_default = test_cfg(1, 1024);
+        assert!(!cfg_default.allow_remove_jobs);
+        let mut out_disabled = Vec::new();
+        assert_eq!(
+            session(
+                &cfg_default,
+                &mut Cursor::new(b"\x05office victim 11\n".to_vec()),
+                &mut out_disabled,
+            ),
+            std::process::ExitCode::SUCCESS
+        );
+        assert_eq!(out_disabled, vec![1]);
+
+        // 3. When explicitly enabled, control-only `agent` falls back to `"lpd"`.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let (_, body) = read_http_req(&mut s);
+            let (req, _) = ipp_codec::decode(&body).unwrap();
+            assert_eq!(req.code, ops::op::CANCEL_JOB);
+            assert_eq!(
+                req.find(tags::OPERATION, "requesting-user-name")
+                    .unwrap()
+                    .values[0],
+                Value::Name(Text::from("lpd"))
+            );
+            // Also reply with a `100 Continue` interim response before `200 OK`!
+            let enc = ipp_codec::encode(&IppMessage::new(ops::status::OK)).unwrap();
+            let resp = format!(
+                "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+                enc.len()
+            );
+            s.write_all(resp.as_bytes()).unwrap();
+            s.write_all(&enc).unwrap();
+        });
+        let cfg_allow = test_cfg_allow_remove(port, 1024);
+        let mut out_ctl_agent = Vec::new();
+        assert_eq!(
+            session(
+                &cfg_allow,
+                &mut Cursor::new(b"\x05office \x07\x01 99\n".to_vec()),
+                &mut out_ctl_agent,
+            ),
+            std::process::ExitCode::SUCCESS
+        );
+        assert_eq!(out_ctl_agent, vec![0]);
+        srv.join().unwrap();
+
+        // 4. Bounded `1xx` interim response handling (> MAX_INTERIM_RESPONSES fails closed).
+        let mut many_100 = Vec::new();
+        for _ in 0..=MAX_INTERIM_RESPONSES {
+            many_100.extend_from_slice(b"HTTP/1.1 100 Continue\r\n\r\n");
+        }
+        many_100.extend_from_slice(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+        assert!(read_http_response_body(&mut Cursor::new(many_100)).is_none());
+
+        // 5. `EINTR` retries cleanly in `fill_exact` and `read_http_line`.
+        let mut sp2 = TempSpool::create(priv_dir.path()).unwrap();
+        let mut flaky = FlakyEintrReader {
+            data: b"retry-ok",
+            pos: 0,
+            flip: false,
+        };
+        sp2.fill_exact(&mut flaky, 8).unwrap();
+        let mut got = Vec::new();
+        sp2.file.read_to_end(&mut got).unwrap();
+        assert_eq!(got, b"retry-ok");
+
+        let mut flaky_http = FlakyEintrReader {
+            data: b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc",
+            pos: 0,
+            flip: false,
+        };
+        assert_eq!(
+            read_http_response_body(&mut flaky_http).as_deref(),
+            Some(b"abc".as_slice())
+        );
     }
 }

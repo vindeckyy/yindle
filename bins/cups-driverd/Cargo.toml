@@ -9,3 +9,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+sys = { path = "../../crates/sys", package = "yindle-sys" }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
