@@ -266,10 +266,18 @@ dependencies = [
 [[package]]
 name = "cups-deviced"
 version = "0.1.2"
+dependencies = [
+ "cups-config",
+ "yindle-sys",
+]
 
 [[package]]
 name = "cups-driverd"
 version = "0.1.2"
+dependencies = [
+ "libc",
+ "yindle-sys",
+]
 
 [[package]]
 name = "cups-exec"
@@ -292,6 +300,8 @@ name = "cups-lpd"
 version = "0.1.2"
 dependencies = [
  "ipp-codec",
+ "libc",
+ "yindle-sys",
 ]
 
 [[package]]
