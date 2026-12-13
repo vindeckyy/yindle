@@ -8,9 +8,11 @@
 use std::collections::HashMap;
 use std::ffi::{CStr, CString};
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
+use std::process::Command;
 
 use crate::nss::name_of_uid;
 
@@ -1636,4 +1638,202 @@ pub(crate) fn execve_verified_fallback(
     // SAFETY: `c_path`, `argv_ptrs`, and `env_ptrs` are valid NUL-terminated arrays.
     let _ = unsafe { libc::execve(c_path.as_ptr(), argv_ptrs.as_ptr(), env_ptrs.as_ptr()) };
     Err(io::Error::last_os_error())
+}
+
+// ---------------------------------------------------------------------------
+// Safe POSIX signaling (`kill_pid` / `kill_process_group`) and child FD wiring
+// (`wire_child_fds`) for `#![forbid(unsafe_code)]` callers (BUG-14 / BUG-91)
+// ---------------------------------------------------------------------------
+
+/// POSIX `SIGTERM` signal number for [`kill_pid`] / [`kill_process_group`].
+pub const SIGTERM: i32 = libc::SIGTERM;
+/// POSIX `SIGKILL` signal number for [`kill_pid`] / [`kill_process_group`].
+pub const SIGKILL: i32 = libc::SIGKILL;
+/// POSIX `SIGINT` signal number for [`kill_pid`] / [`kill_process_group`].
+pub const SIGINT: i32 = libc::SIGINT;
+/// POSIX `SIGHUP` signal number for [`kill_pid`] / [`kill_process_group`].
+pub const SIGHUP: i32 = libc::SIGHUP;
+
+/// Deliver signal `sig` to a single process `pid` via `kill(2)`.
+///
+/// Strictly rejects `pid <= 1`, `pid > i32::MAX`, and `sig < 0` with
+/// `io::ErrorKind::InvalidInput` so `kill(0, ...)`, `kill(-1, ...)`, and
+/// `kill(1, ...)` can never fire.
+pub fn kill_pid(pid: u32, sig: i32) -> io::Result<()> {
+    if pid <= 1 || sig < 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("refusing to signal unsafe pid {pid} with sig {sig}"),
+        ));
+    }
+    let raw_pid = libc::pid_t::try_from(pid).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("pid {pid} exceeds pid_t::MAX"),
+        )
+    })?;
+    // SAFETY: `raw_pid > 1` and `sig >= 0`; `kill(2)` has no memory-safety preconditions.
+    if unsafe { libc::kill(raw_pid, sig as libc::c_int) } == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// Deliver signal `sig` to process group `pgid` via `killpg(2)`.
+///
+/// Strictly rejects `pgid <= 1`, `pgid > i32::MAX`, and `sig < 0` with
+/// `io::ErrorKind::InvalidInput` so `kill(0, ...)` (caller's process group)
+/// and `kill(-1, ...)` (broadcast to all processes, which `killpg(1, ...)`
+/// triggers on POSIX) can never fire.
+pub fn kill_process_group(pgid: u32, sig: i32) -> io::Result<()> {
+    if pgid <= 1 || sig < 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("refusing to signal unsafe process group {pgid} with sig {sig}"),
+        ));
+    }
+    let raw_pgid = libc::pid_t::try_from(pgid).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("pgid {pgid} exceeds pid_t::MAX"),
+        )
+    })?;
+    // SAFETY: `raw_pgid > 1` and `sig >= 0`; `killpg(2)` has no memory-safety preconditions.
+    if unsafe { libc::killpg(raw_pgid, sig as libc::c_int) } == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// Duplicate each `(src, dst)` descriptor pair onto exact target descriptor
+/// `dst` with `FD_CLOEXEC` cleared on `dst`, resolving any collision where a
+/// source descriptor equals another mapping's target descriptor via temporary
+/// `fcntl(F_DUPFD_CLOEXEC, max_dst + 1)`.
+///
+/// Async-signal-safe: performs zero heap allocations and invokes only `fcntl`
+/// and `dup2` (retrying `EINTR`).
+///
+/// SAFETY: caller must ensure all `src` descriptors are live open descriptors,
+/// all `dst` descriptors are non-negative and distinct, and `pairs` is invoked
+/// in an isolated child process (or on test-owned descriptors).
+pub(crate) unsafe fn apply_child_fd_mappings(pairs: &mut [(RawFd, RawFd)]) -> io::Result<()> {
+    let mut max_dst: RawFd = 2;
+    for &(_, dst) in pairs.iter() {
+        if dst > max_dst {
+            max_dst = dst;
+        }
+    }
+    let min_temp_fd = max_dst
+        .checked_add(1)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "target fd overflow"))?;
+
+    // Phase 1: move any source FD that collides with another mapping's target FD
+    // to a temporary `FD_CLOEXEC` descriptor strictly above `max_dst`.
+    for i in 0..pairs.len() {
+        let src = pairs[i].0;
+        let collides = pairs
+            .iter()
+            .enumerate()
+            .any(|(j, &(_, dst))| j != i && dst == src);
+        if collides {
+            // SAFETY: `F_DUPFD_CLOEXEC` duplicates `src` to an unused fd `>= min_temp_fd`
+            // with `FD_CLOEXEC` set atomically; async-signal-safe.
+            let tmp = unsafe { libc::fcntl(src, libc::F_DUPFD_CLOEXEC, min_temp_fd) };
+            if tmp < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            pairs[i].0 = tmp;
+        }
+    }
+
+    // Phase 2: place every source onto its exact target FD with `FD_CLOEXEC` cleared.
+    for &(src, dst) in pairs.iter() {
+        if src == dst {
+            // `dup2(fd, fd)` is a no-op and preserves `FD_CLOEXEC`; clear it explicitly.
+            // SAFETY: `fcntl(F_GETFD/F_SETFD)` on live fd `dst` is async-signal-safe.
+            let flags = unsafe { libc::fcntl(dst, libc::F_GETFD) };
+            if flags < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if (flags & libc::FD_CLOEXEC) != 0
+                // SAFETY: clearing `FD_CLOEXEC` on live fd `dst` is async-signal-safe.
+                && unsafe { libc::fcntl(dst, libc::F_SETFD, flags & !libc::FD_CLOEXEC) } != 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+        } else {
+            loop {
+                // SAFETY: `dup2` is async-signal-safe and atomically clears `FD_CLOEXEC` on `dst`.
+                if unsafe { libc::dup2(src, dst) } >= 0 {
+                    break;
+                }
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() != Some(libc::EINTR) {
+                    return Err(err);
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Wire exact child file descriptors (e.g. CUPS backchannel fd 3 and
+/// sidechannel fd 4) onto `cmd` via a collision-free, async-signal-safe
+/// `pre_exec` hook.
+///
+/// Behavior and invariants:
+/// - Validates upfront that all target FDs are non-negative and distinct
+///   (returning `InvalidInput` otherwise) and ensures every source [`OwnedFd`]
+///   has `FD_CLOEXEC` set in the parent so unrelated threads/spawns never leak it.
+/// - Handles arbitrary collisions between source and target FDs (including
+///   swap cycles like `(3 -> 4, 4 -> 3)` and chains like `(3 -> 4, 4 -> 5)`)
+///   via temporary `fcntl(F_DUPFD_CLOEXEC, ...)` above all target FDs.
+/// - Clears `FD_CLOEXEC` on every target FD in the child while keeping source
+///   and temporary FDs `FD_CLOEXEC` so they close automatically on `exec`.
+/// - `mappings` are moved into `cmd` and closed in the parent when `cmd` is
+///   dropped; callers should drop `cmd` promptly after `cmd.spawn()` so pipe
+///   write/read ends do not remain open in the parent.
+pub fn wire_child_fds(cmd: &mut Command, mappings: Vec<(OwnedFd, RawFd)>) -> io::Result<()> {
+    if mappings.is_empty() {
+        return Ok(());
+    }
+    for (i, (src, dst)) in mappings.iter().enumerate() {
+        if *dst < 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("target fd must be non-negative (got {dst})"),
+            ));
+        }
+        if mappings[..i].iter().any(|&(_, prev_dst)| prev_dst == *dst) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("duplicate target fd {dst} in wire_child_fds"),
+            ));
+        }
+        if !crate::systemd::set_cloexec(src.as_raw_fd()) {
+            return Err(io::Error::last_os_error());
+        }
+    }
+
+    // Pre-allocate `(src, dst)` scratch buffer in the parent so `pre_exec`
+    // performs zero heap allocations (async-signal-safe).
+    let mut pairs: Vec<(RawFd, RawFd)> = mappings
+        .iter()
+        .map(|(src, dst)| (src.as_raw_fd(), *dst))
+        .collect();
+
+    // SAFETY: the `pre_exec` closure performs only async-signal-safe `fcntl`
+    // and `dup2` syscalls on pre-validated, live `OwnedFd`s owned by the closure.
+    unsafe {
+        cmd.pre_exec(move || {
+            let _keep_alive = &mappings;
+            // SAFETY: all `src` FDs in `pairs` remain live via `_keep_alive`,
+            // and all `dst` FDs were validated non-negative and distinct above.
+            apply_child_fd_mappings(&mut pairs)
+        });
+    }
+    Ok(())
 }

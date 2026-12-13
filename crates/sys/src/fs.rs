@@ -8,7 +8,7 @@
 use std::ffi::CString;
 use std::fs::{DirBuilder, File};
 use std::io::{self, Read, Write};
-use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Component, Path, PathBuf};
@@ -28,11 +28,11 @@ fn path_to_cstring(path: &Path) -> io::Result<CString> {
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains interior NUL"))
 }
 
-fn fstat_fd(fd: &OwnedFd) -> io::Result<libc::stat> {
+fn fstat_fd(fd: impl AsFd) -> io::Result<libc::stat> {
     // SAFETY: `libc::stat` is a plain POD struct.
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     // SAFETY: `fd` is a valid open descriptor and `st` is writable.
-    if unsafe { libc::fstat(fd.as_raw_fd(), &raw mut st) } != 0 {
+    if unsafe { libc::fstat(fd.as_fd().as_raw_fd(), &raw mut st) } != 0 {
         return Err(io::Error::last_os_error());
     }
     Ok(st)
@@ -654,11 +654,87 @@ pub(crate) fn try_lock_exclusive_fd(fd: libc::c_int) -> io::Result<bool> {
     }
 }
 
+/// Acquire a blocking exclusive advisory lock (`flock(LOCK_EX)`) on an open
+/// file or directory descriptor, retrying on `EINTR`.
+pub fn flock_exclusive(fd: impl AsFd) -> io::Result<()> {
+    let raw = fd.as_fd().as_raw_fd();
+    loop {
+        // SAFETY: `flock(2)` operates on the live descriptor `raw` with plain integer flags.
+        if unsafe { libc::flock(raw, libc::LOCK_EX) } == 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::EINTR) {
+            return Err(err);
+        }
+    }
+}
+
+/// Release an advisory lock (`flock(LOCK_UN)`) on an open file or directory
+/// descriptor, retrying on `EINTR`.
+pub fn flock_unlock(fd: impl AsFd) -> io::Result<()> {
+    let raw = fd.as_fd().as_raw_fd();
+    loop {
+        // SAFETY: `flock(2)` operates on the live descriptor `raw` with plain integer flags.
+        if unsafe { libc::flock(raw, libc::LOCK_UN) } == 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::EINTR) {
+            return Err(err);
+        }
+    }
+}
+
+/// RAII guard for an exclusive advisory lock (`flock(LOCK_EX)`) tied to the
+/// lifetime of an open file or directory descriptor.
+///
+/// Releases the lock via `flock(LOCK_UN)` on [`Drop`]. Because the guard holds
+/// only a shared [`BorrowedFd`], callers can continue using `&file` for
+/// `metadata()`, `set_permissions()`, `sync_all()`, and `openat_*` calls while
+/// holding the lock.
+#[derive(Debug)]
+pub struct FlockGuard<'a> {
+    fd: BorrowedFd<'a>,
+}
+
+impl<'a> FlockGuard<'a> {
+    /// Acquire a blocking exclusive advisory lock (`flock(LOCK_EX)`) on `fd`,
+    /// retrying `EINTR`.
+    pub fn lock_exclusive(fd: &'a impl AsFd) -> io::Result<Self> {
+        let borrowed = fd.as_fd();
+        flock_exclusive(borrowed)?;
+        Ok(Self { fd: borrowed })
+    }
+
+    /// Attempt to acquire a non-blocking exclusive advisory lock
+    /// (`flock(LOCK_EX | LOCK_NB)`) on `fd`, retrying `EINTR`.
+    ///
+    /// Returns `Ok(Some(guard))` if acquired or `Ok(None)` if another open file
+    /// description already holds the lock (`EWOULDBLOCK`).
+    pub fn try_lock_exclusive(fd: &'a impl AsFd) -> io::Result<Option<Self>> {
+        let borrowed = fd.as_fd();
+        if try_lock_exclusive_fd(borrowed.as_raw_fd())? {
+            Ok(Some(Self { fd: borrowed }))
+        } else {
+            Ok(None)
+        }
+    }
+}
+
+impl Drop for FlockGuard<'_> {
+    fn drop(&mut self) {
+        let _ = flock_unlock(self.fd);
+    }
+}
+
 /// Open an existing directory without following a trailing symlink
 /// (`O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`).
 ///
-/// Fails with `ELOOP` if `path` is a symlink and `ENOTDIR` if it is not a directory.
-pub fn open_dir_nofollow(path: impl AsRef<Path>) -> io::Result<OwnedFd> {
+/// Returns a [`File`] (implementing [`AsFd`], `metadata()`, `set_permissions()`,
+/// and `sync_all()`) and works across Linux, macOS, and BSDs. Fails with `ELOOP`
+/// if `path` is a symlink and `ENOTDIR` if it is not a directory.
+pub fn open_dir_nofollow(path: impl AsRef<Path>) -> io::Result<File> {
     let c_path = path_to_cstring(path.as_ref())?;
     let flags =
         libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
@@ -668,7 +744,7 @@ pub fn open_dir_nofollow(path: impl AsRef<Path>) -> io::Result<OwnedFd> {
         return Err(io::Error::last_os_error());
     }
     // SAFETY: `raw` is a newly opened valid directory file descriptor.
-    Ok(unsafe { OwnedFd::from_raw_fd(raw) })
+    Ok(File::from(unsafe { OwnedFd::from_raw_fd(raw) }))
 }
 
 /// Open a single direct child entry `name` relative to directory descriptor `dir`

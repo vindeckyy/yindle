@@ -25,11 +25,11 @@ mod termios;
 
 #[cfg(unix)]
 pub use fs::{
-    atomic_write_secure, clear_nonblock, create_dir_all_secure, fill_random, open_append_nofollow,
-    open_char_device_noctty, open_char_device_nonblock, open_dir_nofollow, open_no_symlinks,
-    open_nofollow, open_readonly_nofollow, open_write_nofollow, openat_nofollow,
-    openat_regular_nofollow, read_file_at_nofollow_bounded, read_file_nofollow_bounded,
-    rename_noreplace, try_lock_exclusive, TempDir,
+    atomic_write_secure, clear_nonblock, create_dir_all_secure, fill_random, flock_exclusive,
+    flock_unlock, open_append_nofollow, open_char_device_noctty, open_char_device_nonblock,
+    open_dir_nofollow, open_no_symlinks, open_nofollow, open_readonly_nofollow,
+    open_write_nofollow, openat_nofollow, openat_regular_nofollow, read_file_at_nofollow_bounded,
+    read_file_nofollow_bounded, rename_noreplace, try_lock_exclusive, FlockGuard, TempDir,
 };
 #[cfg(unix)]
 pub use net::{local_interfaces, peer_cred, socket_family, LocalInterface};
@@ -48,11 +48,12 @@ pub use pam::{
 #[cfg(unix)]
 pub use sandbox::{
     apply_landlock, apply_landlock_rules, apply_landlock_with_net, apply_network_seccomp,
-    current_euid_egid, drop_privileges, egid, euid, execveat_fd, landlock_abi_version,
-    landlock_access, landlock_net_access, open_exec_nofollow, path_has_dot_components,
-    require_landlock_enforced, set_nice, set_no_new_privs, set_non_dumpable, set_rlimits,
-    set_umask, ExecutableFd, LandlockPathRule, LandlockRule, LandlockStatus, NetworkPolicy,
-    Rlimits, SeccompStatus,
+    current_euid_egid, drop_privileges, egid, euid, execveat_fd, kill_pid, kill_process_group,
+    landlock_abi_version, landlock_access, landlock_net_access, open_exec_nofollow,
+    path_has_dot_components, require_landlock_enforced, set_nice, set_no_new_privs,
+    set_non_dumpable, set_rlimits, set_umask, wire_child_fds, ExecutableFd, LandlockPathRule,
+    LandlockRule, LandlockStatus, NetworkPolicy, Rlimits, SeccompStatus, SIGHUP, SIGINT, SIGKILL,
+    SIGTERM,
 };
 #[cfg(unix)]
 pub use systemd::{
@@ -2963,5 +2964,261 @@ mod tests {
 
         // try_drain on invalid fd returns Err cleanly.
         assert!(Termios::try_drain(-1).is_err());
+    }
+
+    #[test]
+    fn signal_helpers_guard_unsafe_ids_and_terminate_child_and_pgrp() {
+        use std::os::unix::process::CommandExt;
+        use std::process::{Command, Stdio};
+
+        // Guard strictly against pid/pgid 0, 1, > i32::MAX, and negative signals.
+        let over_max = u32::try_from(i32::MAX).unwrap() + 1;
+        for bad_id in [0u32, 1, over_max, u32::MAX] {
+            assert_eq!(
+                kill_pid(bad_id, SIGTERM).unwrap_err().kind(),
+                std::io::ErrorKind::InvalidInput
+            );
+            assert_eq!(
+                kill_process_group(bad_id, SIGTERM).unwrap_err().kind(),
+                std::io::ErrorKind::InvalidInput
+            );
+        }
+        assert_eq!(
+            kill_pid(12345, -1).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            kill_process_group(12345, -1).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        assert_eq!(SIGTERM, libc::SIGTERM);
+        assert_eq!(SIGKILL, libc::SIGKILL);
+        assert_eq!(SIGINT, libc::SIGINT);
+        assert_eq!(SIGHUP, libc::SIGHUP);
+
+        // Real child termination via `kill_pid`.
+        let mut child = Command::new("/bin/sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn sleep");
+        kill_pid(child.id(), SIGTERM).expect("kill_pid SIGTERM");
+        let status = child.wait().expect("wait child");
+        assert!(!status.success());
+
+        // Real process-group termination via `kill_process_group`.
+        let mut grp_leader = Command::new("/bin/sh")
+            .args(["-c", "sleep 30 & wait"])
+            .process_group(0)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn pgrp leader");
+        let pgid = grp_leader.id();
+        kill_process_group(pgid, SIGKILL).expect("kill_process_group SIGKILL");
+        let grp_status = grp_leader.wait().expect("wait pgrp leader");
+        assert!(!grp_status.success());
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn wire_child_fds_subprocess_and_collision_handling() {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        fn make_pipe() -> (OwnedFd, OwnedFd) {
+            let mut fds = [0i32; 2];
+            // SAFETY: `fds` is a valid 2-int array for `pipe(2)`.
+            assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+            // SAFETY: `fds[0]` and `fds[1]` are newly opened distinct descriptors.
+            unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) }
+        }
+
+        // Validation: empty mappings ok; negative target or duplicate target rejected.
+        let mut check_cmd = Command::new("/bin/true");
+        wire_child_fds(&mut check_cmd, Vec::new()).expect("empty mappings ok");
+        let (r_bad, _w_bad) = make_pipe();
+        assert_eq!(
+            wire_child_fds(&mut check_cmd, vec![(r_bad, -1)])
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        let (r_dup1, _w_dup1) = make_pipe();
+        let (r_dup2, _w_dup2) = make_pipe();
+        assert_eq!(
+            wire_child_fds(&mut check_cmd, vec![(r_dup1, 3), (r_dup2, 3)])
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+
+        // Subprocess read from exact fd 3 (backchannel) and fd 4 (sidechannel).
+        let (r3, w3) = make_pipe();
+        let (r4, w4) = make_pipe();
+        let mut f3 = std::fs::File::from(w3);
+        let mut f4 = std::fs::File::from(w4);
+        f3.write_all(b"BC-PAYLOAD").unwrap();
+        drop(f3);
+        f4.write_all(b"SC-PAYLOAD").unwrap();
+        drop(f4);
+
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", r#"printf "%s|%s" "$(cat <&3)" "$(cat <&4)""#])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        wire_child_fds(&mut cmd, vec![(r3, 3), (r4, 4)]).expect("wire_child_fds 3 & 4");
+        let child = cmd.spawn().expect("spawn sh reading fd 3 & 4");
+        drop(cmd);
+        let out = child.wait_with_output().expect("wait sh");
+        assert!(
+            out.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(out.stdout, b"BC-PAYLOAD|SC-PAYLOAD");
+
+        // Subprocess write to fd 3; dropping `cmd` closes parent's write end so parent observes EOF.
+        let (parent_r, child_w) = make_pipe();
+        let mut wcmd = Command::new("/bin/sh");
+        wcmd.args(["-c", "printf 'FROM-CHILD-FD3' >&3"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        wire_child_fds(&mut wcmd, vec![(child_w, 3)]).expect("wire_child_fds write fd 3");
+        let mut wchild = wcmd.spawn().expect("spawn sh writing fd 3");
+        drop(wcmd);
+        let mut buf = String::new();
+        std::fs::File::from(parent_r)
+            .read_to_string(&mut buf)
+            .unwrap();
+        assert!(wchild.wait().unwrap().success());
+        assert_eq!(buf, "FROM-CHILD-FD3");
+
+        // Deterministic collision test: exact swap cycle `(210 -> 211, 211 -> 210)`,
+        // identity `(212 -> 212)` with `FD_CLOEXEC` clearing, and chain `(213 -> 214, 214 -> 215)`.
+        let payloads = ["SWAP_A", "SWAP_B", "IDENT_C", "CHAIN_1", "CHAIN_2"];
+        let mut pipes = Vec::new();
+        for p in payloads {
+            let (r, w) = make_pipe();
+            let mut wf = std::fs::File::from(w);
+            wf.write_all(p.as_bytes()).unwrap();
+            drop(wf);
+            pipes.push(r);
+        }
+        let slots = [210, 211, 212, 213, 214, 215];
+        // SAFETY: placing test-owned pipe read ends on private high FD slots 210..=214.
+        unsafe {
+            for &s in &slots {
+                libc::close(s);
+            }
+            for (idx, p) in pipes.iter().enumerate() {
+                let target = slots[idx];
+                assert_eq!(libc::dup2(p.as_raw_fd(), target), target);
+                assert!(systemd::set_cloexec(target));
+            }
+        }
+        drop(pipes);
+
+        let mut pairs = [(210, 211), (211, 210), (212, 212), (213, 214), (214, 215)];
+        // SAFETY: all source FDs 210..=214 are live test-owned pipe fds and targets are distinct.
+        unsafe {
+            sandbox::apply_child_fd_mappings(&mut pairs).expect("apply_child_fd_mappings");
+        }
+        // Close any temporary relocated descriptors (`> 215`) created during Phase 1.
+        for &(src, _) in &pairs {
+            if src > 215 {
+                // SAFETY: `src` is a temporary FD_CLOEXEC duplicate owned by this test.
+                unsafe {
+                    let fl = libc::fcntl(src, libc::F_GETFD);
+                    assert_ne!(fl & libc::FD_CLOEXEC, 0, "temp fd must be FD_CLOEXEC");
+                    libc::close(src);
+                }
+            }
+        }
+        // Close original fd 213 (was only a source, not a target).
+        // SAFETY: closing test-owned fd 213.
+        unsafe {
+            libc::close(213);
+        }
+
+        for (fd_num, expected) in [
+            (210, "SWAP_B"),
+            (211, "SWAP_A"),
+            (212, "IDENT_C"),
+            (214, "CHAIN_1"),
+            (215, "CHAIN_2"),
+        ] {
+            // SAFETY: `fd_num` is a live mapped target fd owned by this test.
+            let fl = unsafe { libc::fcntl(fd_num, libc::F_GETFD) };
+            assert_eq!(
+                fl & libc::FD_CLOEXEC,
+                0,
+                "target fd {fd_num} must have FD_CLOEXEC cleared"
+            );
+            // SAFETY: taking ownership of test fd `fd_num` to read and close it.
+            let mut f = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(fd_num) });
+            let mut got = String::new();
+            f.read_to_string(&mut got).unwrap();
+            assert_eq!(got, expected, "mismatch on mapped target fd {fd_num}");
+        }
+    }
+
+    #[test]
+    fn open_dir_nofollow_file_and_flock_guard_serialization() {
+        let tmp = TempDir::new("yindle-flock-").expect("TempDir::new");
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let child_file = root.join("cert.pem");
+        atomic_write_secure(&child_file, b"CERT-DATA", 0o600, false).unwrap();
+
+        // `open_dir_nofollow` returns `std::fs::File` supporting metadata + AsFd + flock.
+        let dir1: std::fs::File = open_dir_nofollow(&root).expect("open_dir_nofollow 1");
+        let dir2: std::fs::File = open_dir_nofollow(&root).expect("open_dir_nofollow 2");
+        assert!(dir1.metadata().unwrap().is_dir());
+
+        // `FlockGuard::lock_exclusive` holds lock while `&dir1` stays usable for openat/metadata.
+        let guard = FlockGuard::lock_exclusive(&dir1).expect("FlockGuard::lock_exclusive");
+        assert!(dir1.metadata().unwrap().is_dir());
+        assert_eq!(
+            read_file_at_nofollow_bounded(&dir1, "cert.pem", 64).unwrap(),
+            b"CERT-DATA"
+        );
+        // Contended second descriptor sees `Ok(None)` via non-blocking try_lock_exclusive.
+        assert!(FlockGuard::try_lock_exclusive(&dir2)
+            .expect("try_lock_exclusive contended")
+            .is_none());
+        drop(guard);
+
+        // Once guard drops, second descriptor acquires immediately.
+        let guard2 = FlockGuard::try_lock_exclusive(&dir2)
+            .expect("try_lock_exclusive uncontended")
+            .expect("expected lock after guard drop");
+        assert!(FlockGuard::try_lock_exclusive(&dir1)
+            .expect("contended from dir1")
+            .is_none());
+        drop(guard2);
+
+        // Manual `flock_exclusive` + `flock_unlock` works across threads.
+        flock_exclusive(&dir1).expect("flock_exclusive");
+        assert!(!try_lock_exclusive(&dir2).unwrap());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let t = std::thread::spawn(move || {
+            flock_exclusive(&dir2).expect("blocking flock_exclusive in worker");
+            tx.send(()).unwrap();
+            flock_unlock(&dir2).expect("flock_unlock in worker");
+        });
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(30))
+                .is_err(),
+            "worker must block while dir1 holds flock"
+        );
+        flock_unlock(&dir1).expect("flock_unlock");
+        rx.recv_timeout(std::time::Duration::from_secs(2))
+            .expect("worker should acquire lock promptly after unlock");
+        t.join().unwrap();
     }
 }
