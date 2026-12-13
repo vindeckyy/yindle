@@ -2333,4 +2333,128 @@ mod tests {
             Some(ops::op::GET_PRINT_SUPPORT_FILES)
         );
     }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn empty_groups_separators_and_oob_text_coercion_roundtrip() {
+        let roundtrip = |raw: &[u8]| -> IppMessage {
+            let (msg, off) = decode(raw).expect("decode should succeed");
+            assert_eq!(off, raw.len());
+            let reencoded = encode(&msg).expect("re-encode should succeed");
+            let (msg2, off2) = decode(&reencoded).expect("re-decode should succeed");
+            assert_eq!(off2, reencoded.len());
+            assert_eq!(msg2, msg);
+            msg
+        };
+
+        // 1. Trailing empty group delimiter (fuzzer regression: `0x05 0x03`).
+        let mut trailing = vec![2, 0, 0, 0, 0, 0, 0, 12, tags::JOB, tags::INTEGER, 0, 6];
+        trailing.extend_from_slice(b"job-id");
+        trailing.extend_from_slice(&[0, 4, 0, 0, 0, 1, tags::UNSUPPORTED_GROUP, tags::END]);
+        let m1 = roundtrip(&trailing);
+        assert_eq!(m1.groups.len(), 1);
+        assert_eq!(m1.groups[0].tag, tags::JOB);
+
+        // 2. Leading repeated group delimiter before any attribute (`0x02 0x02 <attr> 0x03`).
+        let leading_dup = [
+            2,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            1,
+            tags::JOB,
+            tags::JOB,
+            tags::INTEGER,
+            0,
+            1,
+            b'a',
+            0,
+            4,
+            0,
+            0,
+            0,
+            7,
+            tags::END,
+        ];
+        let m2 = roundtrip(&leading_dup);
+        assert_eq!(m2.groups.len(), 1);
+        assert_eq!(m2.groups[0].attributes.len(), 1);
+
+        // 3. Empty intervening group between two same-tag groups (`0x02 <a> 0x05 0x02 <b> 0x03`).
+        let empty_mid = [
+            2,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            1,
+            tags::JOB,
+            tags::INTEGER,
+            0,
+            1,
+            b'a',
+            0,
+            4,
+            0,
+            0,
+            0,
+            1,
+            tags::UNSUPPORTED_GROUP,
+            tags::JOB,
+            tags::INTEGER,
+            0,
+            1,
+            b'b',
+            0,
+            4,
+            0,
+            0,
+            0,
+            2,
+            tags::END,
+        ];
+        let m3 = roundtrip(&empty_mid);
+        assert_eq!(m3.groups.len(), 1);
+        assert_eq!(m3.groups[0].attributes.len(), 3);
+        assert!(m3.groups[0].attributes[1].is_separator());
+
+        // 4. Text-like attribute (`name`) followed by non-empty `no-value` continuation
+        //    must promote `attr.tag` to `TEXT` so re-encode/re-decode matches identically.
+        let oob_cont = [
+            2,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            1,
+            tags::JOB,
+            tags::NAME,
+            0,
+            1,
+            b'n',
+            0,
+            3,
+            b'f',
+            b'o',
+            b'o',
+            tags::NOVALUE,
+            0,
+            0,
+            0,
+            3,
+            b'b',
+            b'a',
+            b'r',
+            tags::END,
+        ];
+        let m4 = roundtrip(&oob_cont);
+        assert_eq!(m4.groups[0].attributes[0].tag, tags::TEXT);
+    }
 }

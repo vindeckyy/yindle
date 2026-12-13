@@ -505,6 +505,7 @@ impl<'a> Decoder<'a> {
     fn groups(&mut self, depth: usize) -> Result<Vec<Group>, CodecError> {
         let mut groups: Vec<Group> = Vec::new();
         let mut curtag = tags::ZERO;
+        let mut pending_sep = false;
         let mut current: Option<usize> = None; // index into current group's attrs
         let mut done = false;
 
@@ -521,17 +522,17 @@ impl<'a> Decoder<'a> {
             }
             if tags::is_group_tag(tag) {
                 if curtag == tag {
-                    // Repeated delimiter for the same group → separator.
+                    // Repeated delimiter for the same group → separator (only recorded once
+                    // the group holds an attribute, matching libcups `ippReadIO` and
+                    // `encode_group()`).
                     self.count_attr(at)?;
-                    groups
-                        .last_mut()
-                        .expect("curtag set implies a group exists")
-                        .attributes
-                        .push(Attribute::separator());
+                    if let Some(last) = groups.last_mut().filter(|g| g.tag == tag) {
+                        last.attributes.push(Attribute::separator());
+                    }
                 } else {
                     self.count_group(at)?;
-                    groups.push(Group::new(tag));
                     curtag = tag;
+                    pending_sep = groups.last().is_some_and(|g| g.tag == tag);
                 }
                 current = None;
                 continue;
@@ -587,10 +588,22 @@ impl<'a> Decoder<'a> {
                 if !is_valid_keyword(name) {
                     return Err(CodecError::InvalidName { at });
                 }
+                if curtag == tags::ZERO {
+                    return Err(CodecError::ValueWithoutAttribute { at });
+                }
+                if pending_sep {
+                    self.count_attr(at)?;
+                    pending_sep = false;
+                    groups
+                        .last_mut()
+                        .expect("pending_sep implies last group matches curtag")
+                        .attributes
+                        .push(Attribute::separator());
+                } else if groups.last().is_none_or(|g| g.tag != curtag) {
+                    groups.push(Group::new(curtag));
+                }
                 self.count_attr(at)?;
-                let group = groups
-                    .last_mut()
-                    .ok_or(CodecError::ValueWithoutAttribute { at })?;
+                let group = groups.last_mut().expect("group materialized above");
                 group
                     .attributes
                     .push(Attribute::new(Text(name.to_vec()), tag, Vec::new()));
@@ -732,9 +745,7 @@ impl<'a> Decoder<'a> {
                     Ok(out_of_band_value(t))
                 } else if attr.values.is_empty() || tags::is_textlike(attr.tag) {
                     self.account_string(n, at)?;
-                    if attr.values.is_empty() {
-                        attr.tag = tags::TEXT;
-                    }
+                    attr.tag = tags::TEXT;
                     Ok(Value::Text(Text(self.take(n)?.to_vec())))
                 } else {
                     Err(CodecError::BadValueLength {
