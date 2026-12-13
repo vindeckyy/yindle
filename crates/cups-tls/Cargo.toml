@@ -16,6 +16,7 @@ workspace = true
 
 [dependencies]
 rcgen = { version = "0.14.7", default-features = false, features = ["aws_lc_rs", "pem", "zeroize"] }
-rustls = "0.23.46"
-tokio-rustls = "0.26.6"
+rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs", "logging", "prefer-post-quantum", "std", "tls12"] }
+sys = { path = "../sys", package = "yindle-sys" }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs", "logging", "tls12"] }
 zeroize = "1.9"
