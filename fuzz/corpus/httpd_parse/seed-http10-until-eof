@@ -1,0 +1,4 @@
+POST /printers/v10 HTTP/1.0
+Content-Type: application/ipp
+
+close-delimited-http-1.0-body-payload-0123456789

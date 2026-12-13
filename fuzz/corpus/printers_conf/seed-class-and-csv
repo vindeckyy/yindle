@@ -1,0 +1,17 @@
+<Printer alpha>
+DeviceURI socket://192.0.2.10:9100
+State Idle
+Accepting Yes
+</Printer>
+<Class office-pool>
+Info "Shared, Floor 3"
+Printer alpha
+Printer beta
+AllowUser "alice,bob",carol
+</Class>
+<Class loop-a>
+Printer loop-b
+</Class>
+<Class loop-b>
+Printer loop-a
+</Class>

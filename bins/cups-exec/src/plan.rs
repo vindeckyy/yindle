@@ -2,8 +2,7 @@
 //! ruleset planning for `cups-exec`.
 
 use std::collections::HashMap;
-use std::io::{self, Read};
-use std::os::unix::fs::MetadataExt;
+use std::io;
 use std::path::{Path, PathBuf};
 
 use sys::{landlock_access, path_has_dot_components, LandlockRule, Rlimits};
@@ -17,8 +16,12 @@ const MAX_PROFILE_BYTES: u64 = 64 * 1024;
 /// Parsed sandbox profile mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProfileMode {
-    /// No Landlock, seccomp, or `NO_NEW_PRIVS` enforcement (`none` / `off`).
-    Off,
+    /// No Landlock, seccomp, or `NO_NEW_PRIVS` enforcement (`none`/`off` for
+    /// filters; `off-backend`/`none-backend` for backends, `CRYPTO-15`).
+    Off {
+        /// `true` for backend processes (`off-backend` / `none-backend`).
+        is_backend: bool,
+    },
     /// Relaxed Landlock enforcement (`relaxed` / `relaxed-backend` / `relaxed-net-backend`).
     Relaxed {
         /// `true` for backend processes.
@@ -40,8 +43,9 @@ impl ProfileMode {
     #[must_use]
     pub const fn is_backend(self) -> bool {
         match self {
-            Self::Off => false,
-            Self::Relaxed { is_backend, .. } | Self::Strict { is_backend, .. } => is_backend,
+            Self::Off { is_backend }
+            | Self::Relaxed { is_backend, .. }
+            | Self::Strict { is_backend, .. } => is_backend,
         }
     }
 
@@ -50,7 +54,7 @@ impl ProfileMode {
     #[must_use]
     pub const fn allows_network(self) -> bool {
         match self {
-            Self::Off => true,
+            Self::Off { .. } => true,
             Self::Relaxed {
                 is_backend,
                 allow_network,
@@ -65,7 +69,7 @@ impl ProfileMode {
     /// Returns `true` if sandboxing (`NO_NEW_PRIVS` + Landlock + network confinement) is active.
     #[must_use]
     pub const fn is_enabled(self) -> bool {
-        !matches!(self, Self::Off)
+        !matches!(self, Self::Off { .. })
     }
 
     /// Returns `true` if this profile uses strict enforcement.
@@ -157,38 +161,19 @@ pub struct SandboxPlan {
     pub args: Vec<String>,
 }
 
-/// Parse effective `(uid, gid)` from `/proc/self/status` contents.
-#[must_use]
-pub fn parse_proc_status_ids(status: &str) -> Option<(u32, u32)> {
-    let mut eff_user = None;
-    let mut eff_group = None;
-    for line in status.lines() {
-        if let Some(rest) = line.strip_prefix("Uid:") {
-            eff_user = rest.split_whitespace().nth(1).and_then(|s| s.parse().ok());
-        } else if let Some(rest) = line.strip_prefix("Gid:") {
-            eff_group = rest.split_whitespace().nth(1).and_then(|s| s.parse().ok());
-        }
-    }
-    match (eff_user, eff_group) {
-        (Some(u), Some(g)) => Some((u, g)),
-        _ => None,
-    }
-}
-
-/// Return current process effective `(uid, gid)` safely.
+/// Return current process effective `(uid, gid)` directly via `geteuid(2)` /
+/// `getegid(2)` (`CRYPTO-33`; never parses `/proc/self/status`).
 #[must_use]
 pub fn current_euid_egid() -> (u32, u32) {
-    if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
-        if let Some(ids) = parse_proc_status_ids(&status) {
-            return ids;
-        }
-    }
-    std::fs::metadata("/proc/self").map_or((u32::MAX, u32::MAX), |m| (m.uid(), m.gid()))
+    sys::current_euid_egid()
 }
 
 fn parse_named_mode(token: &str) -> Option<ProfileMode> {
     match token.to_ascii_lowercase().as_str() {
-        "none" | "off" => Some(ProfileMode::Off),
+        "none" | "off" | "none-filter" | "off-filter" => {
+            Some(ProfileMode::Off { is_backend: false })
+        }
+        "none-backend" | "off-backend" => Some(ProfileMode::Off { is_backend: true }),
         "strict" | "strict-filter" => Some(ProfileMode::Strict {
             is_backend: false,
             allow_network: false,
@@ -218,6 +203,9 @@ fn parse_named_mode(token: &str) -> Option<ProfileMode> {
 }
 
 /// Parse a named profile or load a profile file from disk.
+///
+/// Enforces a strict `MAX_PROFILE_BYTES` cap (reading `MAX_PROFILE_BYTES + 1`
+/// and rejecting oversize profiles with `InvalidData`, `CRYPTO-33`).
 pub fn parse_profile(token: &str) -> io::Result<ProfileSpec> {
     if token.is_empty() || token.contains('\0') {
         return Err(io::Error::new(
@@ -232,9 +220,13 @@ pub fn parse_profile(token: &str) -> io::Result<ProfileSpec> {
 
     if token.starts_with('/') {
         let path = validate_abs_rule_path(token)?;
-        let file = sys::open_readonly_nofollow(&path)?;
-        let mut text = String::new();
-        file.take(MAX_PROFILE_BYTES).read_to_string(&mut text)?;
+        let bytes = sys::read_file_nofollow_bounded(&path, MAX_PROFILE_BYTES)?;
+        let text = String::from_utf8(bytes).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "sandbox profile file is not valid UTF-8",
+            )
+        })?;
         return parse_profile_text(&text);
     }
 
@@ -246,7 +238,7 @@ pub fn parse_profile(token: &str) -> io::Result<ProfileSpec> {
 
 /// Parse key-value directives from a sandbox profile file.
 ///
-/// Supports `mode=strict|relaxed|off|strict-backend|strict-net-backend|relaxed-backend|relaxed-net-backend`,
+/// Supports `mode=strict|relaxed|off|off-backend|strict-backend|strict-net-backend|relaxed-backend|relaxed-net-backend`,
 /// `allow-read=/path`, `allow-write=/path`, `allow-exec=/path`, `allow-network=true|false`,
 /// `require-landlock=true|false`, `umask=077`, `rlimit-cpu=N`, `rlimit-as=N`,
 /// `rlimit-fsize=N`, `rlimit-nofile=N`, `rlimit-nproc=N`, `rlimit-core=N`.
@@ -257,6 +249,7 @@ pub fn parse_profile_text(text: &str) -> io::Result<ProfileSpec> {
         is_backend: false,
         allow_network: false,
     });
+    let mut allow_network_override: Option<bool> = None;
     for raw in text.lines() {
         let line = raw.trim();
         if line.is_empty()
@@ -274,8 +267,34 @@ pub fn parse_profile_text(text: &str) -> io::Result<ProfileSpec> {
         };
         let key = key.trim().to_ascii_lowercase();
         let val = val.trim();
-        apply_profile_directive(&mut spec, &key, val)?;
+        apply_profile_directive(&mut spec, &mut allow_network_override, &key, val)?;
     }
+
+    // CRYPTO-33: Validate and apply `allow-network` after parsing the complete
+    // profile so directive order (`allow-network=true` before `mode=strict-backend`)
+    // does not cause false rejections.
+    if let Some(allow) = allow_network_override {
+        match &mut spec.mode {
+            ProfileMode::Strict {
+                is_backend,
+                allow_network,
+            }
+            | ProfileMode::Relaxed {
+                is_backend,
+                allow_network,
+            } => {
+                if allow && !*is_backend {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "allow-network=true is permitted only for backend profiles",
+                    ));
+                }
+                *allow_network = allow;
+            }
+            ProfileMode::Off { .. } => {}
+        }
+    }
+
     Ok(spec)
 }
 
@@ -290,7 +309,12 @@ fn parse_bool_field(key: &str, val: &str) -> io::Result<bool> {
     }
 }
 
-fn apply_profile_directive(spec: &mut ProfileSpec, key: &str, val: &str) -> io::Result<()> {
+fn apply_profile_directive(
+    spec: &mut ProfileSpec,
+    allow_network_override: &mut Option<bool>,
+    key: &str,
+    val: &str,
+) -> io::Result<()> {
     match key {
         "mode" => {
             spec.mode = parse_named_mode(val).ok_or_else(|| {
@@ -301,26 +325,7 @@ fn apply_profile_directive(spec: &mut ProfileSpec, key: &str, val: &str) -> io::
             })?;
         }
         "allow-network" => {
-            let allow = parse_bool_field(key, val)?;
-            match &mut spec.mode {
-                ProfileMode::Strict {
-                    is_backend,
-                    allow_network,
-                }
-                | ProfileMode::Relaxed {
-                    is_backend,
-                    allow_network,
-                } => {
-                    if allow && !*is_backend {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidInput,
-                            "allow-network=true is permitted only for backend profiles",
-                        ));
-                    }
-                    *allow_network = allow;
-                }
-                ProfileMode::Off => {}
-            }
+            *allow_network_override = Some(parse_bool_field(key, val)?);
         }
         "require-landlock" => spec.require_landlock = parse_bool_field(key, val)?,
         "umask" => {
@@ -662,6 +667,23 @@ pub fn resolve_backend_device_paths(device_uri: &str) -> Vec<PathBuf> {
     }
 }
 
+/// Return `true` when `device_uri` is a logical `usb://Make/Model?...` URI
+/// (requiring sysfs IEEE-1284 lookup and `/dev` directory enumeration, `BUG-41`).
+#[must_use]
+pub fn is_logical_usb_uri(device_uri: &str) -> bool {
+    if device_uri.bytes().any(|b| b == 0 || b < 0x20 || b == 0x7f) {
+        return false;
+    }
+    let Some((raw_scheme, raw_rest)) = device_uri.split_once(':') else {
+        return false;
+    };
+    if !raw_scheme.eq_ignore_ascii_case("usb") {
+        return false;
+    }
+    let without_query = raw_rest.split(['?', '#']).next().unwrap_or("");
+    without_query.starts_with("//") && !without_query.starts_with("///")
+}
+
 /// Build the full [`SandboxPlan`] (including Linux Landlock rules) from a parsed
 /// [`ExecRequest`] and environment snapshot.
 ///
@@ -703,8 +725,9 @@ fn build_landlock_rules<S: std::hash::BuildHasher>(
     let mut rules = Vec::new();
     let is_backend = req.profile.mode.is_backend();
     let is_relaxed = matches!(req.profile.mode, ProfileMode::Relaxed { .. });
+    let allows_network = req.profile.mode.allows_network();
 
-    push_system_rules(&mut rules, is_relaxed);
+    push_system_rules(&mut rules, is_relaxed, allows_network);
     push_cups_and_profile_rules(&mut rules, req, env, is_backend, is_relaxed)?;
 
     // Defense-in-depth (SBX-06): verify every rule path has no `.` / `..`.
@@ -722,7 +745,7 @@ fn build_landlock_rules<S: std::hash::BuildHasher>(
     Ok(rules)
 }
 
-fn push_system_rules(rules: &mut Vec<LandlockRule>, is_relaxed: bool) {
+fn push_system_rules(rules: &mut Vec<LandlockRule>, is_relaxed: bool, allows_network: bool) {
     for p in ["/usr", "/lib", "/lib64", "/lib32", "/bin", "/sbin"] {
         rules.push(LandlockRule {
             path: PathBuf::from(p),
@@ -736,9 +759,6 @@ fn push_system_rules(rules: &mut Vec<LandlockRule>, is_relaxed: bool) {
         "/etc/ld.so.conf.d",
         "/etc/alternatives",
         "/etc/fonts",
-        "/etc/ssl",
-        "/etc/pki",
-        "/etc/ca-certificates",
         "/etc/localtime",
         "/etc/nsswitch.conf",
         "/etc/resolv.conf",
@@ -756,6 +776,27 @@ fn push_system_rules(rules: &mut Vec<LandlockRule>, is_relaxed: bool) {
             path: PathBuf::from(p),
             access: landlock_access::READ_ONLY,
         });
+    }
+
+    // CRYPTO-28: Never grant blanket `/etc/ssl` or `/etc/pki` (which expose
+    // `/etc/ssl/private` and `/etc/pki/tls/private` to root backends). Grant
+    // explicit public trust-store/config paths ONLY when network access is allowed.
+    if allows_network {
+        for p in [
+            "/etc/ssl/certs",
+            "/etc/ssl/cert.pem",
+            "/etc/ssl/openssl.cnf",
+            "/etc/pki/ca-trust",
+            "/etc/pki/tls/certs",
+            "/etc/pki/tls/cert.pem",
+            "/etc/pki/tls/openssl.cnf",
+            "/etc/ca-certificates",
+        ] {
+            rules.push(LandlockRule {
+                path: PathBuf::from(p),
+                access: landlock_access::READ_ONLY,
+            });
+        }
     }
 
     rules.push(LandlockRule {
@@ -875,20 +916,9 @@ fn push_cups_and_profile_rules<S: std::hash::BuildHasher>(
         });
     }
 
-    // SBX-02: Narrow backend `/dev` write/ioctl rules to the resolved target
-    // printer device node(s) from `DEVICE_URI` — NEVER blanket `/dev`.
     if is_backend {
         if let Some(uri) = env.get("DEVICE_URI") {
-            for dev in resolve_backend_device_paths(uri) {
-                let is_usb_dir = dev == Path::new("/dev/usb") || dev == Path::new("/dev/bus/usb");
-                let mut access = landlock_access::READ_FILE
-                    | landlock_access::WRITE_FILE
-                    | landlock_access::IOCTL_DEV;
-                if is_usb_dir {
-                    access |= landlock_access::READ_DIR;
-                }
-                rules.push(LandlockRule { path: dev, access });
-            }
+            push_backend_device_rules(rules, uri);
         }
     }
 
@@ -913,47 +943,112 @@ fn push_cups_and_profile_rules<S: std::hash::BuildHasher>(
     Ok(())
 }
 
-/// Filter dangerous dynamic-linker / shell-injection variables from an environment
-/// map before `execveat` (defense-in-depth when `cups-exec` is invoked directly).
+/// Narrow backend `/dev` write/ioctl rules to the resolved target printer
+/// device node(s) from `DEVICE_URI` (SBX-02) and add sysfs + `/dev` `READ_DIR`
+/// for logical `usb://Make/Model?...` printers (`BUG-41`).
+fn push_backend_device_rules(rules: &mut Vec<LandlockRule>, uri: &str) {
+    for dev in resolve_backend_device_paths(uri) {
+        let is_usb_dir = dev == Path::new("/dev/usb") || dev == Path::new("/dev/bus/usb");
+        let mut access =
+            landlock_access::READ_FILE | landlock_access::WRITE_FILE | landlock_access::IOCTL_DEV;
+        if is_usb_dir {
+            access |= landlock_access::READ_DIR;
+        }
+        rules.push(LandlockRule { path: dev, access });
+    }
+    if is_logical_usb_uri(uri) {
+        for sysfs in ["/sys/class/usbmisc", "/sys/class/usb", "/sys/devices"] {
+            rules.push(LandlockRule {
+                path: PathBuf::from(sysfs),
+                access: landlock_access::READ_ONLY,
+            });
+        }
+        rules.push(LandlockRule {
+            path: PathBuf::from("/dev"),
+            access: landlock_access::READ_DIR,
+        });
+    }
+}
+
+/// Filter dangerous dynamic-linker, shell/interpreter, OpenSSL/Ghostscript,
+/// TLS trust/downgrade, and malformed variables from an environment map before
+/// `execveat` (defense-in-depth aligned with `CRYPTO-12` and `CRYPTO-33`).
 #[must_use]
 pub fn scrub_exec_env<S: std::hash::BuildHasher>(
     env: &HashMap<String, String, S>,
 ) -> HashMap<String, String> {
-    const DANGEROUS: &[&str] = &[
+    const DANGEROUS_PREFIXES: &[&[u8]] = &[
+        b"LD_",
+        b"DYLD_",
+        b"BASH_FUNC_",
+        b"OPENSSL_",
+        b"YINDLE_MTLS_",
+        b"PRESSWORK_MTLS_",
+        b"YINDLE_REQUIRE_",
+        b"GS_",
+        b"PYTHON",
+        b"PERL",
+        b"RUBY",
+    ];
+    const DANGEROUS_EXACT: &[&str] = &[
         "BASH_ENV",
         "CDPATH",
+        "CUPS_CA_BUNDLE",
+        "CUPS_IPP_ALLOW_CLEARTEXT_AUTH",
+        "CURL_HOME",
         "ENV",
+        "FPATH",
         "GCONV_PATH",
         "GETCONF_DIR",
+        "GLIBC_TUNABLES",
+        "GS_LIB",
+        "GS_OPTIONS",
         "HOSTALIASES",
         "IFS",
         "LOCPATH",
         "MALLOC_TRACE",
+        "NLSPATH",
         "NODE_OPTIONS",
+        "NODE_PATH",
+        "PERL5DB",
         "PERL5LIB",
         "PERL5OPT",
+        "PERLIO_DEBUG",
         "PERLLIB",
+        "PERL_HASH_SEED",
+        "PROMPT_COMMAND",
         "PS4",
         "PYTHONHOME",
+        "PYTHONINSPECT",
         "PYTHONPATH",
         "PYTHONSTARTUP",
+        "PYTHONUSERBASE",
         "RES_OPTIONS",
         "RESOLV_HOST_CONF",
+        "RIP_MAX_CACHE",
         "RUBYLIB",
         "RUBYOPT",
         "SHELLOPTS",
+        "SSL_CERT_DIR",
+        "SSL_CERT_FILE",
+        "ZDOTDIR",
     ];
     let mut out = HashMap::new();
     for (k, v) in env {
         let bytes = k.as_bytes();
-        let is_ld = bytes
-            .get(..3)
-            .is_some_and(|p| p.eq_ignore_ascii_case(b"LD_"));
-        let is_dyld = bytes
-            .get(..5)
-            .is_some_and(|p| p.eq_ignore_ascii_case(b"DYLD_"));
-        let is_bad = is_ld || is_dyld || DANGEROUS.iter().any(|d| d.eq_ignore_ascii_case(k));
-        if !is_bad && !k.contains('\0') && !v.contains('\0') {
+        if bytes.is_empty()
+            || bytes
+                .iter()
+                .any(|&b| b == b'=' || b == 0 || b < 0x20 || b == 0x7f)
+            || v.contains('\0')
+        {
+            continue;
+        }
+        let has_bad_prefix = DANGEROUS_PREFIXES
+            .iter()
+            .any(|p| bytes.len() >= p.len() && bytes[..p.len()].eq_ignore_ascii_case(p));
+        let is_bad = has_bad_prefix || DANGEROUS_EXACT.iter().any(|d| d.eq_ignore_ascii_case(k));
+        if !is_bad {
             out.insert(k.clone(), v.clone());
         }
     }

@@ -51,6 +51,8 @@ trait ExecOps {
     fn set_umask(&mut self, mask: u32) -> u32;
     fn set_rlimits(&mut self, limits: &Rlimits) -> io::Result<()>;
     fn drop_privileges(&mut self, uid: u32, gid: u32) -> io::Result<()>;
+    fn drop_group_privileges(&mut self, gid: u32) -> io::Result<()>;
+    fn set_non_dumpable(&mut self) -> io::Result<()>;
     fn set_no_new_privs(&mut self) -> io::Result<()>;
     fn apply_landlock_with_net(
         &mut self,
@@ -112,6 +114,14 @@ impl ExecOps for OsExecOps {
         sys::drop_privileges(uid, gid, None)
     }
 
+    fn drop_group_privileges(&mut self, gid: u32) -> io::Result<()> {
+        sys::drop_group_privileges(gid)
+    }
+
+    fn set_non_dumpable(&mut self) -> io::Result<()> {
+        sys::set_non_dumpable()
+    }
+
     fn set_no_new_privs(&mut self) -> io::Result<()> {
         sys::set_no_new_privs()
     }
@@ -168,6 +178,13 @@ fn execute_plan<O: ExecOps, W: Write>(
                     "refusing to execute filter as uid 0 (root)",
                 ));
             }
+            // CRYPTO-15: Root backends with an explicit non-zero target GID
+            // must clear supplementary groups and drop primary/effective/saved GID.
+            if let Some(drop_group) = plan.gid {
+                if drop_group != 0 {
+                    ops.drop_group_privileges(drop_group)?;
+                }
+            }
         } else {
             // SBX-03: Never allow a non-root UID to run with root GID 0 (either
             // explicitly requested or inherited from cupsd's egid 0). Resolve the
@@ -211,35 +228,63 @@ fn execute_plan<O: ExecOps, W: Write>(
         }
     }
 
+    // CRYPTO-33: Mark process non-dumpable after any UID/GID transitions so
+    // same-UID filters/backends cannot ptrace each other or dump memory.
+    ops.set_non_dumpable()?;
+
     if plan.mode.is_enabled() {
-        if !no_new_privs_done {
-            ops.set_no_new_privs()?;
-        }
-        let net_policy = if plan.mode.allows_network() {
-            NetworkPolicy::AllowAll
-        } else {
-            NetworkPolicy::DenyAll
-        };
-        let status = ops.apply_landlock_with_net(&plan.landlock_rules, net_policy)?;
-        if status == LandlockStatus::Unsupported {
-            // SBX-08: Fail closed when strict enforcement is required (root or
-            // explicit `require-landlock`), and explicitly report degradation
-            // otherwise instead of silently discarding the status.
-            if plan.mode.is_strict() && (plan.require_landlock || eff_user == 0) {
-                require_landlock_enforced(status)?;
-            }
-            let _ = writeln!(
-                err_out,
-                "cups-exec: warning: Landlock LSM unavailable on this kernel; degraded to NO_NEW_PRIVS + rlimits"
-            );
-        }
-        if !plan.mode.allows_network() {
-            let _ = ops.apply_network_seccomp()?;
-        }
+        apply_sandbox_confinement(plan, eff_user, no_new_privs_done, ops, err_out)?;
     }
 
     let clean_env = scrub_exec_env(env);
     ops.exec_target(target, &plan.argv0, &plan.args, &clean_env)
+}
+
+fn apply_sandbox_confinement<O: ExecOps, W: Write>(
+    plan: &SandboxPlan,
+    eff_user: u32,
+    no_new_privs_done: bool,
+    ops: &mut O,
+    err_out: &mut W,
+) -> io::Result<()> {
+    if !no_new_privs_done {
+        ops.set_no_new_privs()?;
+    }
+    let net_policy = if plan.mode.allows_network() {
+        NetworkPolicy::AllowAll
+    } else {
+        NetworkPolicy::DenyAll
+    };
+    let status = ops.apply_landlock_with_net(&plan.landlock_rules, net_policy)?;
+    if status == LandlockStatus::Unsupported {
+        // SBX-08: Fail closed when strict enforcement is required (root or
+        // explicit `require-landlock`), and explicitly report degradation
+        // otherwise instead of silently discarding the status.
+        if plan.mode.is_strict() && (plan.require_landlock || eff_user == 0) {
+            require_landlock_enforced(status)?;
+        }
+        let _ = writeln!(
+            err_out,
+            "cups-exec: warning: Landlock LSM unavailable on this kernel; degraded to NO_NEW_PRIVS + rlimits"
+        );
+    }
+    if !plan.mode.allows_network() {
+        // CRYPTO-02: Inspect returned SeccompStatus instead of discarding it.
+        let seccomp_status = ops.apply_network_seccomp()?;
+        if seccomp_status == SeccompStatus::Unsupported {
+            if plan.mode.is_strict() && (plan.require_landlock || eff_user == 0) {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "strict sandboxing requires seccomp-BPF network confinement, which is unavailable on this platform",
+                ));
+            }
+            let _ = writeln!(
+                err_out,
+                "cups-exec: warning: seccomp-BPF network confinement unavailable on this platform"
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Top-level testable CLI runner returning a UNIX exit code.
@@ -284,9 +329,8 @@ fn main() -> ExitCode {
 mod tests {
     use super::*;
     use plan::{
-        parse_proc_status_ids, parse_profile, parse_profile_text, resolve_backend_device_paths,
-        validate_abs_rule_path, validate_program_metadata, validate_program_path_syntax,
-        ProfileMode, DEFAULT_UMASK,
+        parse_profile, parse_profile_text, resolve_backend_device_paths, validate_abs_rule_path,
+        validate_program_metadata, validate_program_path_syntax, ProfileMode, DEFAULT_UMASK,
     };
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
@@ -306,6 +350,7 @@ mod tests {
 
     type RecordedExec = (PathBuf, String, Vec<String>, HashMap<String, String>);
 
+    #[allow(clippy::struct_excessive_bools)]
     struct MockExecOps {
         ids: (u32, u32),
         resolved_primary_gid: Option<u32>,
@@ -314,10 +359,13 @@ mod tests {
         umask_set: Option<u32>,
         rlimits_set: Option<Rlimits>,
         dropped: Option<(u32, u32)>,
+        dropped_group_only: Option<u32>,
+        non_dumpable_called: bool,
         nnp_called: bool,
         landlock_status: LandlockStatus,
         landlock_rules: Option<usize>,
         landlock_net: Option<NetworkPolicy>,
+        seccomp_status: SeccompStatus,
         seccomp_called: bool,
         exec_called: Option<RecordedExec>,
     }
@@ -332,10 +380,13 @@ mod tests {
                 umask_set: None,
                 rlimits_set: None,
                 dropped: None,
+                dropped_group_only: None,
+                non_dumpable_called: false,
                 nnp_called: false,
                 landlock_status: LandlockStatus::Enforced { abi: 5 },
                 landlock_rules: None,
                 landlock_net: None,
+                seccomp_status: SeccompStatus::Enforced,
                 seccomp_called: false,
                 exec_called: None,
             }
@@ -379,6 +430,14 @@ mod tests {
             self.dropped = Some((uid, gid));
             Ok(())
         }
+        fn drop_group_privileges(&mut self, gid: u32) -> io::Result<()> {
+            self.dropped_group_only = Some(gid);
+            Ok(())
+        }
+        fn set_non_dumpable(&mut self) -> io::Result<()> {
+            self.non_dumpable_called = true;
+            Ok(())
+        }
         fn set_no_new_privs(&mut self) -> io::Result<()> {
             self.nnp_called = true;
             Ok(())
@@ -394,7 +453,7 @@ mod tests {
         }
         fn apply_network_seccomp(&mut self) -> io::Result<SeccompStatus> {
             self.seccomp_called = true;
-            Ok(SeccompStatus::Enforced)
+            Ok(self.seccomp_status)
         }
         fn exec_target(
             &mut self,
@@ -411,8 +470,22 @@ mod tests {
     #[test]
     #[allow(clippy::too_many_lines)]
     fn profile_and_arg_parsing() {
-        assert_eq!(parse_profile("none").expect("ok").mode, ProfileMode::Off);
-        assert_eq!(parse_profile("off").expect("ok").mode, ProfileMode::Off);
+        assert_eq!(
+            parse_profile("none").expect("ok").mode,
+            ProfileMode::Off { is_backend: false }
+        );
+        assert_eq!(
+            parse_profile("off").expect("ok").mode,
+            ProfileMode::Off { is_backend: false }
+        );
+        assert_eq!(
+            parse_profile("off-backend").expect("ok").mode,
+            ProfileMode::Off { is_backend: true }
+        );
+        assert_eq!(
+            parse_profile("none-backend").expect("ok").mode,
+            ProfileMode::Off { is_backend: true }
+        );
         assert_eq!(
             parse_profile("strict").expect("ok").mode,
             ProfileMode::Strict {
@@ -507,8 +580,24 @@ rlimit-core=0
             parse_profile_text("mode=off\nallow-network=false\n")
                 .expect("ok")
                 .mode,
-            ProfileMode::Off
+            ProfileMode::Off { is_backend: false }
         );
+        assert_eq!(
+            parse_profile_text("mode=off-backend\n").expect("ok").mode,
+            ProfileMode::Off { is_backend: true }
+        );
+        // CRYPTO-33: `allow-network=true` before `mode=strict-backend` must succeed.
+        assert_eq!(
+            parse_profile_text("allow-network=true\nmode=strict-backend\n")
+                .expect("allow-network before mode")
+                .mode,
+            ProfileMode::Strict {
+                is_backend: true,
+                allow_network: true,
+            }
+        );
+        // And `allow-network=true` before `mode=strict` (filter) must still fail closed.
+        assert!(parse_profile_text("allow-network=true\nmode=strict\n").is_err());
         assert_eq!(
             parse_profile_text("mode=strict\nallow-network=no\n")
                 .expect("ok")
@@ -550,7 +639,7 @@ rlimit-core=0
             assert!(parse_profile_text(bad).is_err(), "expected err for {bad}");
         }
 
-        // Profile file from disk
+        // Profile file from disk + CRYPTO-33 oversize (>64 KiB) rejection.
         let dir = temp_dir("prof");
         let prof_file = dir.join("custom.sb");
         fs::write(&prof_file, "mode=strict\nallow-read=/tmp\n").expect("write");
@@ -562,6 +651,13 @@ rlimit-core=0
                 allow_network: false
             }
         );
+        let oversize_file = dir.join("oversize.sb");
+        let mut big = "mode=strict\n".to_string();
+        big.push_str(&"#".repeat(65 * 1024));
+        big.push_str("\nrequire-landlock=true\n");
+        fs::write(&oversize_file, &big).expect("write oversize");
+        let err = parse_profile(oversize_file.to_str().expect("str")).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         let _ = fs::remove_dir_all(&dir);
 
         // CLI parse_args
@@ -757,11 +853,9 @@ rlimit-core=0
         assert!(os_ops.open_and_validate_target(&link, euid).is_err());
         let _ = fs::remove_dir_all(&dir);
 
-        assert_eq!(
-            parse_proc_status_ids("Uid:\t0\t7\t7\t7\nGid:\t0\t8\t8\t8\n"),
-            Some((7, 8))
-        );
-        assert_eq!(parse_proc_status_ids("empty"), None);
+        // CRYPTO-33: `current_euid_egid()` delegates to `sys::current_euid_egid()` (no /proc fallback).
+        assert_eq!(current_euid_egid(), sys::current_euid_egid());
+        assert_ne!(current_euid_egid().0, u32::MAX);
 
         // Plan building across modes with full CUPS env + spool file arg + profile paths
         let mut env = HashMap::new();
@@ -779,19 +873,69 @@ rlimit-core=0
         env.insert("PS4".into(), "$(id)".into());
         env.insert("PYTHONHOME".into(), "/tmp/py".into());
         env.insert("MALLOC_TRACE".into(), "/tmp/trace".into());
+        env.insert("BASH_FUNC_evil%%".into(), "() { id; }".into());
+        env.insert("OPENSSL_CONF".into(), "/tmp/evil.cnf".into());
+        env.insert("OPENSSL_ENGINES".into(), "/tmp/eng".into());
+        env.insert("OPENSSL_MODULES".into(), "/tmp/mod".into());
+        env.insert("GS_OPTIONS".into(), "-dNOSAFER".into());
+        env.insert("GS_LIB".into(), "/tmp/gs".into());
+        env.insert("PYTHONUSERBASE".into(), "/tmp/pybase".into());
+        env.insert("PYTHONINSPECT".into(), "1".into());
+        env.insert("PERL5DB".into(), "BEGIN{system}".into());
+        env.insert("PERLIO_DEBUG".into(), "/tmp/dbg".into());
+        env.insert("ZDOTDIR".into(), "/tmp/zsh".into());
+        env.insert("FPATH".into(), "/tmp/fpath".into());
+        env.insert("PROMPT_COMMAND".into(), "id".into());
+        env.insert("CURL_HOME".into(), "/tmp/curl".into());
+        env.insert(
+            "GLIBC_TUNABLES".into(),
+            "glibc.malloc.tcache_count=0".into(),
+        );
+        env.insert("SSL_CERT_FILE".into(), "/tmp/ca.pem".into());
+        env.insert("CUPS_CA_BUNDLE".into(), "/tmp/ca.pem".into());
+        env.insert("YINDLE_MTLS_CA".into(), "/tmp/mtls.pem".into());
+        env.insert("BAD=KEY".into(), "injected".into());
+        env.insert(String::new(), "empty-key".into());
         env.insert("abé".into(), "utf8-ok-1".into());
         env.insert("éx".into(), "utf8-ok-2".into());
         env.insert("abcdé".into(), "utf8-ok-3".into());
         env.insert("PRINTER".into(), "q".into());
 
         let clean = scrub_exec_env(&env);
-        assert!(!clean.contains_key("LD_PRELOAD"));
-        assert!(!clean.contains_key("DYLD_INSERT_LIBRARIES"));
-        assert!(!clean.contains_key("BASH_ENV"));
-        assert!(!clean.contains_key("SHELLOPTS"));
-        assert!(!clean.contains_key("PS4"));
-        assert!(!clean.contains_key("PYTHONHOME"));
-        assert!(!clean.contains_key("MALLOC_TRACE"));
+        for stripped in [
+            "LD_PRELOAD",
+            "DYLD_INSERT_LIBRARIES",
+            "BASH_ENV",
+            "SHELLOPTS",
+            "PS4",
+            "PYTHONHOME",
+            "MALLOC_TRACE",
+            "BASH_FUNC_evil%%",
+            "OPENSSL_CONF",
+            "OPENSSL_ENGINES",
+            "OPENSSL_MODULES",
+            "GS_OPTIONS",
+            "GS_LIB",
+            "PYTHONUSERBASE",
+            "PYTHONINSPECT",
+            "PERL5DB",
+            "PERLIO_DEBUG",
+            "ZDOTDIR",
+            "FPATH",
+            "PROMPT_COMMAND",
+            "CURL_HOME",
+            "GLIBC_TUNABLES",
+            "SSL_CERT_FILE",
+            "CUPS_CA_BUNDLE",
+            "YINDLE_MTLS_CA",
+            "BAD=KEY",
+            "",
+        ] {
+            assert!(
+                !clean.contains_key(stripped),
+                "expected {stripped:?} to be scrubbed"
+            );
+        }
         assert_eq!(clean.get("abé").map(String::as_str), Some("utf8-ok-1"));
         assert_eq!(clean.get("éx").map(String::as_str), Some("utf8-ok-2"));
         assert_eq!(clean.get("abcdé").map(String::as_str), Some("utf8-ok-3"));
@@ -840,7 +984,60 @@ rlimit-core=0
         // SBX-07: RLIMIT_NPROC default is set.
         assert_eq!(plan_b.rlimits.nproc, Some(64));
 
-        // SBX-02: USB logical URI grants `/dev/usb` & `/dev/bus/usb` with READ_DIR, not `/dev`.
+        // CRYPTO-28: Non-network backend must NOT get `/etc/ssl`, `/etc/pki`, or any TLS trust store.
+        for forbidden in [
+            "/etc/ssl",
+            "/etc/pki",
+            "/etc/ssl/certs",
+            "/etc/ssl/private",
+            "/etc/pki/ca-trust",
+            "/etc/pki/tls/private",
+        ] {
+            assert!(
+                !plan_b
+                    .landlock_rules
+                    .iter()
+                    .any(|r| r.path == Path::new(forbidden)),
+                "non-network backend must not receive {forbidden}"
+            );
+        }
+        // CRYPTO-28: Network backend gets explicit public CA paths ONLY (never blanket `/etc/ssl` or `/etc/pki`).
+        let req_net = parse_args(&argv_vec(&[
+            "cups-exec",
+            "strict-net-backend",
+            "7",
+            "7",
+            "0",
+            "/usr/lib/cups/backend/ipp",
+        ]))
+        .expect("req net");
+        let plan_net = build_plan(req_net, &env).expect("plan net");
+        assert!(!plan_net
+            .landlock_rules
+            .iter()
+            .any(|r| r.path == Path::new("/etc/ssl") || r.path == Path::new("/etc/pki")));
+        for required_tls in [
+            "/etc/ssl/certs",
+            "/etc/ssl/cert.pem",
+            "/etc/ssl/openssl.cnf",
+            "/etc/pki/ca-trust",
+            "/etc/pki/tls/certs",
+            "/etc/pki/tls/cert.pem",
+            "/etc/pki/tls/openssl.cnf",
+        ] {
+            assert!(
+                plan_net
+                    .landlock_rules
+                    .iter()
+                    .any(|r| r.path == Path::new(required_tls)
+                        && r.access == sys::landlock_access::READ_ONLY),
+                "network backend missing explicit RO TLS path {required_tls}"
+            );
+        }
+
+        // SBX-02 & BUG-41: USB logical URI grants `/dev/usb` & `/dev/bus/usb` RW+IOCTL+READ_DIR,
+        // read-only sysfs (`/sys/class/usbmisc`, `/sys/class/usb`, `/sys/devices`), and `/dev`
+        // directory enumeration (`READ_DIR` ONLY — never file read/write/ioctl on `/dev`).
         let mut usb_env = env.clone();
         usb_env.insert("DEVICE_URI".into(), "usb://HP/LaserJet?serial=ABC".into());
         let req_usb = parse_args(&argv_vec(&[
@@ -853,10 +1050,22 @@ rlimit-core=0
         ]))
         .expect("req usb");
         let plan_usb = build_plan(req_usb, &usb_env).expect("plan usb");
-        assert!(!plan_usb
+        let dev_rule = plan_usb
             .landlock_rules
             .iter()
-            .any(|r| r.path == Path::new("/dev")));
+            .find(|r| r.path == Path::new("/dev"))
+            .expect("logical usb:// must grant /dev READ_DIR for /dev/usblp* enumeration");
+        assert_eq!(dev_rule.access, sys::landlock_access::READ_DIR);
+        for sysfs in ["/sys/class/usbmisc", "/sys/class/usb", "/sys/devices"] {
+            assert!(
+                plan_usb
+                    .landlock_rules
+                    .iter()
+                    .any(|r| r.path == Path::new(sysfs)
+                        && r.access == sys::landlock_access::READ_ONLY),
+                "logical usb:// missing RO sysfs path {sysfs}"
+            );
+        }
         assert!(plan_usb
             .landlock_rules
             .iter()
@@ -865,6 +1074,23 @@ rlimit-core=0
             .landlock_rules
             .iter()
             .any(|r| r.path == Path::new("/dev/bus/usb")));
+        // Direct node `usb:///dev/usb/lp0` must NOT grant `/dev` or `/sys/*`.
+        let mut usb_direct_env = env.clone();
+        usb_direct_env.insert("DEVICE_URI".into(), "usb:///dev/usb/lp0".into());
+        let req_usb_direct = parse_args(&argv_vec(&[
+            "cups-exec",
+            "strict-backend",
+            "7",
+            "7",
+            "0",
+            "/usr/lib/cups/backend/usb",
+        ]))
+        .expect("req usb direct");
+        let plan_usb_direct = build_plan(req_usb_direct, &usb_direct_env).expect("plan direct");
+        assert!(!plan_usb_direct
+            .landlock_rules
+            .iter()
+            .any(|r| r.path == Path::new("/dev") || r.path == Path::new("/sys/devices")));
 
         // SBX-06: `TMPDIR=/tmp/../etc` or `CUPS_CACHEDIR=/var/./cache` MUST be rejected!
         for (bad_key, bad_val) in [
@@ -996,6 +1222,7 @@ rlimit-core=0
         );
         assert_eq!(ops_root.umask_set, Some(DEFAULT_UMASK));
         assert_eq!(ops_root.dropped, Some((7, 7)));
+        assert!(ops_root.non_dumpable_called);
         assert!(!ops_root.nnp_called); // already done by drop_privileges
         assert!(ops_root.landlock_rules.is_some());
         assert_eq!(ops_root.landlock_net, Some(NetworkPolicy::DenyAll));
@@ -1129,10 +1356,155 @@ rlimit-core=0
             ),
             0
         );
+        assert!(ops_root_backend0.non_dumpable_called);
+        assert_eq!(ops_root_backend0.dropped_group_only, None);
         assert!(ops_root_backend0.nnp_called);
         assert!(ops_root_backend0.landlock_rules.is_some());
         assert_eq!(ops_root_backend0.landlock_net, Some(NetworkPolicy::DenyAll));
         assert!(ops_root_backend0.seccomp_called);
+
+        // 3a. CRYPTO-15: Root backend with non-zero gid drops supplementary groups + GID;
+        //     `off-backend` permits uid 0 while `off` (filter) refuses uid 0!
+        let mut ops_root_backend_gid = MockExecOps::new(0, 0);
+        assert_eq!(
+            run_with_ops(
+                &argv(&[
+                    "cups-exec",
+                    "strict-backend",
+                    "0",
+                    "7",
+                    "0",
+                    "/usr/lib/cups/backend/usb"
+                ]),
+                &env,
+                &mut ops_root_backend_gid,
+                &mut err,
+            ),
+            0
+        );
+        assert_eq!(ops_root_backend_gid.dropped, None);
+        assert_eq!(ops_root_backend_gid.dropped_group_only, Some(7));
+        assert!(ops_root_backend_gid.non_dumpable_called);
+
+        let mut ops_off_backend = MockExecOps::new(0, 0);
+        assert_eq!(
+            run_with_ops(
+                &argv(&[
+                    "cups-exec",
+                    "off-backend",
+                    "0",
+                    "7",
+                    "0",
+                    "/usr/lib/cups/backend/usb"
+                ]),
+                &env,
+                &mut ops_off_backend,
+                &mut err,
+            ),
+            0
+        );
+        assert_eq!(ops_off_backend.dropped_group_only, Some(7));
+        assert!(ops_off_backend.non_dumpable_called);
+        assert!(!ops_off_backend.nnp_called);
+
+        let mut ops_off_filter0 = MockExecOps::new(0, 0);
+        err.clear();
+        assert_eq!(
+            run_with_ops(
+                &argv(&["cups-exec", "off", "0", "7", "0", "/usr/lib/cups/filter/f"]),
+                &env,
+                &mut ops_off_filter0,
+                &mut err,
+            ),
+            1
+        );
+        assert!(String::from_utf8_lossy(&err).contains("uid 0"));
+
+        // 3c. CRYPTO-02: SeccompStatus::Unsupported fails closed on root strict OR
+        //     non-root strict + require-landlock, and warns otherwise.
+        let mut ops_root_no_sc = MockExecOps::new(0, 0);
+        ops_root_no_sc.seccomp_status = SeccompStatus::Unsupported;
+        err.clear();
+        assert_eq!(
+            run_with_ops(
+                &argv(&[
+                    "cups-exec",
+                    "strict",
+                    "7",
+                    "7",
+                    "0",
+                    "/usr/lib/cups/filter/f"
+                ]),
+                &env,
+                &mut ops_root_no_sc,
+                &mut err,
+            ),
+            1
+        );
+        assert!(String::from_utf8_lossy(&err).contains("seccomp-BPF"));
+
+        let mut ops_user_no_sc = MockExecOps::new(1000, 1000);
+        ops_user_no_sc.seccomp_status = SeccompStatus::Unsupported;
+        err.clear();
+        assert_eq!(
+            run_with_ops(
+                &argv(&[
+                    "cups-exec",
+                    "strict",
+                    "1000",
+                    "1000",
+                    "0",
+                    "/usr/lib/cups/filter/f"
+                ]),
+                &env,
+                &mut ops_user_no_sc,
+                &mut err,
+            ),
+            0
+        );
+        assert!(String::from_utf8_lossy(&err).contains("warning: seccomp-BPF"));
+
+        let mut req_sc_env = env.clone();
+        req_sc_env.insert("YINDLE_REQUIRE_LANDLOCK".into(), "1".into());
+        err.clear();
+        assert_eq!(
+            run_with_ops(
+                &argv(&[
+                    "cups-exec",
+                    "strict",
+                    "1000",
+                    "1000",
+                    "0",
+                    "/usr/lib/cups/filter/f"
+                ]),
+                &req_sc_env,
+                &mut ops_user_no_sc,
+                &mut err,
+            ),
+            1
+        );
+        assert!(String::from_utf8_lossy(&err).contains("seccomp-BPF"));
+
+        let mut ops_root_rel_no_sc = MockExecOps::new(0, 0);
+        ops_root_rel_no_sc.seccomp_status = SeccompStatus::Unsupported;
+        err.clear();
+        assert_eq!(
+            run_with_ops(
+                &argv(&[
+                    "cups-exec",
+                    "relaxed",
+                    "7",
+                    "7",
+                    "0",
+                    "/usr/lib/cups/filter/f"
+                ]),
+                &env,
+                &mut ops_root_rel_no_sc,
+                &mut err,
+            ),
+            0
+        );
+        assert!(String::from_utf8_lossy(&err).contains("warning: seccomp-BPF"));
 
         // 3b. SBX-08: Landlock unsupported fails closed under root strict OR YINDLE_REQUIRE_LANDLOCK=1,
         //     and reports explicit warning when unprivileged non-strict/best-effort.

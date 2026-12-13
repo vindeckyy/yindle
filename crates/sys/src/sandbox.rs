@@ -374,6 +374,42 @@ pub fn drop_privileges(uid: u32, gid: u32, username: Option<&str>) -> io::Result
     drop_privileges_with_ops(uid, gid, username, &mut OsPrivDropOps)
 }
 
+pub(crate) fn drop_group_privileges_with_ops<O: PrivDropOps>(
+    gid: u32,
+    ops: &mut O,
+) -> io::Result<()> {
+    if gid == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "refusing to drop group privileges to gid 0 (root group)",
+        ));
+    }
+    ops.clear_groups()?;
+    ops.setgid(gid)?;
+
+    let ids = ops.get_process_ids()?;
+    if ids.rgid != gid || ids.egid != gid || ids.sgid != gid {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "group privilege drop verification failed (real/effective/saved GID mismatch)",
+        ));
+    }
+    Ok(())
+}
+
+/// Drop supplementary groups and primary/effective/saved GID to `gid` while
+/// retaining the caller's current UID (for `0700` root backends running with
+/// non-zero CUPS `Group`, `CRYPTO-15`).
+///
+/// Order of operations:
+/// 1. Rejects `gid == 0`.
+/// 2. Clears all supplementary groups via `setgroups(0, NULL)`.
+/// 3. Calls `setresgid(gid, gid, gid)` on Linux/BSD (or `setgid(gid)` on macOS).
+/// 4. Verifies real, effective, and saved GID match `gid`.
+pub fn drop_group_privileges(gid: u32) -> io::Result<()> {
+    drop_group_privileges_with_ops(gid, &mut OsPrivDropOps)
+}
+
 /// Process resource limits applied via `setrlimit(2)`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Rlimits {
@@ -462,7 +498,16 @@ pub fn set_rlimits(limits: &Rlimits) -> io::Result<()> {
     ];
     for (res, val) in entries {
         if let Some(v) = val {
-            apply_one_rlimit(res, v)?;
+            if let Err(err) = apply_one_rlimit(res, v) {
+                // On macOS (especially Apple Silicon), processes map hundreds of
+                // GiB of virtual guard/dyld-shared-cache space at startup so
+                // XNU rejects `RLIMIT_AS` below current virtual size with `EINVAL`.
+                #[cfg(target_os = "macos")]
+                if res == libc::RLIMIT_AS && err.raw_os_error() == Some(libc::EINVAL) {
+                    continue;
+                }
+                return Err(err);
+            }
         }
     }
     Ok(())

@@ -58,6 +58,38 @@ fn cupsfilter_cli_end_to_end() {
     assert!(list.status.success());
     assert_eq!(String::from_utf8_lossy(&list.stdout), "txt2pdf\n");
 
+    // CRYPTO-13: Non-root `Sandboxing::Strict` fails closed when `cups-exec` is absent.
+    // Pass `Sandboxing relaxed` in `etc/cups-files.conf` for this non-root CLI test,
+    // and explicitly verify strict mode fails closed without `cups-exec`.
+    let strict_root = root.join("strict-etc");
+    fs::create_dir_all(&strict_root).expect("mkdir strict-etc");
+    fs::write(strict_root.join("cups-files.conf"), "Sandboxing strict\n").expect("write strict");
+    let mut strict_child = Command::new(bin)
+        .args(["-m", "application/pdf"])
+        .env("CUPS_DATADIR", root.join("share"))
+        .env("CUPS_SERVERROOT", &strict_root)
+        .env("CUPS_SERVERBIN", root.join("lib"))
+        .env("TMPDIR", root.join("tmp"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn strict");
+    strict_child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(b"HELLO")
+        .expect("write stdin");
+    let strict_out = strict_child.wait_with_output().expect("wait strict");
+    assert!(
+        !strict_out.status.success(),
+        "Sandboxing strict without cups-exec must fail closed"
+    );
+
+    fs::write(root.join("etc/cups-files.conf"), "Sandboxing relaxed\n")
+        .expect("write cups-files.conf");
+
     // 2. Stdin -> filter -> stdout
     let mut child = Command::new(bin)
         .args(["-m", "application/pdf"])
@@ -83,6 +115,13 @@ fn cupsfilter_cli_end_to_end() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert_eq!(String::from_utf8_lossy(&out.stdout), "%PDF-1.4:HELLO");
+
+    // 3. BUG-105: `- file.txt` rejected on CLI.
+    let dup = Command::new(bin)
+        .args(["-", "extra.txt"])
+        .output()
+        .expect("run dup");
+    assert_eq!(dup.status.code(), Some(1));
 
     let _ = fs::remove_dir_all(&root);
 }

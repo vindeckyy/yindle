@@ -1,0 +1,11 @@
+LogLevel info
+Listen foo.bar.invalid:631
+Listen [::1]:631
+ServerAlias *.corp.invalid
+<Location />
+  Order allow,deny
+  Allow from host.example.invalid
+  Deny from blocked.example.invalid
+  Allow from 192.0.2.0/24
+  Allow from ::ffff:127.0.0.0/104
+</Location>

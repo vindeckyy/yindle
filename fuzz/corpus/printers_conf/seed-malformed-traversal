@@ -1,0 +1,9 @@
+<Printer ../etc/passwd>
+DeviceURI FILE:///etc/shadow
+Option "unterminated quote
+State UnknownState
+QuotaPeriod -9999999999999
+</Class>
+<DefaultClass >
+Printer
+</DefaultPrinter>

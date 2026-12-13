@@ -32,7 +32,7 @@ pub use fs::{
     read_file_nofollow_bounded, rename_noreplace, try_lock_exclusive, FlockGuard, TempDir,
 };
 #[cfg(unix)]
-pub use net::{local_interfaces, peer_cred, socket_family, LocalInterface};
+pub use net::{local_interfaces, peer_cred, set_socket_timeouts, socket_family, LocalInterface};
 #[cfg(unix)]
 pub use nss::{
     check_password, check_password_with_identity, constant_time_eq, crypt_r_hash, gid_of,
@@ -48,12 +48,12 @@ pub use pam::{
 #[cfg(unix)]
 pub use sandbox::{
     apply_landlock, apply_landlock_rules, apply_landlock_with_net, apply_network_seccomp,
-    current_euid_egid, drop_privileges, egid, euid, execveat_fd, kill_pid, kill_process_group,
-    landlock_abi_version, landlock_access, landlock_net_access, open_exec_nofollow,
-    path_has_dot_components, require_landlock_enforced, set_nice, set_no_new_privs,
-    set_non_dumpable, set_rlimits, set_umask, wire_child_fds, ExecutableFd, LandlockPathRule,
-    LandlockRule, LandlockStatus, NetworkPolicy, Rlimits, SeccompStatus, SIGHUP, SIGINT, SIGKILL,
-    SIGTERM,
+    current_euid_egid, drop_group_privileges, drop_privileges, egid, euid, execveat_fd, kill_pid,
+    kill_process_group, landlock_abi_version, landlock_access, landlock_net_access,
+    open_exec_nofollow, path_has_dot_components, require_landlock_enforced, set_nice,
+    set_no_new_privs, set_non_dumpable, set_rlimits, set_umask, wire_child_fds, ExecutableFd,
+    LandlockPathRule, LandlockRule, LandlockStatus, NetworkPolicy, Rlimits, SeccompStatus, SIGHUP,
+    SIGINT, SIGKILL, SIGTERM,
 };
 #[cfg(unix)]
 pub use systemd::{
@@ -852,6 +852,76 @@ mod tests {
                 .unwrap_err()
                 .kind(),
             std::io::ErrorKind::InvalidInput
+        );
+
+        // CRYPTO-15: `drop_group_privileges` clears supplementary groups and sets/verifies GID
+        // while keeping UID 0 untouched, rejects gid 0, and fails on any GID slot mismatch.
+        assert_eq!(
+            drop_group_privileges(0).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        let mut ops_grp = MockOps {
+            log: Vec::new(),
+            ids: make_ids(0, 7),
+        };
+        sandbox::drop_group_privileges_with_ops(7, &mut ops_grp).unwrap();
+        assert_eq!(ops_grp.log, vec!["clear_groups", "setgid"]);
+
+        for bad_gid_ids in [
+            sandbox::ProcessIds {
+                rgid: 0,
+                ..make_ids(0, 7)
+            },
+            sandbox::ProcessIds {
+                egid: 0,
+                ..make_ids(0, 7)
+            },
+            sandbox::ProcessIds {
+                sgid: 0,
+                ..make_ids(0, 7)
+            },
+        ] {
+            let mut ops_bad_g = MockOps {
+                log: Vec::new(),
+                ids: bad_gid_ids,
+            };
+            assert_eq!(
+                sandbox::drop_group_privileges_with_ops(7, &mut ops_bad_g)
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::PermissionDenied
+            );
+        }
+
+        // BUG-45: `set_socket_timeouts` applies SO_RCVTIMEO/SO_SNDTIMEO on live sockets
+        // and rejects zero duration / negative fd / non-socket files.
+        assert_eq!(
+            set_socket_timeouts(-1, std::time::Duration::from_secs(1))
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        let (mut s_a, _s_b) = UnixStream::pair().expect("unix pair");
+        assert_eq!(
+            set_socket_timeouts(s_a.as_raw_fd(), std::time::Duration::ZERO)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        set_socket_timeouts(s_a.as_raw_fd(), std::time::Duration::from_millis(50))
+            .expect("set_socket_timeouts on unix socket");
+        let mut b = [0u8; 1];
+        let err = s_a.read(&mut b).unwrap_err();
+        assert!(
+            matches!(
+                err.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+            ),
+            "expected timeout/wouldblock after SO_RCVTIMEO, got {err:?}"
+        );
+        let devnull = std::fs::File::open("/dev/null").expect("open /dev/null");
+        assert!(
+            set_socket_timeouts(devnull.as_raw_fd(), std::time::Duration::from_secs(1)).is_err()
         );
     }
 

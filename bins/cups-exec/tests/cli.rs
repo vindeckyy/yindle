@@ -29,38 +29,43 @@ fn cups_exec_cli_sandbox_enforcement_and_execveat() {
 
     let script = dir.join("probe.sh");
     // Pure POSIX shell builtins (zero subshell forks) so:
-    // - `/proc/self/status` and `/proc/self/limits` reflect the exec'd PID under strict Landlock,
+    // - `/proc/self/status` and `/proc/self/limits` reflect the exec'd PID under strict Landlock (Linux),
     // - `RLIMIT_NPROC = 64` (SBX-07) works cleanly even on developer hosts with >64 threads.
     fs::write(
         &script,
         r#"#!/bin/sh
 set -eu
-nnp=""
-while IFS= read -r line; do
-    case "$line" in
-        NoNewPrivs:*)
-            rest="${line#NoNewPrivs:}"
-            # Strip leading whitespace using pure POSIX shell builtins.
-            while [ "${rest#	}" != "$rest" ] || [ "${rest# }" != "$rest" ]; do
-                rest="${rest#	}"
-                rest="${rest# }"
-            done
-            nnp="$rest"
-            ;;
-    esac
-done < /proc/self/status
-nproc_lim=""
-while IFS= read -r line; do
-    case "$line" in
-        "Max processes"*)
-            rest="${line#Max processes}"
-            while [ "${rest# }" != "$rest" ]; do rest="${rest# }"; done
-            nproc_lim="${rest%% *}"
-            ;;
-    esac
-done < /proc/self/limits
-printf 'args=%s,%s printer=%s bashenv=%s nnp=%s nproc=%s umask=' \
-    "$1" "$2" "${PRINTER:-}" "${BASH_ENV:-}" "$nnp" "$nproc_lim"
+nnp="na"
+nproc_lim="na"
+if [ -r /proc/self/status ]; then
+    nnp=""
+    while IFS= read -r line; do
+        case "$line" in
+            NoNewPrivs:*)
+                rest="${line#NoNewPrivs:}"
+                while [ "${rest#	}" != "$rest" ] || [ "${rest# }" != "$rest" ]; do
+                    rest="${rest#	}"
+                    rest="${rest# }"
+                done
+                nnp="$rest"
+                ;;
+        esac
+    done < /proc/self/status
+fi
+if [ -r /proc/self/limits ]; then
+    nproc_lim=""
+    while IFS= read -r line; do
+        case "$line" in
+            "Max processes"*)
+                rest="${line#Max processes}"
+                while [ "${rest# }" != "$rest" ]; do rest="${rest# }"; done
+                nproc_lim="${rest%% *}"
+                ;;
+        esac
+    done < /proc/self/limits
+fi
+printf 'args=%s,%s printer=%s bashenv=%s openssl=%s gs=%s nnp=%s nproc=%s umask=' \
+    "$1" "$2" "${PRINTER:-}" "${BASH_ENV:-}" "${OPENSSL_CONF:-}" "${GS_OPTIONS:-}" "$nnp" "$nproc_lim"
 umask
 "#,
     )
@@ -68,7 +73,7 @@ umask
     fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod");
 
     // 1. Run under `strict` profile keeping current uid/gid (`- -`), verifying umask 0077,
-    //    NoNewPrivs=1, RLIMIT_NPROC<=64, BASH_ENV stripped, PRINTER kept, and `#!` execveat.
+    //    BASH_ENV/OPENSSL_CONF/GS_OPTIONS stripped, PRINTER kept, and `#!` execveat.
     let out = Command::new(bin)
         .args([
             "strict",
@@ -82,6 +87,8 @@ umask
         ])
         .env("PRINTER", "laser1")
         .env("BASH_ENV", "/tmp/injected.sh")
+        .env("OPENSSL_CONF", "/tmp/evil.cnf")
+        .env("GS_OPTIONS", "-dNOSAFER")
         .env("TMPDIR", &dir)
         .output()
         .expect("run strict");
@@ -94,46 +101,58 @@ umask
     assert!(stdout.contains("args=hello,world"), "stdout={stdout}");
     assert!(stdout.contains("printer=laser1"), "stdout={stdout}");
     assert!(stdout.contains("bashenv= "), "stdout={stdout}");
-    assert!(stdout.contains("nnp=1"), "stdout={stdout}");
+    assert!(stdout.contains("openssl= "), "stdout={stdout}");
+    assert!(stdout.contains("gs= "), "stdout={stdout}");
     assert!(stdout.contains("umask=0077"), "stdout={stdout}");
-    // Verify SBX-07 RLIMIT_NPROC=64 actually took effect in the kernel.
-    let nproc_val: u64 = stdout
-        .split_whitespace()
-        .find_map(|tok| tok.strip_prefix("nproc="))
-        .expect("nproc field")
-        .parse()
-        .expect("numeric nproc");
-    assert!(
-        nproc_val <= 64,
-        "expected RLIMIT_NPROC <= 64, got {nproc_val}"
-    );
+    #[cfg(target_os = "linux")]
+    {
+        assert!(stdout.contains("nnp=1"), "stdout={stdout}");
+        // Verify SBX-07 RLIMIT_NPROC=64 actually took effect in the kernel.
+        let nproc_val: u64 = stdout
+            .split_whitespace()
+            .find_map(|tok| tok.strip_prefix("nproc="))
+            .expect("nproc field")
+            .parse()
+            .expect("numeric nproc");
+        assert!(
+            nproc_val <= 64,
+            "expected RLIMIT_NPROC <= 64, got {nproc_val}"
+        );
+    }
 
-    // 1b. Direct native ELF binary execution via `execveat(AT_EMPTY_PATH)` under `strict` (SBX-04).
-    // Verify the resolved binary actually begins with the ELF magic header (`\x7fELF`) so
-    // distributions where `/usr/bin/id` is a multicall/shebang wrapper (e.g. Ubuntu 25.10+
-    // uutils-coreutils) still exercise the direct ELF `execveat` path cleanly.
-    let elf_bin = ["/bin/sh", "/usr/bin/dash", "/usr/bin/bash"]
+    // 1b. Direct native binary execution via `execveat(AT_EMPTY_PATH)` (Linux) or
+    //     verified fallback (macOS/BSD) under `strict` (SBX-04).
+    let native_shell = ["/bin/sh", "/usr/bin/dash", "/usr/bin/bash"]
         .into_iter()
         .filter_map(|p| fs::canonicalize(p).ok())
-        .find(|p| fs::read(p).is_ok_and(|b| b.starts_with(b"\x7fELF")))
-        .expect("canonical native ELF shell binary");
+        .find(|p| {
+            #[cfg(target_os = "linux")]
+            {
+                fs::read(p).is_ok_and(|b| b.starts_with(b"\x7fELF"))
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                p.is_file()
+            }
+        })
+        .expect("canonical native shell binary");
     let elf_out = Command::new(bin)
         .args([
             "strict",
             "-",
             "-",
             "0",
-            elf_bin.to_str().expect("elf str"),
+            native_shell.to_str().expect("shell str"),
             "sh",
             "-c",
             "printf elf-ok",
         ])
         .env("TMPDIR", &dir)
         .output()
-        .expect("run elf under strict");
+        .expect("run native shell under strict");
     assert!(
         elf_out.status.success(),
-        "cups-exec ELF execveat failed: {}",
+        "cups-exec native exec failed: {}",
         String::from_utf8_lossy(&elf_out.stderr)
     );
     assert_eq!(elf_out.stdout, b"elf-ok");
@@ -222,6 +241,39 @@ umask
         .expect("run bad tmpdir");
     assert_eq!(bad_tmp.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&bad_tmp.stderr).contains(".."));
+
+    // 8. CRYPTO-15: `off-backend` executes cleanly.
+    let off_b = Command::new(bin)
+        .args([
+            "off-backend",
+            "-",
+            "-",
+            "0",
+            script.to_str().expect("str"),
+            "myjob",
+            "a",
+            "b",
+        ])
+        .output()
+        .expect("run off-backend");
+    assert!(off_b.status.success());
+
+    // 9. CRYPTO-33: Reject oversize profile file (> 64 KiB).
+    let oversize = dir.join("oversize.profile");
+    let mut prof_data = "mode=strict\n".to_string();
+    prof_data.push_str(&"#".repeat(65 * 1024));
+    fs::write(&oversize, prof_data).expect("write oversize");
+    let bad_prof = Command::new(bin)
+        .args([
+            oversize.to_str().expect("str"),
+            "-",
+            "-",
+            "0",
+            script.to_str().expect("str"),
+        ])
+        .output()
+        .expect("run oversize");
+    assert_eq!(bad_prof.status.code(), Some(1));
 
     let _ = fs::remove_dir_all(&dir);
     let _ = fs::remove_dir_all(&forbidden_dir);
