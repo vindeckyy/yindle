@@ -570,6 +570,7 @@ pub static PROHIBITED_ENV: &[&str] = &[
     "CUPS_SERVERBIN",
     "CUPS_SERVERROOT",
     "CUPS_STATEDIR",
+    "CURL_HOME",
     "DEVICE_URI",
     "DYLD_FORCE_FLAT_NAMESPACE",
     "DYLD_FRAMEWORK_PATH",
@@ -577,6 +578,7 @@ pub static PROHIBITED_ENV: &[&str] = &[
     "DYLD_LIBRARY_PATH",
     "ENV",
     "FINAL_CONTENT_TYPE",
+    "FPATH",
     "GCONV_PATH",
     "GETCONF_DIR",
     "GLIBC_TUNABLES",
@@ -613,6 +615,7 @@ pub static PROHIBITED_ENV: &[&str] = &[
     "PRINTER_INFO",
     "PRINTER_LOCATION",
     "PRINTER_STATE_REASONS",
+    "PROMPT_COMMAND",
     "PS4",
     "PYTHONHOME",
     "PYTHONPATH",
@@ -642,14 +645,16 @@ const PROHIBITED_ENV_PREFIXES: &[&[u8]] = &[
     b"LD_",
     b"DYLD_",
     b"BASH_FUNC_",
+    b"OPENSSL_",
     b"YINDLE_MTLS_",
     b"PRESSWORK_MTLS_",
+    b"YINDLE_REQUIRE_",
 ];
 
 /// Returns `true` if `name` is a prohibited environment variable that must
 /// never be passed through `PassEnv` or set via `SetEnv` (case-insensitive,
-/// also rejecting any `LD_*`, `DYLD_*`, `BASH_FUNC_*`, `YINDLE_MTLS_*`, and
-/// `PRESSWORK_MTLS_*` variables).
+/// also rejecting any `LD_*`, `DYLD_*`, `BASH_FUNC_*`, `OPENSSL_*`,
+/// `YINDLE_MTLS_*`, `PRESSWORK_MTLS_*`, and `YINDLE_REQUIRE_*` variables).
 #[must_use]
 pub fn is_prohibited_env(name: &str) -> bool {
     let bytes = name.as_bytes();
@@ -2885,5 +2890,33 @@ mod tests {
         assert!(diags.has_errors());
         assert_eq!(files.pass_env, Vec::<String>::new());
         assert_eq!(files.set_env, Vec::<(String, String)>::new());
+    }
+
+    #[test]
+    fn crypto_12_prohibited_env_parity() {
+        for var in [
+            "OPENSSL_CONF",
+            "OPENSSL_ENGINES",
+            "OPENSSL_MODULES",
+            "OPENSSL_CUSTOM_OPT",
+            "openssl_ia32cap",
+            "YINDLE_REQUIRE_LANDLOCK",
+            "YINDLE_REQUIRE_SECCOMP",
+            "yindle_require_strict",
+            "FPATH",
+            "fpath",
+            "PROMPT_COMMAND",
+            "prompt_command",
+            "CURL_HOME",
+            "curl_home",
+        ] {
+            assert!(is_prohibited_env(var), "{var} must be prohibited");
+            let conf = format!("PassEnv {var}\nSetEnv {var} bad\n");
+            let (files, _, diags) = crate::parse_cups_files_conf(conf.as_bytes(), "test", "/tmp");
+            assert!(diags.has_errors(), "{var} must produce config error");
+            assert!(files.pass_env.is_empty(), "{var} must not be in PassEnv");
+            assert!(files.set_env.is_empty(), "{var} must not be in SetEnv");
+        }
+        assert!(!is_prohibited_env("MY_SAFE_APP_VAR"));
     }
 }
