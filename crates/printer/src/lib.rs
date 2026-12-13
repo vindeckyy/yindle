@@ -10,14 +10,9 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::fmt::{self, Write as _};
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::io;
+use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
-
-#[cfg(unix)]
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
 use ipp_codec::{tags, Attribute, Value};
 use thiserror::Error;
@@ -26,67 +21,24 @@ use thiserror::Error;
 /// Never world-readable so `DeviceURI` credentials are protected.
 pub const CONFIG_FILE_MODE: u32 = 0o640;
 
+/// Hard maximum byte size when reading `printers.conf` / `classes.conf` (`BUG-119`).
+pub const MAX_CONFIG_FILE_BYTES: u64 = 16 * 1024 * 1024;
+
 /// Maximum printer/class queue name length in bytes (CUPS `IPP_MAX_NAME - 1`).
 pub const MAX_PRINTER_NAME_LEN: usize = 127;
 
 /// Maximum `device-uri` length in bytes (CUPS `HTTP_MAX_URI - 1`).
 pub const MAX_DEVICE_URI_LEN: usize = 1023;
 
-/// Platform `O_NOFOLLOW` flag for `OpenOptionsExt::custom_flags`.
-#[cfg(all(
-    target_os = "linux",
-    any(
-        target_arch = "aarch64",
-        target_arch = "arm",
-        target_arch = "powerpc",
-        target_arch = "powerpc64"
-    )
-))]
-const O_NOFOLLOW: i32 = 0o100_000;
-
-#[cfg(all(
-    target_os = "linux",
-    not(any(
-        target_arch = "aarch64",
-        target_arch = "arm",
-        target_arch = "powerpc",
-        target_arch = "powerpc64"
-    ))
-))]
-const O_NOFOLLOW: i32 = 0o400_000;
-
-#[cfg(any(
-    target_os = "macos",
-    target_os = "freebsd",
-    target_os = "openbsd",
-    target_os = "netbsd",
-    target_os = "dragonfly"
-))]
-const O_NOFOLLOW: i32 = 0x0100;
-
-static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-/// Zeroize a byte slice in place with compiler barriers to resist dead-store elimination.
-fn zeroize_bytes(buf: &mut [u8]) {
-    buf.fill(0);
-    std::hint::black_box(&mut *buf);
-    std::sync::atomic::compiler_fence(Ordering::SeqCst);
-}
-
-/// Zeroize the full allocation (including spare capacity) of a `Vec<u8>`.
+/// Zeroize the full allocation (including spare capacity) of a `Vec<u8>` via
+/// volatile writes (`CRYPTO-44`).
 fn zeroize_vec(buf: &mut Vec<u8>) {
-    let cap = buf.capacity();
-    if cap > 0 {
-        buf.resize(cap, 0);
-        zeroize_bytes(buf.as_mut_slice());
-    }
-    buf.clear();
+    sys::zeroize_vec(buf);
 }
 
-/// Zeroize the backing buffer of a `String` without reallocating.
+/// Zeroize the backing buffer of a `String` via volatile writes (`CRYPTO-44`).
 fn zeroize_string(s: &mut String) {
-    let mut bytes = std::mem::take(s).into_bytes();
-    zeroize_vec(&mut bytes);
+    sys::zeroize_string(s);
 }
 
 struct ZeroizeGuard(Vec<u8>);
@@ -199,10 +151,12 @@ pub fn validate_device_uri(uri: &str, allow_file_device: bool) -> Result<(), Val
         if !allow_file_device {
             return Err(ValidationError::FileDeviceDisallowed);
         }
-        let path = rest
+        // BUG-89: Strip `?` query and `#` fragment before checking path and traversal.
+        let path_only = rest.split(['?', '#']).next().unwrap_or(rest);
+        let path = path_only
             .strip_prefix("//localhost")
-            .or_else(|| rest.strip_prefix("//"))
-            .unwrap_or(rest);
+            .or_else(|| path_only.strip_prefix("//"))
+            .unwrap_or(path_only);
         if !path.starts_with('/') {
             return Err(ValidationError::FileDeviceNotAbsolute);
         }
@@ -219,8 +173,9 @@ pub fn validate_device_uri(uri: &str, allow_file_device: bool) -> Result<(), Val
         let Some(after_slashes) = rest.strip_prefix("//") else {
             return Err(ValidationError::MissingTarget);
         };
+        // BUG-89: Split authority on `/`, `?`, AND `#` so `ipp://#evil` fails MissingTarget.
         let authority_end = after_slashes
-            .find(['/', '?'])
+            .find(['/', '?', '#'])
             .unwrap_or(after_slashes.len());
         let authority = &after_slashes[..authority_end];
         let hostport = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
@@ -228,13 +183,14 @@ pub fn validate_device_uri(uri: &str, allow_file_device: bool) -> Result<(), Val
             return Err(ValidationError::MissingTarget);
         }
         let path_part = &after_slashes[authority_end..];
-        if has_traversal_segment(path_part.split('?').next().unwrap_or(path_part)) {
+        let path_only = path_part.split(['?', '#']).next().unwrap_or(path_part);
+        if has_traversal_segment(path_only) {
             return Err(ValidationError::UriPathTraversal);
         }
         return Ok(());
     }
 
-    let path_only = rest.split('?').next().unwrap_or(rest);
+    let path_only = rest.split(['?', '#']).next().unwrap_or(rest);
     if path_only.is_empty() || path_only == "//" {
         return Err(ValidationError::MissingTarget);
     }
@@ -257,8 +213,49 @@ fn is_valid_scheme(scheme: &str) -> bool {
         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
 }
 
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Detect literal or percent-encoded (`%2e`, `%2f`, `%5c`, `%00`) traversal
+/// segments in a URI path (`BUG-89`).
 fn has_traversal_segment(path: &str) -> bool {
-    path.split(['/', '\\']).any(|seg| seg == "..")
+    for seg in path.split(['/', '\\']) {
+        if seg == ".." {
+            return true;
+        }
+        let bytes = seg.as_bytes();
+        if !bytes.contains(&b'%') {
+            continue;
+        }
+        let mut decoded = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'%' && i + 2 < bytes.len() {
+                if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                    let b = (hi << 4) | lo;
+                    // Reject encoded path separators and NUL outright (`BUG-89`).
+                    if matches!(b, b'/' | b'\\' | 0) {
+                        return true;
+                    }
+                    decoded.push(b);
+                    i += 3;
+                    continue;
+                }
+            }
+            decoded.push(bytes[i]);
+            i += 1;
+        }
+        if decoded == b".." {
+            return true;
+        }
+    }
+    false
 }
 
 /// Redact credentials from a `device-uri` for safe logging and display.
@@ -344,8 +341,8 @@ pub mod ptype {
     pub const SCANNER: i32 = 0x0200_0000;
     /// MFP.
     pub const MFP: i32 = 0x0400_0000;
-    /// 3D printer.
-    pub const PRINT3D: i32 = 0x0400_0000;
+    /// 3D printer (`CUPS_PTYPE_3D`, distinct from `MFP` per `BUG-117`).
+    pub const PRINT3D: i32 = 0x0800_0000;
 }
 
 /// One destination (printer or class).
@@ -497,13 +494,17 @@ impl fmt::Debug for Printer {
 }
 
 impl Printer {
-    /// Bare new queue — `accepting`, `idle`, unshared, `local` type.
-    #[must_use]
-    pub fn new(name: impl Into<String>, device_uri: impl Into<String>) -> Self {
+    /// Fallible bare new queue backed by `yindle_sys::fill_random` (zero FDs,
+    /// no panic on OS CSPRNG failure, `BUG-88`).
+    ///
+    /// # Errors
+    /// Returns an I/O error if the OS CSPRNG fails to generate a UUID v4.
+    pub fn try_new(name: impl Into<String>, device_uri: impl Into<String>) -> io::Result<Self> {
         let name = name.into();
         let t = now();
-        Self {
-            uuid: format!("urn:uuid:{}", uuid_v4()),
+        let uuid = try_uuid_v4()?;
+        Ok(Self {
+            uuid: format!("urn:uuid:{uuid}"),
             name,
             printer_id: 0,
             info: None,
@@ -545,15 +546,35 @@ impl Printer {
             marker_time: 0,
             reg_name: None,
             members: Vec::new(),
-        }
+        })
+    }
+
+    /// Bare new queue — `accepting`, `idle`, unshared, `local` type.
+    ///
+    /// # Panics
+    /// Panics if the OS CSPRNG fails to generate a UUID v4.
+    #[must_use]
+    pub fn new(name: impl Into<String>, device_uri: impl Into<String>) -> Self {
+        Self::try_new(name, device_uri).expect("OS CSPRNG unavailable for UUID v4 generation")
+    }
+
+    /// Fallible bare new printer class (`CUPS_PTYPE_CLASS`, `BUG-88`).
+    ///
+    /// # Errors
+    /// Returns an I/O error if the OS CSPRNG fails to generate a UUID v4.
+    pub fn try_new_class(name: impl Into<String>) -> io::Result<Self> {
+        let mut p = Self::try_new(name, "")?;
+        p.ptype = ptype::LOCAL | ptype::CLASS;
+        Ok(p)
     }
 
     /// Bare new printer class (`CUPS_PTYPE_CLASS`).
+    ///
+    /// # Panics
+    /// Panics if the OS CSPRNG fails to generate a UUID v4.
     #[must_use]
     pub fn new_class(name: impl Into<String>) -> Self {
-        let mut p = Self::new(name, "");
-        p.ptype = ptype::LOCAL | ptype::CLASS;
-        p
+        Self::try_new_class(name).expect("OS CSPRNG unavailable for UUID v4 generation")
     }
 
     /// Replace `device_uri`, scrubbing the previous value from memory first.
@@ -712,16 +733,17 @@ impl Registry {
     }
 
     /// `cupsdValidateDest()` — resolve a `printer-uri`/`job-uri` to the
-    /// destination. Accepts `ipp(s)://host[:port]/printers|classes/NAME`
-    /// and bare `/printers/NAME` paths.
+    /// destination. Accepts case-insensitive `ipp(s)://`/`http(s)://host[:port]/printers|classes/NAME`
+    /// and bare `/printers/NAME` paths (`BUG-117`).
     #[must_use]
     pub fn validate_dest<'a>(&'a self, uri: &str) -> Option<(&'a Printer, bool)> {
-        let path = if let Some(rest) = uri
-            .strip_prefix("ipp://")
-            .or_else(|| uri.strip_prefix("ipps://"))
-            .or_else(|| uri.strip_prefix("http://"))
-            .or_else(|| uri.strip_prefix("https://"))
-        {
+        let path = if let Some((scheme, rest)) = uri.split_once("://") {
+            if !matches!(
+                scheme.to_ascii_lowercase().as_str(),
+                "ipp" | "ipps" | "http" | "https"
+            ) {
+                return None;
+            }
             &rest[rest.find('/')?..]
         } else if uri.starts_with('/') {
             uri
@@ -732,16 +754,53 @@ impl Registry {
         Some((p, p.is_class()))
     }
 
-    /// Insert/replace a printer or class; first insertion wins `printer_id`.
+    fn alloc_printer_id(&mut self) -> io::Result<i32> {
+        let start = self.next_printer_id.max(1);
+        let mut candidate = start;
+        loop {
+            let used = self.printers.values().any(|p| p.printer_id == candidate);
+            if !used {
+                self.next_printer_id = next_id_after(candidate);
+                return Ok(candidate);
+            }
+            candidate = next_id_after(candidate);
+            if candidate == start {
+                return Err(io::Error::other(
+                    "all printer IDs (1..=i32::MAX) are in use",
+                ));
+            }
+        }
+    }
+
+    /// Validate `p.name` and insert/replace a printer or class (`BUG-90`, `BUG-117`).
+    ///
+    /// # Errors
+    /// Returns [`ValidationError`] if `p.name` is not a valid CUPS queue name.
+    pub fn try_add(&mut self, p: Printer) -> Result<(), ValidationError> {
+        validate_printer_name(&p.name)?;
+        self.add(p);
+        Ok(())
+    }
+
+    /// Insert/replace a printer or class; preserves existing `printer_id` on
+    /// replace (`BUG-117`) and wraps cleanly past `i32::MAX` (`BUG-87`).
+    ///
+    /// # Panics
+    /// Panics only if every printer ID in `1..=i32::MAX` is simultaneously occupied.
     pub fn add(&mut self, mut p: Printer) {
         if p.printer_id <= 0 {
-            if self.next_printer_id <= 0 {
-                self.next_printer_id = 1;
+            if let Some(existing) = self.printers.get(&p.name) {
+                if existing.printer_id > 0 {
+                    p.printer_id = existing.printer_id;
+                }
             }
-            p.printer_id = self.next_printer_id;
-            self.next_printer_id = self.next_printer_id.saturating_add(1);
+        }
+        if p.printer_id <= 0 {
+            p.printer_id = self
+                .alloc_printer_id()
+                .expect("all printer IDs (1..=i32::MAX) are in use");
         } else if p.printer_id >= self.next_printer_id {
-            self.next_printer_id = p.printer_id.saturating_add(1);
+            self.next_printer_id = next_id_after(p.printer_id);
         }
         self.printers.insert(p.name.clone(), p);
     }
@@ -775,75 +834,142 @@ impl Registry {
         self.load_conf_inner(r, "classes.conf")
     }
 
-    fn load_conf_inner<R: io::BufRead>(&mut self, r: R, filename: &str) -> Vec<String> {
+    #[allow(clippy::too_many_lines)]
+    fn load_conf_inner<R: io::BufRead>(&mut self, mut r: R, filename: &str) -> Vec<String> {
         let mut errors = Vec::new();
-        let mut cur: Option<(Printer, bool)> = None;
+        // Active block: (printer, is_class, expected_close_tag, start_line)
+        let mut cur: Option<(Printer, bool, &'static str, usize)> = None;
         let mut is_default_block = false;
+        let mut skipping_close: Option<&'static str> = None;
+        let mut raw_buf = Vec::new();
+        let mut linenum = 0usize;
 
-        for line in cups_config::conf_lines(r).map_while(Result::ok) {
-            let name = line.name.as_str();
-            let val = line.value.as_deref().unwrap_or("");
+        loop {
+            raw_buf.clear();
+            let n = match r.read_until(b'\n', &mut raw_buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    errors.push(format!(
+                        "I/O error on line {} of {filename}: {e}",
+                        linenum + 1
+                    ));
+                    break;
+                }
+            };
+            linenum += 1;
+            let raw_slice = &raw_buf[..n];
+            let line_text: std::borrow::Cow<'_, str> = if let Ok(s) = std::str::from_utf8(raw_slice)
+            {
+                std::borrow::Cow::Borrowed(s)
+            } else {
+                errors.push(format!(
+                    "Non-UTF8 bytes on line {linenum} of {filename}; decoded lossily."
+                ));
+                String::from_utf8_lossy(raw_slice)
+            };
+
+            let Some((name, val_opt)) = parse_conf_line(&line_text) else {
+                continue;
+            };
+            let val = val_opt.as_deref().unwrap_or("");
 
             if name.eq_ignore_ascii_case("NextPrinterId") {
-                if let Ok(n) = val.parse::<i32>() {
-                    self.next_printer_id = self.next_printer_id.max(n.max(1));
+                if let Ok(id) = val.parse::<i32>() {
+                    if id >= 1 {
+                        self.next_printer_id = self.next_printer_id.max(id);
+                    }
                 }
             } else if name.eq_ignore_ascii_case("NextJobId") {
-                if let Ok(n) = val.parse::<i32>() {
-                    self.next_job_id = self.next_job_id.max(n.max(1));
+                if let Ok(id) = val.parse::<i32>() {
+                    if id >= 1 {
+                        self.next_job_id = self.next_job_id.max(id);
+                    }
                 }
-            } else if name.eq_ignore_ascii_case("<DefaultPrinter")
-                || name.eq_ignore_ascii_case("<Printer")
-                || name.eq_ignore_ascii_case("<Class")
-                || name.eq_ignore_ascii_case("<DefaultClass")
-            {
-                if cur.is_none() && validate_printer_name(val).is_ok() {
-                    let is_class = name.eq_ignore_ascii_case("<Class")
-                        || name.eq_ignore_ascii_case("<DefaultClass");
-                    let mut p = if is_class {
-                        Printer::new_class(val)
+            } else if let Some((is_class, is_default, close_tag)) = parse_open_block_tag(&name) {
+                if cur.is_none() && skipping_close.is_none() && validate_printer_name(val).is_ok() {
+                    let created = if is_class {
+                        Printer::try_new_class(val)
                     } else {
-                        Printer::new(val, "")
+                        Printer::try_new(val, "")
                     };
-                    p.accepting = true;
-                    p.state = pstate::IDLE;
-                    is_default_block = name.eq_ignore_ascii_case("<DefaultPrinter")
-                        || name.eq_ignore_ascii_case("<DefaultClass");
-                    cur = Some((p, is_class));
+                    match created {
+                        Ok(mut p) => {
+                            p.accepting = true;
+                            p.state = pstate::IDLE;
+                            is_default_block = is_default;
+                            cur = Some((p, is_class, close_tag, linenum));
+                        }
+                        Err(e) => {
+                            errors.push(format!(
+                                "Failed to initialize queue on line {linenum} of {filename}: {e}"
+                            ));
+                            skipping_close = Some(close_tag);
+                        }
+                    }
                 } else {
-                    errors.push(format!(
-                        "Syntax error on line {} of {filename}.",
-                        line.linenum
-                    ));
+                    errors.push(format!("Syntax error on line {linenum} of {filename}."));
+                    if cur.is_none() && skipping_close.is_none() {
+                        skipping_close = Some(close_tag);
+                    }
                 }
             } else if name.starts_with("</") {
-                if let Some((mut p, is_class)) = cur.take() {
+                if let Some(skip_tag) = skipping_close {
+                    if name.eq_ignore_ascii_case(skip_tag) {
+                        skipping_close = None;
+                    }
+                    continue;
+                }
+                if let Some((mut p, is_class, expected_close, start_line)) = cur.take() {
+                    if !name.eq_ignore_ascii_case(expected_close) {
+                        errors.push(format!(
+                            "Mismatched closing tag '{name}' (expected '{expected_close}') on line {linenum} of {filename}."
+                        ));
+                        // Put block back so a matching close tag later can close it cleanly.
+                        cur = Some((p, is_class, expected_close, start_line));
+                        continue;
+                    }
                     if is_class {
                         p.ptype |= ptype::CLASS;
                     }
                     if p.printer_id <= 0 {
-                        if self.next_printer_id <= 0 {
-                            self.next_printer_id = 1;
+                        if let Ok(allocated) = self.alloc_printer_id() {
+                            p.printer_id = allocated;
+                        } else {
+                            errors.push(format!(
+                                "Printer ID space exhausted on line {linenum} of {filename}."
+                            ));
+                            is_default_block = false;
+                            continue;
                         }
-                        p.printer_id = self.next_printer_id;
-                        self.next_printer_id = self.next_printer_id.saturating_add(1);
                     } else if p.printer_id >= self.next_printer_id {
-                        self.next_printer_id = p.printer_id.saturating_add(1);
+                        self.next_printer_id = next_id_after(p.printer_id);
                     }
                     if is_default_block {
                         self.default = Some(p.name.clone());
                     }
                     self.printers.insert(p.name.clone(), p);
-                }
-                is_default_block = false;
-            } else if let Some((p, is_class)) = cur.as_mut() {
-                if let Err(err_msg) = apply_printer_directive(p, *is_class, name, val) {
+                    is_default_block = false;
+                } else {
                     errors.push(format!(
-                        "Invalid directive on line {} of {filename}: {err_msg}",
-                        line.linenum
+                        "Unexpected closing tag '{name}' on line {linenum} of {filename}."
+                    ));
+                }
+            } else if let Some((p, is_class, _, _)) = cur.as_mut() {
+                if let Err(err_msg) = apply_printer_directive(p, *is_class, &name, val) {
+                    errors.push(format!(
+                        "Invalid directive on line {linenum} of {filename}: {err_msg}"
                     ));
                 }
             }
+        }
+
+        if let Some((p, _, expected_close, start_line)) = cur {
+            errors.push(format!(
+                "Unterminated block for '{}' (opened on line {start_line}, missing '{expected_close}') in {filename}.",
+                p.name
+            ));
         }
         errors
     }
@@ -884,25 +1010,27 @@ impl Registry {
         out.into_bytes()
     }
 
-    /// Parse `printers.conf` from a file path (with `O_NOFOLLOW`).
+    /// Parse `printers.conf` from a file path (`O_NONBLOCK | O_NOFOLLOW` +
+    /// `S_IFREG` + [`MAX_CONFIG_FILE_BYTES`] cap, `BUG-119`).
     ///
     /// # Errors
     /// Propagates I/O errors other than `NotFound`.
     pub fn load_printers_file(&mut self, path: &Path) -> io::Result<Vec<String>> {
-        match open_read_nofollow(path) {
-            Ok(f) => Ok(self.load_printers_conf(io::BufReader::new(f))),
+        match sys::read_file_nofollow_bounded(path, MAX_CONFIG_FILE_BYTES) {
+            Ok(bytes) => Ok(self.load_printers_conf(io::Cursor::new(bytes))),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
             Err(e) => Err(e),
         }
     }
 
-    /// Parse `classes.conf` from a file path (with `O_NOFOLLOW`).
+    /// Parse `classes.conf` from a file path (`O_NONBLOCK | O_NOFOLLOW` +
+    /// `S_IFREG` + [`MAX_CONFIG_FILE_BYTES`] cap, `BUG-119`).
     ///
     /// # Errors
     /// Propagates I/O errors other than `NotFound`.
     pub fn load_classes_file(&mut self, path: &Path) -> io::Result<Vec<String>> {
-        match open_read_nofollow(path) {
-            Ok(f) => Ok(self.load_classes_conf(io::BufReader::new(f))),
+        match sys::read_file_nofollow_bounded(path, MAX_CONFIG_FILE_BYTES) {
+            Ok(bytes) => Ok(self.load_classes_conf(io::Cursor::new(bytes))),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
             Err(e) => Err(e),
         }
@@ -959,6 +1087,11 @@ impl Registry {
 /// One `<Printer name>` or `<Class name>` block in CUPS order.
 #[allow(clippy::too_many_lines, clippy::format_push_string)]
 fn write_printer_block(out: &mut String, p: &Printer, is_default: bool) {
+    // BUG-90: Never serialize an invalid printer name (e.g. containing `>`,
+    // whitespace, or newlines) that would corrupt `<Printer ...>` block framing.
+    if validate_printer_name(&p.name).is_err() {
+        return;
+    }
     let (open, close) = match (p.is_class(), is_default) {
         (true, true) => ("<DefaultClass", "</DefaultClass>\n"),
         (true, false) => ("<Class", "</Class>\n"),
@@ -973,7 +1106,7 @@ fn write_printer_block(out: &mut String, p: &Printer, is_default: bool) {
     if !p.auth_info_required.is_empty() {
         out.push_str(&format!(
             "AuthInfoRequired {}\n",
-            esc(&p.auth_info_required.join(","))
+            esc(&encode_csv(&p.auth_info_required))
         ));
     }
     if let Some(v) = &p.info {
@@ -1037,7 +1170,7 @@ fn write_printer_block(out: &mut String, p: &Printer, is_default: bool) {
     });
     out.push_str(&format!(
         "JobSheets {}\n",
-        esc(&format!("{} {}", p.job_sheets.0, p.job_sheets.1))
+        esc(&encode_job_sheets(&p.job_sheets.0, &p.job_sheets.1))
     ));
     out.push_str(&format!("QuotaPeriod {}\n", p.quota_period));
     out.push_str(&format!("PageLimit {}\n", p.page_limit));
@@ -1065,12 +1198,14 @@ fn write_printer_block(out: &mut String, p: &Printer, is_default: bool) {
         }
     }
     for (n, v) in &p.options {
-        out.push_str(&format!("Option {}\n", esc(&format!("{n} {v}"))));
+        if is_valid_option_key(n) {
+            out.push_str(&format!("Option {}\n", esc(&format!("{n} {v}"))));
+        }
     }
     if !p.marker_colors.is_empty() {
         out.push_str(&format!(
             "Attribute marker-colors {}\n",
-            esc(&p.marker_colors.join(","))
+            esc(&encode_csv(&p.marker_colors))
         ));
     }
     if !p.marker_levels.is_empty() {
@@ -1100,13 +1235,13 @@ fn write_printer_block(out: &mut String, p: &Printer, is_default: bool) {
     if !p.marker_names.is_empty() {
         out.push_str(&format!(
             "Attribute marker-names {}\n",
-            esc(&p.marker_names.join(","))
+            esc(&encode_csv(&p.marker_names))
         ));
     }
     if !p.marker_types.is_empty() {
         out.push_str(&format!(
             "Attribute marker-types {}\n",
-            esc(&p.marker_types.join(","))
+            esc(&encode_csv(&p.marker_types))
         ));
     }
     if p.marker_time != 0 {
@@ -1116,26 +1251,242 @@ fn write_printer_block(out: &mut String, p: &Printer, is_default: bool) {
     out.push('\n');
 }
 
+fn next_id_after(id: i32) -> i32 {
+    if (1..i32::MAX).contains(&id) {
+        id + 1
+    } else {
+        1
+    }
+}
+
+fn is_valid_option_key(key: &str) -> bool {
+    !key.is_empty() && !key.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+fn encode_csv(items: &[String]) -> String {
+    let mut out = String::new();
+    for (idx, item) in items.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        for c in item.chars() {
+            match c {
+                '\\' => out.push_str("\\\\"),
+                ',' => out.push_str("\\,"),
+                c => out.push(c),
+            }
+        }
+    }
+    out
+}
+
+fn decode_csv(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut chars = raw.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => match chars.next() {
+                Some(escaped) => cur.push(escaped),
+                None => cur.push('\\'),
+            },
+            ',' => {
+                out.push(std::mem::take(&mut cur));
+            }
+            c => cur.push(c),
+        }
+    }
+    out.push(cur);
+    out
+}
+
+fn encode_job_sheets(start: &str, end: &str) -> String {
+    let mut out = String::with_capacity(start.len() + end.len() + 1);
+    for c in start.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            ' ' => out.push_str("\\ "),
+            c => out.push(c),
+        }
+    }
+    out.push(' ');
+    out.push_str(end);
+    out
+}
+
+fn decode_job_sheets(val: &str) -> (String, String) {
+    let mut start = String::new();
+    let mut chars = val.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => match chars.next() {
+                Some(escaped) => start.push(escaped),
+                None => start.push('\\'),
+            },
+            ' ' => {
+                let end = chars.as_str();
+                return (
+                    if start.is_empty() {
+                        "none".into()
+                    } else {
+                        start
+                    },
+                    if end.is_empty() {
+                        "none".into()
+                    } else {
+                        end.to_string()
+                    },
+                );
+            }
+            c => start.push(c),
+        }
+    }
+    (
+        if start.is_empty() {
+            "none".into()
+        } else {
+            start
+        },
+        "none".into(),
+    )
+}
+
+fn parse_open_block_tag(name: &str) -> Option<(bool, bool, &'static str)> {
+    if name.eq_ignore_ascii_case("<DefaultPrinter") {
+        Some((false, true, "</DefaultPrinter>"))
+    } else if name.eq_ignore_ascii_case("<Printer") {
+        Some((false, false, "</Printer>"))
+    } else if name.eq_ignore_ascii_case("<DefaultClass") {
+        Some((true, true, "</DefaultClass>"))
+    } else if name.eq_ignore_ascii_case("<Class") {
+        Some((true, false, "</Class>"))
+    } else {
+        None
+    }
+}
+
+/// Strip unescaped `#` comments, trim raw line boundaries BEFORE unescaping
+/// (preserving escaped `\n`, `\r`, `\t`, and leading/trailing `\ ` spaces per `BUG-90`),
+/// and split into `(directive_name, Option<unescaped_value>)`.
+fn parse_conf_line(raw: &str) -> Option<(String, Option<String>)> {
+    // Strip unescaped `#` comments without unescaping yet.
+    let bytes = raw.as_bytes();
+    let mut end = bytes.len();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'#' {
+            end = i;
+            break;
+        }
+        i += 1;
+    }
+    let trimmed = trim_unescaped_end(&raw[..end]).trim_start();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let split_at = trimmed
+        .char_indices()
+        .find(|(_, c)| c.is_whitespace())
+        .map_or(trimmed.len(), |(idx, _)| idx);
+    let name = unescape_conf(&trimmed[..split_at]);
+    if split_at >= trimmed.len() {
+        return Some((name, None));
+    }
+
+    // Consume the separator whitespace after directive name, preserving any
+    // escaped leading/trailing space `\ ` or `\n`/`\r` in the value.
+    let rest_raw = trimmed[split_at..].trim_start();
+    if rest_raw.is_empty() {
+        return Some((name, None));
+    }
+
+    if name.starts_with('<') {
+        let Some(inner) = rest_raw.strip_suffix('>') else {
+            return Some((name, None));
+        };
+        let v = unescape_conf(trim_unescaped_end(inner));
+        return Some((name, (!v.is_empty()).then_some(v)));
+    }
+
+    let v = unescape_conf(rest_raw);
+    Some((name, Some(v)))
+}
+
+fn trim_unescaped_end(s: &str) -> &str {
+    let s = s.trim_end_matches(['\r', '\n']);
+    let mut end = s.len();
+    while end > 0 {
+        let Some((idx, ch)) = s[..end].char_indices().next_back() else {
+            break;
+        };
+        if !ch.is_whitespace() {
+            break;
+        }
+        let bs = s.as_bytes()[..idx]
+            .iter()
+            .rev()
+            .take_while(|&&b| b == b'\\')
+            .count();
+        if bs % 2 == 1 {
+            break;
+        }
+        end = idx;
+    }
+    &s[..end]
+}
+
+fn unescape_conf(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('t') => out.push('\t'),
+                Some('\\') | None => out.push('\\'),
+                Some('#') => out.push('#'),
+                Some(' ') => out.push(' '),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 fn int_list(v: &[i32]) -> String {
     v.iter().map(i32::to_string).collect::<Vec<_>>().join(",")
 }
 
 /// `cupsFilePutConf` escaping directly into `out` without allocating an
-/// intermediate buffer: `\` → `\\`, `#` → `\#`, newline → `\n`, CR → `\r`.
+/// intermediate buffer: `\` → `\\`, `#` → `\#`, newline → `\n`, CR → `\r`,
+/// plus leading/trailing ASCII space → `\ ` and `\t` → `\t` (`BUG-90`).
 fn push_escaped(out: &mut String, s: &str) {
-    for c in s.chars() {
+    let char_count = s.chars().count();
+    for (idx, c) in s.chars().enumerate() {
         match c {
             '\\' => out.push_str("\\\\"),
             '#' => out.push_str("\\#"),
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            ' ' if idx == 0 || idx + 1 == char_count => out.push_str("\\ "),
             c => out.push(c),
         }
     }
 }
 
-/// `cupsFilePutConf` escaping: `\` → `\\`, `#` → `\#`, newline → `\n`,
-/// CR → `\r` (no quoting ever).
+/// `cupsFilePutConf` escaping (`BUG-90`).
 fn esc(s: &str) -> String {
     let mut o = String::with_capacity(s.len());
     push_escaped(&mut o, s);
@@ -1161,7 +1512,10 @@ fn apply_printer_directive(
         }
         _ if name.eq_ignore_ascii_case("UUID") => p.uuid = val.to_string(),
         _ if name.eq_ignore_ascii_case("AuthInfoRequired") => {
-            p.auth_info_required = val.split(',').map(|s| s.trim().to_string()).collect();
+            p.auth_info_required = decode_csv(val)
+                .into_iter()
+                .map(|s| s.trim().to_string())
+                .collect();
         }
         _ if name.eq_ignore_ascii_case("Info") => p.info = Some(val.to_string()),
         _ if name.eq_ignore_ascii_case("Location") => p.location = Some(val.to_string()),
@@ -1198,7 +1552,12 @@ fn apply_printer_directive(
         }
         _ if name.eq_ignore_ascii_case("Option") => {
             if let Some((n, v)) = val.split_once(' ') {
+                if !is_valid_option_key(n) {
+                    return Err("invalid Option key".into());
+                }
                 p.options.push((n.to_string(), v.to_string()));
+            } else {
+                return Err("malformed Option directive".into());
             }
         }
         _ if name.eq_ignore_ascii_case("Reason") => {
@@ -1231,16 +1590,21 @@ fn apply_printer_directive(
         }
         _ if name.eq_ignore_ascii_case("Shared") => p.shared = yes(val),
         _ if name.eq_ignore_ascii_case("JobSheets") => {
-            let mut it = val.splitn(2, ' ');
-            let a = it.next().unwrap_or("none").to_string();
-            let b = it.next().unwrap_or("none").to_string();
-            p.job_sheets = (a, b);
+            p.job_sheets = decode_job_sheets(val);
         }
         _ if name.eq_ignore_ascii_case("AllowUser") => {
+            // CRYPTO-21: Reject conflicting AllowUser/DenyUser mix instead of
+            // silently inverting ACL polarity for previously parsed users.
+            if p.deny_users && !p.users.is_empty() {
+                return Err("conflicting AllowUser after DenyUser".into());
+            }
             p.deny_users = false;
             p.users.push(val.to_string());
         }
         _ if name.eq_ignore_ascii_case("DenyUser") => {
+            if !p.deny_users && !p.users.is_empty() {
+                return Err("conflicting DenyUser after AllowUser".into());
+            }
             p.deny_users = true;
             p.users.push(val.to_string());
         }
@@ -1263,7 +1627,7 @@ fn apply_printer_directive(
             if let Some((an, av)) = val.split_once(' ') {
                 match an {
                     "marker-colors" => {
-                        p.marker_colors = av.split(',').map(str::to_string).collect();
+                        p.marker_colors = decode_csv(av);
                     }
                     "marker-levels" => {
                         p.marker_levels = av.split(',').filter_map(|s| s.parse().ok()).collect();
@@ -1278,10 +1642,10 @@ fn apply_printer_directive(
                     }
                     "marker-message" => p.marker_message = av.to_string(),
                     "marker-names" => {
-                        p.marker_names = av.split(',').map(str::to_string).collect();
+                        p.marker_names = decode_csv(av);
                     }
                     "marker-types" => {
-                        p.marker_types = av.split(',').map(str::to_string).collect();
+                        p.marker_types = decode_csv(av);
                     }
                     "marker-change-time" => p.marker_time = av.parse().unwrap_or(0),
                     _ => {}
@@ -1295,73 +1659,14 @@ fn apply_printer_directive(
 
 // ---------- hardened atomic file I/O ----------
 
-fn open_read_nofollow(path: &Path) -> io::Result<File> {
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    opts.custom_flags(O_NOFOLLOW);
-    opts.open(path)
-}
-
-/// Atomically write `data` to `path` via a unique temp file in the same
-/// directory created with `O_CREAT | O_EXCL | O_NOFOLLOW` and `mode`,
-/// then `fchmod`, `fsync`, `rename`, and best-effort parent-dir `fsync`.
+/// Atomically write `data` to `path` via a CSPRNG-named temp file pinned inside
+/// the parent directory with `O_CREAT | O_EXCL | O_NOFOLLOW` and `mode`, then
+/// `fchmod`, `fsync`, `renameat`, and parent-dir `fsync` (`CRYPTO-34` / `CRYPTO-44`).
 ///
 /// # Errors
 /// Propagates filesystem creation, write, permission, sync, or rename errors.
 pub fn write_atomic(path: &Path, data: &[u8], mode: u32) -> io::Result<()> {
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let base = path.file_name().and_then(|n| n.to_str()).unwrap_or("conf");
-    let pid = std::process::id();
-
-    let mut tmp_path = PathBuf::new();
-    let mut file = None;
-    for _ in 0..64 {
-        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let candidate = parent.join(format!(".{base}.tmp.{pid}.{seq}"));
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        opts.mode(mode).custom_flags(O_NOFOLLOW);
-        match opts.open(&candidate) {
-            Ok(f) => {
-                tmp_path = candidate;
-                file = Some(f);
-                break;
-            }
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(e),
-        }
-    }
-    let mut f =
-        file.ok_or_else(|| io::Error::new(io::ErrorKind::AlreadyExists, "tmp collision"))?;
-
-    let write_res = (|| -> io::Result<()> {
-        #[cfg(unix)]
-        f.set_permissions(fs::Permissions::from_mode(mode))?;
-        f.write_all(data)?;
-        f.sync_all()?;
-        Ok(())
-    })();
-
-    if let Err(e) = write_res {
-        drop(f);
-        let _ = fs::remove_file(&tmp_path);
-        return Err(e);
-    }
-    drop(f);
-
-    if let Err(e) = fs::rename(&tmp_path, path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(e);
-    }
-    if let Ok(dir) = File::open(parent) {
-        let _ = dir.sync_all();
-    }
-    Ok(())
+    sys::atomic_write_secure(path, data, mode, true)
 }
 
 /// Wall-clock epoch seconds.
@@ -1372,57 +1677,27 @@ pub fn now() -> i64 {
         .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
 }
 
-/// RFC 4122 version 4 UUID generated from OS CSPRNG (`/dev/urandom`).
+/// RFC 4122 version 4 UUID generated from OS CSPRNG via `yindle_sys::fill_random`
+/// (`getrandom` / `getentropy`, zero FDs opened per call, `BUG-88`).
 ///
-/// Fails closed (panics) rather than silently degrading to weak entropy if the
-/// OS CSPRNG is unavailable. Call [`try_uuid_v4`] for fallible error handling.
+/// Call [`try_uuid_v4`] for fallible error handling.
 ///
 /// # Panics
-/// Panics if `/dev/urandom` cannot be opened or read.
+/// Panics if the OS CSPRNG fails.
 #[must_use]
 pub fn uuid_v4() -> String {
-    try_uuid_v4().expect("OS CSPRNG (/dev/urandom) unavailable for UUID v4 generation")
+    try_uuid_v4().expect("OS CSPRNG unavailable for UUID v4 generation")
 }
 
-/// Fallible RFC 4122 version 4 UUID generation backed strictly by OS CSPRNG
-/// (`/dev/urandom`), retrying `EINTR` and failing closed on I/O errors or EOF.
+/// Fallible RFC 4122 version 4 UUID generation backed strictly by
+/// `yindle_sys::fill_random` (zero FDs opened per call, `BUG-88`).
 ///
 /// # Errors
-/// Returns an I/O error if `/dev/urandom` cannot be opened or fails to produce
-/// 16 random bytes.
+/// Returns an I/O error if the OS CSPRNG fails to produce 16 random bytes.
 pub fn try_uuid_v4() -> io::Result<String> {
-    try_uuid_v4_from_path(Path::new("/dev/urandom"))
-}
-
-fn try_uuid_v4_from_path(path: &Path) -> io::Result<String> {
-    let mut file = loop {
-        match File::open(path) {
-            Ok(f) => break f,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-            Err(e) => return Err(e),
-        }
-    };
     let mut bytes = [0u8; 16];
-    fill_os_random_from(&mut file, &mut bytes)?;
+    sys::fill_random(&mut bytes)?;
     Ok(format_uuid_v4(bytes))
-}
-
-fn fill_os_random_from<R: Read>(src: &mut R, out: &mut [u8; 16]) -> io::Result<()> {
-    let mut filled = 0;
-    while filled < out.len() {
-        match src.read(&mut out[filled..]) {
-            Ok(0) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "short read from OS CSPRNG",
-                ));
-            }
-            Ok(n) => filled += n,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(())
 }
 
 fn format_uuid_v4(mut bytes: [u8; 16]) -> String {
@@ -1500,6 +1775,11 @@ pub fn ipp_datetime(epoch: i64) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     fn temp_dir(tag: &str) -> PathBuf {
         static N: AtomicU64 = AtomicU64::new(0);
@@ -1516,35 +1796,6 @@ mod tests {
 
     #[test]
     fn uuid_v4_csprng_unique_within_same_second() {
-        struct FlakyRng {
-            step: usize,
-        }
-        impl Read for FlakyRng {
-            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-                self.step += 1;
-                match self.step {
-                    1 => Err(io::Error::new(io::ErrorKind::Interrupted, "eintr")),
-                    2 => {
-                        let n = buf.len().min(5);
-                        buf[..n].fill(0x11);
-                        Ok(n)
-                    }
-                    3 => Err(io::Error::new(io::ErrorKind::Interrupted, "eintr2")),
-                    _ => {
-                        let n = buf.len();
-                        buf.fill(0x22);
-                        Ok(n)
-                    }
-                }
-            }
-        }
-        struct ErrRng;
-        impl Read for ErrRng {
-            fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
-                Err(io::Error::new(io::ErrorKind::PermissionDenied, "denied"))
-            }
-        }
-
         let mut set = HashSet::new();
         for _ in 0..256 {
             let u = uuid_v4();
@@ -1554,27 +1805,12 @@ mod tests {
             assert!(matches!(b[19], b'8' | b'9' | b'a' | b'b'));
             assert!(set.insert(u), "UUID collision within same second");
         }
-        // Verify fallible CSPRNG helper retries EINTR, handles partial chunks,
-        // and fails closed on EOF, read error, or missing device (RNG-02).
-        let mut out = [0u8; 16];
-        fill_os_random_from(&mut FlakyRng { step: 0 }, &mut out).unwrap();
-        assert_eq!(&out[..5], &[0x11; 5]);
-        assert_eq!(&out[5..], &[0x22; 11]);
-        let mut empty = io::empty();
-        assert_eq!(
-            fill_os_random_from(&mut empty, &mut out)
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::UnexpectedEof
-        );
-        assert_eq!(
-            fill_os_random_from(&mut ErrRng, &mut out)
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::PermissionDenied
-        );
-        assert!(try_uuid_v4_from_path(Path::new("/nonexistent/yindle/urandom")).is_err());
+        // BUG-88: Fallible try_uuid_v4 and Printer::try_new use yindle_sys::fill_random (zero FDs).
         assert_eq!(try_uuid_v4().unwrap().len(), 36);
+        let p = Printer::try_new("p", "ipp://host/ipp").unwrap();
+        assert!(p.uuid.starts_with("urn:uuid:"));
+        let c = Printer::try_new_class("c").unwrap();
+        assert!(c.is_class());
     }
 
     #[test]
@@ -2091,7 +2327,8 @@ Printer dp1
         reg.save_classes_file(&dir.join("classes.conf")).unwrap();
         let _ = fs::remove_dir_all(&dir);
 
-        // PrinterId i32::MAX must saturate cleanly without overflow/panic.
+        // BUG-87: PrinterId i32::MAX wraps cleanly to 1 and probes for unused slots
+        // without duplicating i32::MAX or panicking.
         let max_conf =
             "<Printer maxp>\nPrinterId 2147483647\nDeviceURI socket://192.0.2.5:9100\n</Printer>\n";
         let mut reg_max = Registry::default();
@@ -2099,11 +2336,13 @@ Printer dp1
             reg_max.load_printers_conf(io::Cursor::new(max_conf.as_bytes())),
             Vec::<String>::new()
         );
-        assert_eq!(reg_max.next_printer_id, i32::MAX);
-        let mut p_explicit = Printer::new("p_max2", "socket://192.0.2.6:9100");
-        p_explicit.printer_id = i32::MAX;
-        reg_max.add(p_explicit);
-        assert_eq!(reg_max.next_printer_id, i32::MAX);
+        assert_eq!(reg_max.next_printer_id, 1);
+        let mut p_one = Printer::new("p_one", "socket://192.0.2.6:9100");
+        p_one.printer_id = 1;
+        reg_max.add(p_one);
+        let p_auto = Printer::new("p_auto", "socket://192.0.2.7:9100");
+        reg_max.add(p_auto);
+        assert_eq!(reg_max.find("p_auto").unwrap().printer_id, 2);
     }
 
     #[cfg(unix)]
@@ -2117,9 +2356,15 @@ Printer dp1
         symlink(&real, &link).unwrap();
         let mut reg = Registry::default();
         let err = reg.load_printers_file(&link).unwrap_err();
+        #[cfg(target_os = "linux")]
         assert_eq!(err.raw_os_error(), Some(40)); // ELOOP
+        #[cfg(any(target_os = "macos", target_os = "freebsd"))]
+        assert_eq!(err.raw_os_error(), Some(62)); // ELOOP
         let err2 = reg.load_classes_file(&link).unwrap_err();
+        #[cfg(target_os = "linux")]
         assert_eq!(err2.raw_os_error(), Some(40)); // ELOOP
+        #[cfg(any(target_os = "macos", target_os = "freebsd"))]
+        assert_eq!(err2.raw_os_error(), Some(62)); // ELOOP
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -2239,6 +2484,168 @@ DeviceURI file:///dev/null
         assert!(reg2.find("../badname").is_none());
         assert_eq!(reg2.find("ok_file").unwrap().device_uri, "file:///dev/null");
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn crypto_21_and_bug_36_mixed_acl_non_utf8_mismatched_and_unterminated_blocks() {
+        struct ErrReader;
+        impl io::Read for ErrReader {
+            fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::new(io::ErrorKind::BrokenPipe, "boom"))
+            }
+        }
+
+        // CRYPTO-21: Mixing DenyUser and AllowUser rejects the conflicting directive
+        // without flipping polarity of previously parsed users.
+        let mixed = "\
+<Printer q1>
+DeviceURI socket://192.0.2.1:9100
+DenyUser mallory
+AllowUser alice
+</Printer>
+<Printer q2>
+DeviceURI socket://192.0.2.2:9100
+AllowUser alice
+DenyUser mallory
+</Printer>
+";
+        let mut reg = Registry::default();
+        let errs = reg.load_printers_conf(io::Cursor::new(mixed.as_bytes()));
+        assert_eq!(errs.len(), 2, "expected 2 ACL conflict errors: {errs:?}");
+        let q1 = reg.find("q1").unwrap();
+        assert!(q1.deny_users);
+        assert!(!q1.user_allowed("mallory"));
+        assert!(q1.user_allowed("alice"));
+        let q2 = reg.find("q2").unwrap();
+        assert!(!q2.deny_users);
+        assert!(q2.user_allowed("alice"));
+        assert!(!q2.user_allowed("mallory"));
+
+        // BUG-36: Non-UTF8 byte in printer 1 MUST NOT silently drop printer 1 or printer 2!
+        let mut non_utf8: Vec<u8> = Vec::new();
+        non_utf8.extend_from_slice(
+            b"<Printer p1>\nInfo Caf\xe9 Printer\nDeviceURI socket://192.0.2.1:9100\n</Printer>\n",
+        );
+        non_utf8
+            .extend_from_slice(b"<Printer p2>\nDeviceURI socket://192.0.2.2:9100\n</Printer>\n");
+        let mut reg_u = Registry::default();
+        let errs_u = reg_u.load_printers_conf(io::Cursor::new(&non_utf8));
+        assert_eq!(errs_u.len(), 1);
+        assert!(errs_u[0].contains("Non-UTF8"));
+        assert!(reg_u.find("p1").is_some(), "p1 must survive non-UTF8 line");
+        assert!(reg_u.find("p2").is_some(), "p2 must survive non-UTF8 line");
+
+        // BUG-36: Mismatched closing tag and unterminated EOF block both emit errors.
+        let bad_blocks = "<Printer open_only>\nDeviceURI socket://192.0.2.3:9100\n</Class>\n";
+        let mut reg_b = Registry::default();
+        let errs_b = reg_b.load_printers_conf(io::Cursor::new(bad_blocks.as_bytes()));
+        assert_eq!(
+            errs_b.len(),
+            2,
+            "expected mismatch + unterminated: {errs_b:?}"
+        );
+        assert!(reg_b.find("open_only").is_none());
+
+        // BUG-36: Reader I/O error is recorded instead of silently swallowed.
+        let mut reg_io = Registry::default();
+        let errs_io = reg_io.load_printers_conf(io::BufReader::new(ErrReader));
+        assert_eq!(errs_io.len(), 1);
+        assert!(errs_io[0].contains("I/O error"));
+    }
+
+    #[test]
+    fn bug_89_90_117_119_uri_bypass_csv_serialization_ptype_and_non_regular() {
+        // BUG-89: Reject `#` fragment authority bypass, `file:` `?`/`#` traversal, and `%2e%2e`/`%2f`/`%5c`/`%00`.
+        assert_eq!(
+            validate_device_uri("ipp://#evil", false),
+            Err(ValidationError::MissingTarget)
+        );
+        assert_eq!(
+            validate_device_uri("ipp://host/..#frag", false),
+            Err(ValidationError::UriPathTraversal)
+        );
+        assert_eq!(
+            validate_device_uri("file:///tmp/..?x", true),
+            Err(ValidationError::UriPathTraversal)
+        );
+        assert_eq!(
+            validate_device_uri("file:///tmp/..#x", true),
+            Err(ValidationError::UriPathTraversal)
+        );
+        assert_eq!(
+            validate_device_uri("file:///tmp/%2e%2e/etc/shadow", true),
+            Err(ValidationError::UriPathTraversal)
+        );
+        assert_eq!(
+            validate_device_uri("file:///tmp/.%2E/etc/shadow", true),
+            Err(ValidationError::UriPathTraversal)
+        );
+        assert_eq!(
+            validate_device_uri("ipp://host/a%2fb", false),
+            Err(ValidationError::UriPathTraversal)
+        );
+        assert_eq!(
+            validate_device_uri("ipp://host/a%5cb", false),
+            Err(ValidationError::UriPathTraversal)
+        );
+        assert_eq!(
+            validate_device_uri("ipp://host/a%00b", false),
+            Err(ValidationError::UriPathTraversal)
+        );
+
+        // BUG-90: Round-trip commas in marker names, spaces in JobSheets, leading/trailing spaces & newlines.
+        let mut reg = Registry::default();
+        let mut p = Printer::new("supply_test", "socket://192.0.2.10:9100");
+        p.info = Some("  padded info\n".into());
+        p.marker_names = vec!["Black, High Yield".into(), "Cyan\\Extra".into()];
+        p.marker_colors = vec!["#000000".into(), "#00FFFF".into()];
+        p.marker_types = vec!["toner,cartridge".into(), "toner".into()];
+        p.auth_info_required = vec!["username".into(), "negotiate,basic".into()];
+        p.job_sheets = ("start banner".into(), "end banner".into());
+        p.options = vec![
+            ("media".into(), "na_letter".into()),
+            ("bad key".into(), "ignored".into()),
+        ];
+        reg.try_add(p).unwrap();
+        // Rejects invalid printer name containing `>` or whitespace.
+        assert!(reg
+            .try_add(Printer::new("bad>name", "socket://192.0.2.1:9100"))
+            .is_err());
+
+        let saved = reg.save_printers_conf();
+        let mut reg2 = Registry::default();
+        let errs = reg2.load_printers_conf(io::Cursor::new(&saved));
+        assert_eq!(errs, Vec::<String>::new());
+        let p2 = reg2.find("supply_test").unwrap();
+        assert_eq!(p2.info.as_deref(), Some("  padded info\n"));
+        assert_eq!(p2.marker_names, vec!["Black, High Yield", "Cyan\\Extra"]);
+        assert_eq!(p2.marker_types, vec!["toner,cartridge", "toner"]);
+        assert_eq!(p2.auth_info_required, vec!["username", "negotiate,basic"]);
+        assert_eq!(p2.job_sheets, ("start banner".into(), "end banner".into()));
+        assert_eq!(p2.options, vec![("media".into(), "na_letter".into())]);
+
+        // BUG-117: PRINT3D distinct from MFP, case-insensitive validate_dest scheme, preserve printer_id on replace.
+        assert_eq!(ptype::MFP, 0x0400_0000);
+        assert_eq!(ptype::PRINT3D, 0x0800_0000);
+        assert_ne!(ptype::MFP, ptype::PRINT3D);
+        assert!(reg2
+            .validate_dest("IPP://localhost:631/printers/supply_test")
+            .is_some());
+        assert!(reg2
+            .validate_dest("IPPS://localhost:631/printers/supply_test")
+            .is_some());
+        let orig_id = reg2.find("supply_test").unwrap().printer_id;
+        assert!(orig_id > 0);
+        let replacement = Printer::new("supply_test", "socket://192.0.2.11:9100");
+        assert_eq!(replacement.printer_id, 0);
+        reg2.add(replacement);
+        assert_eq!(reg2.find("supply_test").unwrap().printer_id, orig_id);
+
+        // BUG-119: Directory (non-regular) rejected cleanly.
+        let dir = temp_dir("bug-119-dir");
+        let mut reg_d = Registry::default();
+        assert!(reg_d.load_printers_file(&dir).is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 }

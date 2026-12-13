@@ -12,4 +12,5 @@ workspace = true
 backend-common = { path = "../backend-common" }
 cups-config = { path = "../cups-config" }
 ipp-codec = { path = "../ipp-codec" }
+sys = { path = "../sys", package = "yindle-sys" }
 thiserror = "2"

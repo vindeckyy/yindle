@@ -4,7 +4,7 @@
 //! Matches `cups/backchannel.h` and `cups/sidechannel.h`.
 
 use std::io::{self, PipeReader, PipeWriter, Read, Write};
-use std::os::fd::{AsRawFd, RawFd};
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixDatagram;
 use std::time::Duration;
 
@@ -266,6 +266,18 @@ impl SideChannelEnd {
     #[must_use]
     pub fn raw_fd(&self) -> RawFd {
         self.sock.as_raw_fd()
+    }
+
+    /// Duplicate this socketpair endpoint into an independent [`OwnedFd`]
+    /// (with `FD_CLOEXEC`) suitable for wiring into a child process (`BUG-14`).
+    pub fn try_clone_fd(&self) -> io::Result<OwnedFd> {
+        Ok(self.sock.try_clone()?.into())
+    }
+
+    /// Consume this endpoint and return its underlying [`OwnedFd`].
+    #[must_use]
+    pub fn into_owned_fd(self) -> OwnedFd {
+        self.sock.into()
     }
 
     /// Send one encoded [`SideChannelMessage`] datagram to the peer endpoint.

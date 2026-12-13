@@ -3,8 +3,7 @@
 
 use std::io;
 use std::os::unix::process::ExitStatusExt;
-use std::path::Path;
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Child, ExitStatus};
 use std::time::{Duration, Instant};
 
 /// Classification of a CUPS backend exit status (`cups/backend.h` `CUPS_BACKEND_*`).
@@ -167,10 +166,10 @@ pub enum KillSignal {
 
 impl KillSignal {
     #[must_use]
-    const fn flag(self) -> &'static str {
+    const fn as_raw(self) -> i32 {
         match self {
-            Self::Term => "-TERM",
-            Self::Kill => "-KILL",
+            Self::Term => sys::SIGTERM,
+            Self::Kill => sys::SIGKILL,
         }
     }
 }
@@ -183,38 +182,9 @@ pub trait SignalSender {
     fn signal_pid(&mut self, pid: u32, sig: KillSignal) -> io::Result<()>;
 }
 
-/// Safe OS signal sender invoking `/bin/kill` (or `/usr/bin/kill`) with a clean
-/// environment, avoiding `unsafe` `libc::killpg` while still signaling the full
-/// job process group.
+/// Safe OS signal sender delegating directly to `yindle_sys::{kill_pid, kill_process_group}`
+/// (`kill(2)` / `killpg(2)`) without forking `/bin/kill` (`BUG-91`).
 pub struct OsSignalSender;
-
-fn find_kill_binary() -> &'static Path {
-    for p in ["/bin/kill", "/usr/bin/kill"] {
-        let path = Path::new(p);
-        if path.is_file() {
-            return path;
-        }
-    }
-    Path::new("kill")
-}
-
-fn invoke_kill(target: &str, sig: KillSignal) -> io::Result<()> {
-    let status = Command::new(find_kill_binary())
-        .env_clear()
-        .args([sig.flag(), "--", target])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(io::Error::other(format!(
-            "kill {} {target} exited with {status}",
-            sig.flag()
-        )))
-    }
-}
 
 /// Send `sig` to process group `pgid` (`pgid` must be `> 1`).
 pub fn kill_process_group(pgid: i32, sig: KillSignal) -> io::Result<()> {
@@ -224,7 +194,13 @@ pub fn kill_process_group(pgid: i32, sig: KillSignal) -> io::Result<()> {
             format!("refusing to signal unsafe process group {pgid}"),
         ));
     }
-    invoke_kill(&format!("-{pgid}"), sig)
+    let pgid_u32 = u32::try_from(pgid).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("refusing to signal unsafe process group {pgid}"),
+        )
+    })?;
+    sys::kill_process_group(pgid_u32, sig.as_raw())
 }
 
 /// Send `sig` to a single process `pid` (`pid` must be `> 1`).
@@ -235,7 +211,7 @@ pub fn kill_pid(pid: u32, sig: KillSignal) -> io::Result<()> {
             format!("refusing to signal unsafe pid {pid}"),
         ));
     }
-    invoke_kill(&pid.to_string(), sig)
+    sys::kill_pid(pid, sig.as_raw())
 }
 
 impl SignalSender for OsSignalSender {
@@ -251,6 +227,12 @@ impl SignalSender for OsSignalSender {
 /// Gracefully terminate `filters` and `backend` using `SIGTERM`, wait up to
 /// `kill_delay` (CUPS `JobKillDelay`), then escalate to `SIGKILL` (plus
 /// `Child::kill` fallback) and reap every child process.
+///
+/// Safety guarantees (`BUG-16`, `BUG-91`):
+/// - Polls all children first so already-exited/reaped PIDs are never signaled.
+/// - Falls back to per-PID `SIGTERM` if process-group signaling fails.
+/// - Uses `Instant::checked_add` so `Duration::MAX` never panics.
+/// - Always reaps every child before propagating any `wait()` error.
 pub fn kill_children_gracefully<S: SignalSender>(
     pgid: Option<i32>,
     filters: &mut [Child],
@@ -261,61 +243,95 @@ pub fn kill_children_gracefully<S: SignalSender>(
     let mut filter_statuses: Vec<Option<ExitStatus>> = vec![None; filters.len()];
     let mut backend_status: Option<ExitStatus> = None;
 
-    // 1. Send SIGTERM to the whole process group (or individual PIDs).
-    if let Some(g) = pgid {
-        let _ = sender.signal_group(g, KillSignal::Term);
-    } else {
-        for f in filters.iter() {
-            let _ = sender.signal_pid(f.id(), KillSignal::Term);
-        }
-        let _ = sender.signal_pid(backend.id(), KillSignal::Term);
-    }
+    // 0. Check for already-exited/reaped children before sending any signal
+    // so recycled PIDs/PGIDs cannot be signaled.
+    poll_children(filters, &mut filter_statuses, backend, &mut backend_status);
+    let any_alive = backend_status.is_none() || filter_statuses.iter().any(Option::is_none);
 
-    // 2. Poll until all children exit or `kill_delay` expires.
-    let deadline = Instant::now() + kill_delay;
-    loop {
-        poll_children(filters, &mut filter_statuses, backend, &mut backend_status);
-        if backend_status.is_some() && filter_statuses.iter().all(Option::is_some) {
-            break;
-        }
-        if Instant::now() >= deadline {
-            break;
-        }
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        std::thread::sleep(remaining.min(Duration::from_millis(10)));
-    }
-
-    // 3. Escalate to SIGKILL for any surviving children / grandchildren.
-    if backend_status.is_none() || filter_statuses.iter().any(Option::is_none) {
-        if let Some(g) = pgid {
-            let _ = sender.signal_group(g, KillSignal::Kill);
-        }
-        for (i, f) in filters.iter_mut().enumerate() {
-            if filter_statuses[i].is_none() {
-                let _ = f.kill();
+    if any_alive {
+        // 1. Send SIGTERM to the whole process group, falling back to per-PID
+        // SIGTERM if group signaling is disabled or fails (BUG-91).
+        let group_signaled = pgid.is_some_and(|g| sender.signal_group(g, KillSignal::Term).is_ok());
+        if !group_signaled {
+            for (i, f) in filters.iter().enumerate() {
+                if filter_statuses[i].is_none() {
+                    let _ = sender.signal_pid(f.id(), KillSignal::Term);
+                }
+            }
+            if backend_status.is_none() {
+                let _ = sender.signal_pid(backend.id(), KillSignal::Term);
             }
         }
-        if backend_status.is_none() {
-            let _ = backend.kill();
+
+        // 2. Poll until all children exit or `kill_delay` expires (checked_add avoids panic).
+        let deadline = Instant::now().checked_add(kill_delay);
+        loop {
+            poll_children(filters, &mut filter_statuses, backend, &mut backend_status);
+            if backend_status.is_some() && filter_statuses.iter().all(Option::is_some) {
+                break;
+            }
+            if let Some(dl) = deadline {
+                let now = Instant::now();
+                if now >= dl {
+                    break;
+                }
+                let remaining = dl.saturating_duration_since(now);
+                std::thread::sleep(remaining.min(Duration::from_millis(10)));
+            } else {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        // 3. Escalate to SIGKILL for any surviving children / grandchildren.
+        if backend_status.is_none() || filter_statuses.iter().any(Option::is_none) {
+            if let Some(g) = pgid {
+                let _ = sender.signal_group(g, KillSignal::Kill);
+            }
+            for (i, f) in filters.iter_mut().enumerate() {
+                if filter_statuses[i].is_none() {
+                    let _ = f.kill();
+                }
+            }
+            if backend_status.is_none() {
+                let _ = backend.kill();
+            }
         }
     }
 
-    // 4. Reap every child so no zombies remain.
+    // 4. Reap every child so no zombies remain even if one `wait()` errors (BUG-16).
+    let mut first_err: Option<io::Error> = None;
     let mut filter_exits = Vec::with_capacity(filters.len());
     for (i, f) in filters.iter_mut().enumerate() {
-        let status = match filter_statuses[i] {
-            Some(s) => s,
-            None => f.wait()?,
-        };
-        filter_exits.push(FilterExit::from_status(i, f.id(), status));
+        match filter_statuses[i] {
+            Some(s) => filter_exits.push(FilterExit::from_status(i, f.id(), s)),
+            None => match f.wait() {
+                Ok(s) => filter_exits.push(FilterExit::from_status(i, f.id(), s)),
+                Err(e) => {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+            },
+        }
     }
     let bstatus = match backend_status {
-        Some(s) => s,
-        None => backend.wait()?,
+        Some(s) => Some(s),
+        None => match backend.wait() {
+            Ok(s) => Some(s),
+            Err(e) => {
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+                None
+            }
+        },
     };
+    if let Some(err) = first_err {
+        return Err(err);
+    }
 
     Ok(PipelineExit {
-        backend: BackendExit::from_exit_status(bstatus),
+        backend: bstatus.map_or(BackendExit::Failed, BackendExit::from_exit_status),
         filters: filter_exits,
     })
 }

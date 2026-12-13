@@ -12,17 +12,21 @@ use cups_config::{Config, CupsFilesConfig, CupsdConfig, Sandboxing};
 use mime_db::Conv;
 use pipeline::{
     apply_current_process_sandbox, apply_sandbox_with_ops, backend_for_uri, build_cups_exec_args,
-    build_landlock_rules, current_euid_egid, format_job_options, is_allowed_backend_device_path,
-    is_clean_abs_rule_path, is_network_backend_scheme, kill_pid, kill_process_group,
-    parse_kv_pairs, parse_page_event, parse_ppd_filters, parse_proc_status_ids,
-    parse_state_changes, parse_status_line, resolve_backend_device_paths,
-    resolve_trusted_executable, sandbox_profile_name, sandbox_profile_name_for_stage,
+    build_landlock_rules, current_euid_egid, format_job_options,
+    has_custom_cups_exec_profile_overrides, is_allowed_backend_device_path, is_clean_abs_rule_path,
+    is_network_backend_scheme, is_prohibited_pipeline_env, is_valid_env_name, kill_pid,
+    kill_process_group, open_trusted_executable, parse_kv_pairs, parse_page_event,
+    parse_ppd_filters, parse_proc_status_ids, parse_state_changes, parse_status_line,
+    render_cups_exec_profile, resolve_backend_device_paths, resolve_trusted_executable,
+    resolve_trusted_executable_with_upg, sandbox_profile_name, sandbox_profile_name_for_stage,
     sanitize_env_value, sanitize_extra_env, try_backend_for_uri, validate_program_name,
-    validate_stage_privilege_drop, validate_uri_scheme, verify_executable_metadata, BackChannel,
-    BackendExit, FilterExit, JobDocument, JobSpec, KillSignal, LandlockContext, LogSeverity,
-    OsSandboxOps, OsSignalSender, PageEvent, PipelineExit, PpdFilter, SandboxConfig, SandboxOps,
-    SecurityPolicy, SideChannel, SideChannelCommand, SideChannelMessage, SideChannelStatus,
-    SignalSender, SpawnOptions, StatBuf, StateChange, StatusEvent, CUPS_BC_FD, CUPS_SC_FD,
+    validate_stage_privilege_drop, validate_uri_scheme, verify_directory_chain,
+    verify_executable_metadata, verify_executable_metadata_with_upg, BackChannel, BackendExit,
+    FilterExit, JobDocument, JobSpec, KillSignal, LandlockContext, LogSeverity, OsSandboxOps,
+    OsSignalSender, PageEvent, PipelineExit, PpdFilter, SandboxConfig, SandboxOps, SecurityPolicy,
+    SideChannel, SideChannelCommand, SideChannelMessage, SideChannelStatus, SignalSender,
+    SpawnOptions, StatBuf, StateChange, StatusEvent, CUPS_BC_FD, CUPS_SC_FD,
+    DEFAULT_STATUS_CHANNEL_CAPACITY,
 };
 use sys::{LandlockRule, LandlockStatus, NetworkPolicy, Rlimits, SeccompStatus};
 
@@ -37,6 +41,7 @@ impl TestDir {
             std::env::temp_dir().join(format!("pw-pipe-{prefix}-{}-{id}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("create test dir");
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).expect("chmod dir");
         Self(dir)
     }
 
@@ -53,10 +58,26 @@ impl Drop for TestDir {
 
 fn write_script(dir: &Path, name: &str, body: &str) -> PathBuf {
     fs::create_dir_all(dir).expect("mkdir");
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).expect("chmod dir");
     let path = dir.join(name);
     fs::write(&path, body).expect("write script");
     fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod 755");
     path
+}
+
+/// Install a pass-through mock `daemon/cups-exec` inside `root` for non-root
+/// `Sandboxing::Strict` integration tests (validating CRYPTO-13 auto-discovery).
+fn install_mock_cups_exec(root: &Path) -> PathBuf {
+    write_script(
+        &root.join("daemon"),
+        "cups-exec",
+        r#"#!/bin/sh
+set -eu
+prog="$5"
+shift 6
+exec "$prog" "$@"
+"#,
+    )
 }
 
 fn base_spec(root: &Path, data_file: PathBuf, backend: &str, uri: &str) -> JobSpec {
@@ -82,6 +103,7 @@ fn base_spec(root: &Path, data_file: PathBuf, backend: &str, uri: &str) -> JobSp
 #[allow(clippy::too_many_lines)]
 fn multi_filter_pipeline_fixes_argv6_strips_device_uri_and_parses_statbuf() {
     let td = TestDir::new("multifilter");
+    install_mock_cups_exec(td.path());
     let filter_dir = td.path().join("filter");
     let backend_dir = td.path().join("backend");
     let spool = td.path().join("d00042-001");
@@ -218,10 +240,12 @@ printf '%s:backend' "$(cat)" > "{}"
     let mut pipe = spec.spawn_with_options(&chain, &opts).expect("spawn");
     assert!(pipe.pgid().is_some());
     assert_eq!(pipe.pids().len(), 4);
-    assert!(pipe.backchannel().is_some());
-    assert!(pipe.sidechannel().is_some());
-    assert!(pipe.take_backchannel().is_some());
-    assert!(pipe.take_sidechannel().is_some());
+    // BUG-14: Parent ends of backchannel/sidechannel are closed immediately after
+    // wiring into child fd 3/4 so zero FDs leak in the parent.
+    assert!(pipe.backchannel().is_none());
+    assert!(pipe.sidechannel().is_none());
+    assert!(pipe.take_backchannel().is_none());
+    assert!(pipe.take_sidechannel().is_none());
 
     let mut b_out = String::new();
     pipe.take_backend_stdout()
@@ -275,6 +299,7 @@ printf '%s:backend' "$(cat)" > "{}"
 #[test]
 fn empty_chain_passes_data_file_to_backend_and_drain_status_works() {
     let td = TestDir::new("empty-chain");
+    install_mock_cups_exec(td.path());
     let backend_dir = td.path().join("backend");
     let spool = td.path().join("d00001-001");
     let out_file = td.path().join("direct.txt");
@@ -425,6 +450,7 @@ cat > "{}"
 #[test]
 fn spawn_filters_only_and_multi_document_helper() {
     let td = TestDir::new("filters-only");
+    install_mock_cups_exec(td.path());
     let filter_dir = td.path().join("filter");
     let doc1 = td.path().join("doc1");
     fs::write(&doc1, b"hello").expect("write doc");
@@ -514,6 +540,7 @@ impl SignalSender for RecordingSender {
 #[test]
 fn kill_job_graceful_sigterm_and_sigkill_escalation() {
     let td = TestDir::new("killjob");
+    install_mock_cups_exec(td.path());
     let filter_dir = td.path().join("filter");
     let backend_dir = td.path().join("backend");
     let spool = td.path().join("spool");
@@ -1147,7 +1174,8 @@ fn sandbox_rules_ops_exit_codes_and_ppd_options() {
     assert!(!bad_rules
         .iter()
         .any(|r| r.path == Path::new("/var/./secret")));
-    assert!(bad_rules.iter().any(|r| r.path == Path::new("/tmp")));
+    // BUG-118: Unclean explicit `temp_dir` MUST NOT fall back to `/tmp`!
+    assert!(!bad_rules.iter().any(|r| r.path == Path::new("/tmp")));
 
     // SBX-02: resolve_backend_device_paths & is_allowed_backend_device_path
     assert!(is_allowed_backend_device_path(Path::new("/dev/ttyS0")));
@@ -1176,7 +1204,23 @@ fn sandbox_rules_ops_exit_codes_and_ppd_options() {
         resolve_backend_device_paths("ipp://printer.local/ipp/print"),
         Vec::<PathBuf>::new()
     );
+    // BUG-118: allow_device_write == false MUST NOT grant /dev rules even when device_uri is set.
+    let usb_denied_ctx = LandlockContext {
+        allow_device_write: false,
+        device_uri: Some("usb://HP/LaserJet".into()),
+        device_paths: vec![PathBuf::from("/dev/lp0")],
+        ..LandlockContext::default()
+    };
+    let usb_denied_rules = build_landlock_rules(Sandboxing::Strict, true, &usb_denied_ctx);
+    assert!(!usb_denied_rules
+        .iter()
+        .any(|r| r.path == Path::new("/dev/usb")));
+    assert!(!usb_denied_rules
+        .iter()
+        .any(|r| r.path == Path::new("/dev/lp0")));
+
     let usb_ctx = LandlockContext {
+        allow_device_write: true,
         device_uri: Some("usb://HP/LaserJet".into()),
         ..LandlockContext::default()
     };
@@ -1652,6 +1696,7 @@ fn sandbox_rules_ops_exit_codes_and_ppd_options() {
 #[test]
 fn verbose_backend_stdout_never_deadlocks_default_or_uncaptured_wait() {
     let td = TestDir::new("stdout-deadlock");
+    install_mock_cups_exec(td.path());
     let backend_dir = td.path().join("backend");
     let spool = td.path().join("spool");
     fs::write(&spool, b"hi").expect("write");
@@ -1679,4 +1724,650 @@ fn verbose_backend_stdout_never_deadlocks_default_or_uncaptured_wait() {
     };
     let pipe2 = spec.spawn_with_options(&[], &opts).expect("spawn captured");
     let _exit2 = pipe2.wait_all().expect("wait captured without draining");
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn crypto_01_12_env_sanitization_and_euid() {
+    // CRYPTO-01: current_euid_egid delegates to yindle-sys (never u32::MAX fallback).
+    let (u, g) = current_euid_egid();
+    assert_eq!((u, g), sys::current_euid_egid());
+    assert_ne!(u, u32::MAX);
+    assert_ne!(g, u32::MAX);
+
+    // CRYPTO-12: CR/LF + NUL stripped from env values.
+    assert_eq!(sanitize_env_value("hello\r\nworld\n\r\0!"), "helloworld!");
+
+    // CRYPTO-12: strict POSIX env key validation.
+    assert!(is_valid_env_name("SAFE_VAR_1"));
+    assert!(is_valid_env_name("_UNDERSCORE"));
+    for bad_key in [
+        "",
+        "1DIGIT",
+        "HAS SPACE",
+        "HAS=EQ",
+        "HAS\0NUL",
+        "HAS\nNL",
+        "BASH_FUNC_foo%%",
+        "BAD-DASH",
+    ] {
+        assert!(
+            !is_valid_env_name(bad_key),
+            "expected invalid key {bad_key:?}"
+        );
+    }
+
+    // CRYPTO-12: comprehensive prohibited env denylist.
+    for bad in [
+        "DYLD_INSERT_LIBRARIES",
+        "DYLD_LIBRARY_PATH",
+        "DYLD_FRAMEWORK_PATH",
+        "DYLD_FORCE_FLAT_NAMESPACE",
+        "LD_PRELOAD",
+        "BASH_FUNC_myfn",
+        "GLIBC_TUNABLES",
+        "MALLOC_TRACE",
+        "GETCONF_DIR",
+        "HOSTALIASES",
+        "LOCPATH",
+        "NLSPATH",
+        "RES_OPTIONS",
+        "RESOLV_HOST_CONF",
+        "OPENSSL_CONF",
+        "OPENSSL_ENGINES",
+        "OPENSSL_MODULES",
+        "GS_OPTIONS",
+        "GS_LIB",
+        "PERL5OPT",
+        "PERLLIB",
+        "PYTHONSTARTUP",
+        "PYTHONHOME",
+        "PYTHONUSERBASE",
+        "RUBYOPT",
+        "SHELLOPTS",
+        "PS4",
+        "CDPATH",
+        "ZDOTDIR",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "CUPS_CA_BUNDLE",
+        "CUPS_IPP_ALLOW_CLEARTEXT_AUTH",
+        "YINDLE_MTLS_CA",
+        "YINDLE_MTLS_REQUIRE",
+        "PRESSWORK_MTLS_CA",
+        "PRESSWORK_MTLS_REQUIRE",
+        "YINDLE_REQUIRE_LANDLOCK",
+        "FPATH",
+        "PROMPT_COMMAND",
+        "CURL_HOME",
+    ] {
+        assert!(
+            is_prohibited_pipeline_env(bad),
+            "expected {bad} to be prohibited"
+        );
+        assert!(
+            is_prohibited_pipeline_env(&bad.to_ascii_lowercase()),
+            "expected lowercase {bad} to be prohibited"
+        );
+    }
+
+    let mut raw = HashMap::new();
+    raw.insert("DYLD_INSERT_LIBRARIES".into(), "/evil.dylib".into());
+    raw.insert("GLIBC_TUNABLES".into(), "glibc.malloc.check=1".into());
+    raw.insert("OPENSSL_CONF".into(), "/tmp/evil.cnf".into());
+    raw.insert("GS_OPTIONS".into(), "-dNOSAFER".into());
+    raw.insert("YINDLE_MTLS_CA".into(), "/tmp/ca.pem".into());
+    raw.insert("BAD KEY".into(), "1".into());
+    raw.insert("OK_VAR".into(), "line1\r\nline2".into());
+    let clean = sanitize_extra_env(&raw);
+    assert_eq!(clean.len(), 1);
+    assert_eq!(clean.get("OK_VAR").map(String::as_str), Some("line1line2"));
+
+    // build_stage_env strips CR/LF from PRINTER_INFO, PRINTER_LOCATION, CUPS_DOCUMENT_NAME, USER.
+    let td = TestDir::new("env-crlf");
+    let mut spec = base_spec(td.path(), td.path().join("d"), "ipp", "ipp://h/p");
+    spec.username = "alice\r\nbob".into();
+    let opts = SpawnOptions {
+        printer_info: Some("Info\r\nInjected".into()),
+        printer_location: Some("Floor\n2".into()),
+        document_name: Some("doc\rname\n.pdf".into()),
+        ..SpawnOptions::default()
+    };
+    let env = spec.build_stage_env("text/plain", "application/pdf", false, &opts);
+    assert_eq!(env.get("USER").map(String::as_str), Some("alicebob"));
+    assert_eq!(
+        env.get("PRINTER_INFO").map(String::as_str),
+        Some("InfoInjected")
+    );
+    assert_eq!(
+        env.get("PRINTER_LOCATION").map(String::as_str),
+        Some("Floor2")
+    );
+    assert_eq!(
+        env.get("CUPS_DOCUMENT_NAME").map(String::as_str),
+        Some("docname.pdf")
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn crypto_13_14_35_36_sandboxing_upg_dir_chain_and_backend_match() {
+    let td = TestDir::new("crypto-13-14-35-36");
+    let filter_dir = td.path().join("filter");
+    let backend_dir = td.path().join("backend");
+    let spool = td.path().join("d00001-001");
+    fs::write(&spool, b"abc").expect("write spool");
+
+    write_script(&filter_dir, "f1", "#!/bin/sh\ncat \"$6\"\n");
+    write_script(&backend_dir, "file", "#!/bin/sh\ncat >/dev/null\n");
+    write_script(&backend_dir, "ipp", "#!/bin/sh\ncat >/dev/null\n");
+
+    let chain = vec![Conv {
+        src: "text/plain".into(),
+        dst: "application/vnd.cups-raw".into(),
+        cost: 10,
+        program: "f1".into(),
+    }];
+
+    // CRYPTO-36: Mismatched `backend` vs `device_uri` scheme rejected with InvalidInput.
+    let mismatch_spec = base_spec(td.path(), spool.clone(), "file", "ipp://printer.local/ipp");
+    let mut off_opts = SpawnOptions::default();
+    off_opts.sandbox.mode = Sandboxing::Off;
+    let err = mismatch_spec
+        .spawn_with_options(&chain, &off_opts)
+        .err()
+        .expect("mismatch must fail");
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+    // CRYPTO-13 (part 1): Non-root `Sandboxing::Strict` MUST fail closed when cups-exec is missing.
+    let spec = base_spec(td.path(), spool.clone(), "file", "file:///dev/null");
+    let strict_err = spec
+        .spawn_with_options(&chain, &SpawnOptions::default())
+        .err()
+        .expect("strict without cups-exec must fail");
+    assert_eq!(strict_err.kind(), io::ErrorKind::PermissionDenied);
+
+    // CRYPTO-13 (part 1b + part 2): Auto-discovers daemon/cups-exec for non-root,
+    // propagates YINDLE_REQUIRE_LANDLOCK=1 and custom SandboxConfig overrides via profile file.
+    let log_file = td.path().join("exec.log");
+    write_script(
+        &td.path().join("daemon"),
+        "cups-exec",
+        &format!(
+            r#"#!/bin/sh
+set -eu
+profile="$1"; uid="$2"; gid="$3"; nice="$4"; prog="$5"; argv0="$6"
+shift 6
+printf 'profile=%s req_ll=%s\n' "$profile" "${{YINDLE_REQUIRE_LANDLOCK:-0}}" >> "{0}"
+if [ -f "$profile" ]; then
+    cat "$profile" >> "{0}"
+fi
+exec "$prog" "$@"
+"#,
+            log_file.display()
+        ),
+    );
+
+    let mut custom_opts = SpawnOptions::default();
+    custom_opts.sandbox.mode = Sandboxing::Strict;
+    custom_opts.sandbox.require_landlock = true;
+    custom_opts.sandbox.umask = 0o027;
+    custom_opts
+        .sandbox
+        .extra_read_paths
+        .push(PathBuf::from("/opt/custom-ro"));
+    custom_opts
+        .sandbox
+        .extra_write_paths
+        .push(PathBuf::from("/var/tmp/custom-rw"));
+    custom_opts.temp_dir = Some(td.path().to_path_buf());
+    assert!(has_custom_cups_exec_profile_overrides(&custom_opts.sandbox));
+
+    let rendered = render_cups_exec_profile(Sandboxing::Strict, false, false, &custom_opts.sandbox)
+        .expect("render profile");
+    assert!(rendered.contains("mode=strict\n"));
+    assert!(rendered.contains("require-landlock=true\n"));
+    assert!(rendered.contains("umask=0o027\n"));
+    assert!(rendered.contains("allow-read=/opt/custom-ro\n"));
+    assert!(rendered.contains("allow-write=/var/tmp/custom-rw\n"));
+
+    let pipe = spec
+        .spawn_with_options(&chain, &custom_opts)
+        .expect("spawn with auto-discovered cups-exec");
+    let exit = pipe.wait_all().expect("wait");
+    assert!(exit.is_ok());
+
+    let logged = fs::read_to_string(&log_file).expect("read exec log");
+    assert!(logged.contains("req_ll=1"), "logged={logged}");
+    assert!(logged.contains("umask=0o027"), "logged={logged}");
+    assert!(
+        logged.contains("allow-read=/opt/custom-ro"),
+        "logged={logged}"
+    );
+    assert!(
+        logged.contains("allow-write=/var/tmp/custom-rw"),
+        "logged={logged}"
+    );
+    // Verify temp profile files were cleaned up after wait_all/drop.
+    let leftover_profiles: Vec<_> = fs::read_dir(td.path())
+        .expect("read_dir")
+        .filter_map(Result::ok)
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with("yindle-profile-")
+        })
+        .collect();
+    assert!(
+        leftover_profiles.is_empty(),
+        "temp profiles leaked: {leftover_profiles:?}"
+    );
+
+    // CRYPTO-13 (part 3): apply_sandbox_with_ops as root with uid=None on a filter fails closed.
+    let mut root_ops = MockOps {
+        ids: (0, 0),
+        nice_err: None,
+        fail_drop: false,
+        dropped: None,
+        nnp: false,
+        ll_status: LandlockStatus::Enforced { abi: 5 },
+        ll_rules: 0,
+        ll_net: None,
+        seccomp_called: false,
+    };
+    let root_no_uid = SandboxConfig {
+        mode: Sandboxing::Strict,
+        uid: None,
+        gid: None,
+        ..SandboxConfig::default()
+    };
+    let err = apply_sandbox_with_ops(
+        &root_no_uid,
+        false,
+        &LandlockContext::default(),
+        &mut root_ops,
+    )
+    .expect_err("root filter with uid=None must fail closed");
+    assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+
+    // CRYPTO-14 (part 1): backend_sandbox_mode=Some(Off) keeps filters Strict while backend is Off.
+    let _ = fs::remove_file(&log_file);
+    let mut split_opts = SpawnOptions::default();
+    split_opts.sandbox.mode = Sandboxing::Strict;
+    split_opts.backend_sandbox_mode = Some(Sandboxing::Off);
+    let split_pipe = spec
+        .spawn_with_options(&chain, &split_opts)
+        .expect("spawn split mode");
+    assert!(split_pipe.wait_all().expect("wait split").is_ok());
+    let split_log = fs::read_to_string(&log_file).expect("read split log");
+    // Filter ran under cups-exec `profile=strict`, backend bypassed cups-exec (`Sandboxing::Off`).
+    assert!(
+        split_log.contains("profile=strict "),
+        "split_log={split_log}"
+    );
+    assert!(
+        !split_log.contains("strict-backend"),
+        "split_log={split_log}"
+    );
+
+    // CRYPTO-14 (part 2): per-file UPG 0775 allowance permits owned (uid, gid) 0775
+    // while rejecting world-writable (0777) and foreign-group-writable binaries.
+    let (cur_user, cur_group) = current_euid_egid();
+    let nonroot = SecurityPolicy::for_euid(cur_user.max(1000));
+    let strict_pol = SecurityPolicy::strict();
+    assert!(verify_executable_metadata_with_upg(
+        Path::new("/x"),
+        true,
+        0o775,
+        1000,
+        1000,
+        &SecurityPolicy::for_euid(1000),
+        Some((1000, 1000))
+    )
+    .is_ok());
+    // Foreign group rejected even with UPG allowance!
+    assert!(verify_executable_metadata_with_upg(
+        Path::new("/x"),
+        true,
+        0o775,
+        1000,
+        2000,
+        &SecurityPolicy::for_euid(1000),
+        Some((1000, 1000))
+    )
+    .is_err());
+    // World-writable rejected even with UPG allowance!
+    assert!(verify_executable_metadata_with_upg(
+        Path::new("/x"),
+        true,
+        0o777,
+        1000,
+        1000,
+        &SecurityPolicy::for_euid(1000),
+        Some((1000, 1000))
+    )
+    .is_err());
+    // Strict policy NEVER honors UPG allowance!
+    assert!(verify_executable_metadata_with_upg(
+        Path::new("/x"),
+        true,
+        0o775,
+        0,
+        0,
+        &strict_pol,
+        Some((0, 0))
+    )
+    .is_err());
+
+    let upg_bin = write_script(&filter_dir, "upg_f", "#!/bin/sh\nexit 0\n");
+    fs::set_permissions(&upg_bin, fs::Permissions::from_mode(0o775)).expect("chmod 775");
+    assert!(resolve_trusted_executable(
+        &filter_dir,
+        "upg_f",
+        &SecurityPolicy::for_current_process()
+    )
+    .is_err());
+    if cur_user != 0 {
+        assert!(resolve_trusted_executable_with_upg(
+            &filter_dir,
+            "upg_f",
+            &SecurityPolicy::for_current_process(),
+            Some((cur_user, cur_group))
+        )
+        .is_ok());
+    }
+    let _ = nonroot;
+
+    // CRYPTO-35: group/world-writable trusted_dir or ancestor rejected; open_trusted_executable pins fd.
+    let bad_dir = td.path().join("writable_parent").join("filter");
+    write_script(&bad_dir, "bin", "#!/bin/sh\nexit 0\n");
+    fs::set_permissions(&bad_dir, fs::Permissions::from_mode(0o777)).expect("chmod 777 dir");
+    assert!(
+        resolve_trusted_executable(&bad_dir, "bin", &SecurityPolicy::for_current_process())
+            .is_err()
+    );
+    assert!(
+        verify_directory_chain(&bad_dir, &SecurityPolicy::for_current_process(), None).is_err()
+    );
+    fs::set_permissions(&bad_dir, fs::Permissions::from_mode(0o755)).expect("restore 755");
+    fs::set_permissions(
+        td.path().join("writable_parent"),
+        fs::Permissions::from_mode(0o777),
+    )
+    .expect("chmod 777 ancestor");
+    assert!(
+        resolve_trusted_executable(&bad_dir, "bin", &SecurityPolicy::for_current_process())
+            .is_err()
+    );
+    fs::set_permissions(
+        td.path().join("writable_parent"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .expect("restore ancestor");
+    let pinned = open_trusted_executable(&bad_dir, "bin", &SecurityPolicy::for_current_process())
+        .expect("open pinned exec");
+    assert!(pinned.is_file());
+}
+
+#[test]
+fn bug_14_backchannel_fd3_and_sidechannel_fd4_wired_into_children() {
+    let td = TestDir::new("bug14-fds");
+    install_mock_cups_exec(td.path());
+    let filter_dir = td.path().join("filter");
+    let backend_dir = td.path().join("backend");
+    let spool = td.path().join("spool");
+    let bc_capture = td.path().join("bc_captured.txt");
+    let sc_capture = td.path().join("sc_captured.txt");
+    fs::write(&spool, b"HELLO").expect("write spool");
+
+    // Filter writes data to stdout, reads backchannel from fd 3 (receiving EOF when backend closes it),
+    // and checks fd 4 is open.
+    write_script(
+        &filter_dir,
+        "f_bc",
+        &format!(
+            r#"#!/bin/sh
+set -eu
+cat "$6"
+# Read from backchannel fd 3
+bc_msg=$(cat <&3)
+printf '%s' "$bc_msg" > "{}"
+# Verify sidechannel fd 4 is open (valid fd)
+if [ -e /dev/fd/4 ] || [ -e /proc/self/fd/4 ]; then
+    printf 'sc-open' > "{}"
+fi
+"#,
+            bc_capture.display(),
+            sc_capture.display()
+        ),
+    );
+
+    // Backend writes backchannel message on fd 3, closes fd 3 (so filter sees EOF),
+    // and then drains stdin from filter.
+    write_script(
+        &backend_dir,
+        "file",
+        "#!/bin/sh\nset -eu\nprintf 'BACKEND-STATUS-OK' >&3\nexec 3>&-\ncat >/dev/null\n",
+    );
+
+    let spec = base_spec(td.path(), spool, "file", "file:///dev/null");
+    let chain = vec![Conv {
+        src: "text/plain".into(),
+        dst: "application/vnd.cups-raw".into(),
+        cost: 10,
+        program: "f_bc".into(),
+    }];
+    let opts = SpawnOptions {
+        enable_backchannel: true,
+        enable_sidechannel: true,
+        ..SpawnOptions::default()
+    };
+    let pipe = spec.spawn_with_options(&chain, &opts).expect("spawn");
+    let exit = pipe.wait_all().expect("wait");
+    assert!(exit.is_ok(), "exit={exit:?}");
+    assert_eq!(
+        fs::read_to_string(&bc_capture).expect("read bc"),
+        "BACKEND-STATUS-OK"
+    );
+    assert_eq!(fs::read_to_string(&sc_capture).expect("read sc"), "sc-open");
+}
+
+struct FailingGroupSender {
+    group_calls: usize,
+    pid_calls: Vec<(u32, KillSignal)>,
+}
+
+impl SignalSender for FailingGroupSender {
+    fn signal_group(&mut self, _pgid: i32, _sig: KillSignal) -> io::Result<()> {
+        self.group_calls += 1;
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "group failed",
+        ))
+    }
+    fn signal_pid(&mut self, pid: u32, sig: KillSignal) -> io::Result<()> {
+        self.pid_calls.push((pid, sig));
+        kill_pid(pid, sig)
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn bug_15_16_17_91_118_bounded_status_deadlock_eintr_kill_and_ppd() {
+    // BUG-17: StatBuf::read_all retries EINTR without aborting.
+    struct EintrReader<'a> {
+        chunks: &'a [Result<&'a [u8], io::ErrorKind>],
+        pos: usize,
+    }
+    impl io::Read for EintrReader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.pos >= self.chunks.len() {
+                return Ok(0);
+            }
+            let item = self.chunks[self.pos];
+            self.pos += 1;
+            match item {
+                Ok(data) => {
+                    let n = data.len().min(buf.len());
+                    buf[..n].copy_from_slice(&data[..n]);
+                    Ok(n)
+                }
+                Err(kind) => Err(io::Error::new(kind, "simulated eintr")),
+            }
+        }
+    }
+    let chunks = [
+        Err(io::ErrorKind::Interrupted),
+        Ok(b"INFO: first\n".as_slice()),
+        Err(io::ErrorKind::Interrupted),
+        Ok(b"STATE: +media-low\n".as_slice()),
+        Err(io::ErrorKind::Interrupted),
+    ];
+    let mut parsed_events = Vec::new();
+    let count = StatBuf::default()
+        .read_all(
+            EintrReader {
+                chunks: &chunks,
+                pos: 0,
+            },
+            |ev, _| {
+                parsed_events.push(ev);
+            },
+        )
+        .expect("read_all must retry EINTR");
+    assert_eq!(count, 2);
+    assert_eq!(
+        parsed_events[1],
+        StatusEvent::State(vec![StateChange::Add("media-low".into())])
+    );
+
+    // BUG-118: parse_ppd_filters rejects unrelated prefix-colliding keywords.
+    let tricky_ppd = r#"
+*cupsFilterPath: "text/plain 10 evil"
+*cupsFilterExtra: "text/plain 10 evil2"
+*cupsFilter2Extra: "text/plain application/pdf 10 evil3"
+*cupsFilter extra: "text/plain 10 evil4"
+*cupsFilter: "text/plain 10 good"
+*cupsFilter2 : "text/plain application/pdf 20 good2"
+"#;
+    let filters = parse_ppd_filters(tricky_ppd);
+    assert_eq!(filters.len(), 2);
+    assert_eq!(filters[0].program, "good");
+    assert_eq!(filters[1].program, "good2");
+
+    // BUG-118: apply_sandbox_with_ops rejects unclean temp_dir with InvalidInput.
+    let mut ops_u = MockOps {
+        ids: (1000, 1000),
+        nice_err: None,
+        fail_drop: false,
+        dropped: None,
+        nnp: false,
+        ll_status: LandlockStatus::Enforced { abi: 5 },
+        ll_rules: 0,
+        ll_net: None,
+        seccomp_called: false,
+    };
+    let bad_td_ctx = LandlockContext {
+        temp_dir: Some(PathBuf::from("/tmp/../etc")),
+        ..LandlockContext::default()
+    };
+    let td_err = apply_sandbox_with_ops(&SandboxConfig::default(), false, &bad_td_ctx, &mut ops_u)
+        .expect_err("unclean temp_dir must fail");
+    assert_eq!(td_err.kind(), io::ErrorKind::InvalidInput);
+
+    // BUG-15: Bounded internal sync_channel drops excess DEBUG lines without OOM or deadlock.
+    let td = TestDir::new("bug15-16-91");
+    install_mock_cups_exec(td.path());
+    let filter_dir = td.path().join("filter");
+    let backend_dir = td.path().join("backend");
+    let spool = td.path().join("spool");
+    fs::write(&spool, b"x").expect("write");
+
+    write_script(
+        &backend_dir,
+        "file",
+        "#!/bin/sh\ni=0\nwhile [ \"$i\" -lt 2500 ]; do\n  echo \"DEBUG: flood $i\" >&2\n  i=$((i + 1))\ndone\nexit 0\n",
+    );
+    let spec = base_spec(td.path(), spool.clone(), "file", "file:///dev/null");
+    let mut pipe = spec.spawn(&[]).expect("spawn flood");
+    let rx = pipe.take_status_receiver().expect("rx");
+    let exit = pipe.wait_all().expect("wait flood without deadlock");
+    assert!(exit.is_ok());
+    let received: Vec<_> = rx.try_iter().collect();
+    assert!(
+        received.len() <= DEFAULT_STATUS_CHANNEL_CAPACITY,
+        "bounded channel exceeded cap: {}",
+        received.len()
+    );
+
+    // BUG-16: FilterRun::wait_all drops piped stdout first so >64 KiB output never deadlocks.
+    write_script(
+        &filter_dir,
+        "noisy_f",
+        "#!/bin/sh\ndd if=/dev/zero bs=1024 count=128 2>/dev/null\nexit 0\n",
+    );
+    let noisy_chain = vec![Conv {
+        src: "text/plain".into(),
+        dst: "application/vnd.cups-raw".into(),
+        cost: 10,
+        program: "noisy_f".into(),
+    }];
+    let fr = spec
+        .spawn_filters_only(&noisy_chain, &SpawnOptions::default(), Stdio::piped())
+        .expect("spawn noisy filter");
+    let _exits = fr
+        .wait_all()
+        .expect("wait_all must not deadlock on unread stdout");
+
+    // BUG-16: Dropping Pipeline / FilterRun early kills and reaps sleeping children cleanly.
+    write_script(&filter_dir, "sleep_f", "#!/bin/sh\nexec sleep 30\n");
+    write_script(&backend_dir, "socket", "#!/bin/sh\nexec sleep 30\n");
+    let sleep_spec = base_spec(
+        td.path(),
+        spool.clone(),
+        "socket",
+        "socket://127.0.0.1:9100",
+    );
+    let sleep_chain = vec![Conv {
+        src: "text/plain".into(),
+        dst: "application/vnd.cups-raw".into(),
+        cost: 10,
+        program: "sleep_f".into(),
+    }];
+    {
+        let p = sleep_spec.spawn(&sleep_chain).expect("spawn drop pipe");
+        let pids = p.pids();
+        drop(p);
+        for pid in pids {
+            assert!(
+                kill_pid(pid, KillSignal::Term).is_err(),
+                "pid {pid} should be reaped on Drop"
+            );
+        }
+    }
+
+    // BUG-91: Failing signal_group falls back to per-PID SIGTERM; repeat kill_job sends 0 signals;
+    // Duration::MAX does not panic.
+    let mut p_kill = sleep_spec.spawn(&sleep_chain).expect("spawn kill fallback");
+    let mut fg = FailingGroupSender {
+        group_calls: 0,
+        pid_calls: Vec::new(),
+    };
+    let ex1 = p_kill
+        .kill_job_with_sender(Duration::MAX, &mut fg)
+        .expect("kill with Duration::MAX and group fallback");
+    assert_eq!(fg.group_calls, 1);
+    assert_eq!(fg.pid_calls.len(), 2);
+    assert!(fg.pid_calls.iter().all(|(_, s)| *s == KillSignal::Term));
+    assert!(p_kill.pgid().is_none());
+
+    // Repeat kill_job fires ZERO signals (recycled-PID protection).
+    let prev_group = fg.group_calls;
+    let prev_pids = fg.pid_calls.len();
+    let ex2 = p_kill
+        .kill_job_with_sender(Duration::from_secs(1), &mut fg)
+        .expect("repeat kill returns cached exit");
+    assert_eq!(ex1, ex2);
+    assert_eq!(fg.group_calls, prev_group);
+    assert_eq!(fg.pid_calls.len(), prev_pids);
 }

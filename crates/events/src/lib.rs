@@ -15,21 +15,20 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Write as _;
-use std::fs::{self, File, OpenOptions};
 use std::future::Future;
-use std::io::{self, BufRead, BufReader, Write};
-use std::path::{Path, PathBuf};
+use std::io::{self, BufRead};
+use std::path::Path;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-#[cfg(unix)]
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-
 /// Default permissions for `subscriptions.conf` (`0640`).
 pub const CONFIG_FILE_MODE: u32 = 0o640;
+
+/// Hard maximum byte size when reading `subscriptions.conf` (`BUG-119`).
+pub const MAX_CONFIG_FILE_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Default `notify-lease-duration` (seconds) — upstream `DefaultLeaseDuration`.
 pub const DEFAULT_LEASE_DURATION: i32 = 86_400;
@@ -40,39 +39,13 @@ pub const NEVER_EXPIRE: i32 = 0;
 /// Default maximum buffered notifications per subscription (`MaxEvents`).
 pub const DEFAULT_MAX_EVENTS: usize = 100;
 
-/// Platform `O_NOFOLLOW` flag for `OpenOptionsExt::custom_flags`.
-#[cfg(all(
-    target_os = "linux",
-    any(
-        target_arch = "aarch64",
-        target_arch = "arm",
-        target_arch = "powerpc",
-        target_arch = "powerpc64"
-    )
-))]
-const O_NOFOLLOW: i32 = 0o100_000;
+/// Default maximum concurrent subscriptions enforced inside [`Subscriptions`] (`BUG-92`).
+pub const DEFAULT_MAX_SUBSCRIPTIONS: usize = 1024;
 
-#[cfg(all(
-    target_os = "linux",
-    not(any(
-        target_arch = "aarch64",
-        target_arch = "arm",
-        target_arch = "powerpc",
-        target_arch = "powerpc64"
-    ))
-))]
-const O_NOFOLLOW: i32 = 0o400_000;
+/// Default grace window (seconds) keeping terminal job subscriptions readable
+/// by `ippget` pull clients (`ippget-event-life`, RFC 3996, `BUG-33`).
+pub const DEFAULT_IPPGET_EVENT_LIFE: i32 = 15;
 
-#[cfg(any(
-    target_os = "macos",
-    target_os = "freebsd",
-    target_os = "openbsd",
-    target_os = "netbsd",
-    target_os = "dragonfly"
-))]
-const O_NOFOLLOW: i32 = 0x0100;
-
-static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 static WAITER_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 /// IPP `notify-events` keywords (`cupsdEventName`).
@@ -248,6 +221,7 @@ pub struct Subscription {
     /// Push recipient URI (e.g. `mailto:`, `rss:`, `dbus:`), if push subscription.
     pub recipient_uri: Option<String>,
     next_seq: i32,
+    seq_exhausted: bool,
     queue: VecDeque<Notification>,
 }
 
@@ -330,24 +304,34 @@ impl EventNotifier {
 
     /// Block the current thread until `version != seen_version` or `timeout`
     /// elapses. Returns `Some(new_version)` if woken, or `None` on timeout.
+    ///
+    /// Uses `Instant::checked_add` so `Duration::MAX` never panics (`BUG-92`).
     #[must_use]
     pub fn wait_timeout(&self, seen_version: u64, timeout: Duration) -> Option<u64> {
-        let deadline = Instant::now() + timeout;
+        let deadline = Instant::now().checked_add(timeout);
         let mut state = self
             .inner
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         while state.version == seen_version {
-            let remaining = deadline.checked_duration_since(Instant::now())?;
-            let (guard, wait_res) = self
-                .inner
-                .1
-                .wait_timeout(state, remaining)
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            state = guard;
-            if wait_res.timed_out() && state.version == seen_version {
-                return None;
+            if let Some(dl) = deadline {
+                let remaining = dl.checked_duration_since(Instant::now())?;
+                let (guard, wait_res) = self
+                    .inner
+                    .1
+                    .wait_timeout(state, remaining)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                state = guard;
+                if wait_res.timed_out() && state.version == seen_version {
+                    return None;
+                }
+            } else {
+                state = self
+                    .inner
+                    .1
+                    .wait(state)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
             }
         }
         Some(state.version)
@@ -412,6 +396,8 @@ pub struct Subscriptions {
     default_lease_duration: i32,
     max_lease_duration: i32,
     max_events: usize,
+    max_entries: usize,
+    ippget_event_life: i32,
     notifier: EventNotifier,
 }
 
@@ -430,6 +416,8 @@ impl Subscriptions {
             default_lease_duration: DEFAULT_LEASE_DURATION,
             max_lease_duration: DEFAULT_LEASE_DURATION,
             max_events: DEFAULT_MAX_EVENTS,
+            max_entries: DEFAULT_MAX_SUBSCRIPTIONS,
+            ippget_event_life: DEFAULT_IPPGET_EVENT_LIFE,
             notifier: EventNotifier::new(),
         }
     }
@@ -445,6 +433,18 @@ impl Subscriptions {
         self.max_events = max_events.max(1);
     }
 
+    /// Configure maximum concurrent live subscriptions (`0` = unlimited;
+    /// defaults to [`DEFAULT_MAX_SUBSCRIPTIONS`], `BUG-92`).
+    pub fn set_max_subscriptions(&mut self, max_subscriptions: usize) {
+        self.max_entries = max_subscriptions;
+    }
+
+    /// Configure the grace window (seconds) retained after a job terminates for
+    /// `ippget` clients (`ippget-event-life`, default 15s, `BUG-33`).
+    pub fn set_ippget_event_life(&mut self, secs: i32) {
+        self.ippget_event_life = secs.max(0);
+    }
+
     /// Return a cloneable [`EventNotifier`] woken on every pushed event or
     /// subscription cancellation/expiry.
     #[must_use]
@@ -453,11 +453,19 @@ impl Subscriptions {
     }
 
     /// Clamp a requested lease duration against `DefaultLeaseDuration` and
-    /// `MaxLeaseDuration`.
+    /// `MaxLeaseDuration` (`BUG-27`).
+    ///
+    /// Allows `NEVER_EXPIRE` (`0`) ONLY when `max_lease_duration == 0`
+    /// (unlimited); when `max_lease_duration > 0`, clamps `0` to
+    /// `max_lease_duration` so clients cannot bypass `MaxLeaseDuration`.
     #[must_use]
     pub fn clamp_lease_duration(&self, requested: i32) -> i32 {
         if requested == NEVER_EXPIRE {
-            return NEVER_EXPIRE;
+            return if self.max_lease_duration == 0 {
+                NEVER_EXPIRE
+            } else {
+                self.max_lease_duration
+            };
         }
         let base = if requested < 0 {
             self.default_lease_duration.max(1)
@@ -469,6 +477,74 @@ impl Subscriptions {
         } else {
             base.max(1)
         }
+    }
+
+    fn alloc_sub_id(&mut self) -> io::Result<i32> {
+        let start = self.next_id.max(1);
+        let mut candidate = start;
+        loop {
+            if !self.subs.contains_key(&candidate) {
+                self.next_id = next_id_after(candidate);
+                return Ok(candidate);
+            }
+            candidate = next_id_after(candidate);
+            if candidate == start {
+                return Err(io::Error::other(
+                    "all subscription IDs (1..=i32::MAX) are in use",
+                ));
+            }
+        }
+    }
+
+    /// Fallible `cupsdAddSubscription` enforcing `max_subscriptions` after
+    /// expiring lapsed leases and wrapping IDs past `i32::MAX` (`BUG-87`, `BUG-92`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_add_with_recipient(
+        &mut self,
+        printer: Option<String>,
+        job_id: Option<i32>,
+        events: Vec<Event>,
+        owner: String,
+        lease_duration: i32,
+        user_data: Option<Vec<u8>>,
+        recipient_uri: Option<String>,
+    ) -> io::Result<i32> {
+        self.expire();
+        if self.max_entries > 0 && self.subs.len() >= self.max_entries {
+            return Err(io::Error::other("maximum number of subscriptions reached"));
+        }
+        let id = self.alloc_sub_id()?;
+        // BUG-27: Explicit job subscriptions live for the job lifetime when
+        // lease_duration == 0; printer/system subscriptions clamp 0 against
+        // MaxLeaseDuration.
+        let clamped = if job_id.is_some() && lease_duration == NEVER_EXPIRE {
+            NEVER_EXPIRE
+        } else {
+            self.clamp_lease_duration(lease_duration)
+        };
+        let lease = if clamped == NEVER_EXPIRE {
+            i64::MAX
+        } else {
+            now().saturating_add(i64::from(clamped))
+        };
+        self.subs.insert(
+            id,
+            Subscription {
+                id,
+                printer,
+                job_id,
+                events,
+                owner,
+                lease,
+                lease_duration: clamped,
+                user_data,
+                recipient_uri,
+                next_seq: 1,
+                seq_exhausted: false,
+                queue: VecDeque::new(),
+            },
+        );
+        Ok(id)
     }
 
     /// `cupsdAddSubscription` — returns the new subscription id.
@@ -493,6 +569,10 @@ impl Subscriptions {
     }
 
     /// Create a subscription with an optional push `recipient_uri`.
+    ///
+    /// Expires lapsed subscriptions and enforces `max_subscriptions` (`BUG-92`);
+    /// returns `0` if the table is at capacity or ID space is exhausted (prefer
+    /// [`Self::try_add_with_recipient`] for explicit error handling).
     #[allow(clippy::too_many_arguments)]
     pub fn add_with_recipient(
         &mut self,
@@ -504,31 +584,16 @@ impl Subscriptions {
         user_data: Option<Vec<u8>>,
         recipient_uri: Option<String>,
     ) -> i32 {
-        let id = self.next_id.max(1);
-        self.next_id = id.saturating_add(1);
-        let clamped = self.clamp_lease_duration(lease_duration);
-        let lease = if clamped == NEVER_EXPIRE {
-            i64::MAX
-        } else {
-            now().saturating_add(i64::from(clamped))
-        };
-        self.subs.insert(
-            id,
-            Subscription {
-                id,
-                printer,
-                job_id,
-                events,
-                owner,
-                lease,
-                lease_duration: clamped,
-                user_data,
-                recipient_uri,
-                next_seq: 1,
-                queue: VecDeque::new(),
-            },
-        );
-        id
+        self.try_add_with_recipient(
+            printer,
+            job_id,
+            events,
+            owner,
+            lease_duration,
+            user_data,
+            recipient_uri,
+        )
+        .unwrap_or(0)
     }
 
     /// `cupsdExpireSubscriptions` — drop expired subs; call on each op.
@@ -542,8 +607,11 @@ impl Subscriptions {
     }
 
     /// `cupsdExpireSubscriptions(NULL, job)` — drop every subscription tied
-    /// to a job; upstream calls this when the job leaves the active list
-    /// (completes/aborts), so job subs don't outlive their job.
+    /// to a job immediately.
+    ///
+    /// For terminal job transitions where `ippget` pull clients must still
+    /// retrieve a final `JobCompleted` event, call [`Self::expire_job_with_grace`]
+    /// or [`Self::expire_job_after`] (`BUG-33`).
     pub fn expire_job(&mut self, job_id: i32) {
         let before = self.subs.len();
         self.subs.retain(|_, s| s.job_id != Some(job_id));
@@ -552,8 +620,39 @@ impl Subscriptions {
         }
     }
 
+    /// Schedule every subscription tied to `job_id` to expire after the
+    /// configured `ippget-event-life` grace window (default 15s, `BUG-33`) so
+    /// pull clients can fetch final `JobCompleted` notifications before reaping.
+    pub fn expire_job_with_grace(&mut self, job_id: i32) {
+        self.expire_job_after(job_id, self.ippget_event_life);
+    }
+
+    /// Schedule every subscription tied to `job_id` to expire after `grace_secs`
+    /// seconds (`<= 0` expires immediately, `BUG-33`).
+    pub fn expire_job_after(&mut self, job_id: i32, grace_secs: i32) {
+        if grace_secs <= 0 {
+            self.expire_job(job_id);
+            return;
+        }
+        let deadline = now().saturating_add(i64::from(grace_secs));
+        let mut changed = false;
+        for s in self.subs.values_mut() {
+            if s.job_id == Some(job_id) && s.lease > deadline {
+                s.lease = deadline;
+                s.lease_duration = grace_secs;
+                changed = true;
+            }
+        }
+        if changed {
+            self.notifier.notify_all();
+        }
+    }
+
     /// Push an event — appends a [`Notification`] with a monotonic sequence
     /// number to every covering subscription's ring buffer and wakes waiters.
+    ///
+    /// Retires subscriptions whose `next_seq` exhausts `i32::MAX` so `ippget`
+    /// polling never stalls permanently on duplicate `i32::MAX` sequence numbers (`BUG-87`).
     pub fn push(
         &mut self,
         event: Event,
@@ -564,9 +663,10 @@ impl Subscriptions {
     ) {
         self.expire();
         let mut pushed_any = false;
+        let mut retired = Vec::new();
         let ts = now();
         let cap = self.max_events.max(1);
-        for s in self.subs.values_mut() {
+        for (&sub_id, s) in &mut self.subs {
             if !Event::covered(&s.events, event) {
                 continue;
             }
@@ -576,8 +676,22 @@ impl Subscriptions {
             if s.job_id.is_some() && s.job_id != job_id {
                 continue;
             }
+            if s.seq_exhausted {
+                retired.push(sub_id);
+                continue;
+            }
             let seq = s.next_seq;
-            s.next_seq = s.next_seq.saturating_add(1);
+            if seq == i32::MAX {
+                // Deliver final `i32::MAX` notification, mark exhausted, and cap
+                // lease to grace window so subsequent pushes retire this sub cleanly.
+                s.seq_exhausted = true;
+                let grace_deadline = ts.saturating_add(i64::from(self.ippget_event_life.max(1)));
+                if s.lease > grace_deadline {
+                    s.lease = grace_deadline;
+                }
+            } else {
+                s.next_seq = seq + 1;
+            }
             s.queue.push_back(Notification {
                 seq,
                 event,
@@ -592,7 +706,10 @@ impl Subscriptions {
             }
             pushed_any = true;
         }
-        if pushed_any {
+        for sub_id in &retired {
+            self.subs.remove(sub_id);
+        }
+        if pushed_any || !retired.is_empty() {
             self.notifier.notify_all();
         }
     }
@@ -707,9 +824,11 @@ impl Subscriptions {
 
     /// Legacy destructive drain kept for backward compatibility.
     /// Prefer [`Self::get_notifications`] for RFC 3996 multi-client `ippget`.
+    /// Skips expired subscriptions (`BUG-92`).
     pub fn drain(&mut self, id: i32) -> Vec<Notification> {
         self.subs
             .get_mut(&id)
+            .filter(|s| !s.expired())
             .map(|s| s.queue.drain(..).collect())
             .unwrap_or_default()
     }
@@ -724,7 +843,7 @@ impl Subscriptions {
         let _ = writeln!(out, "NextSubscriptionId {}", self.next_id.max(1));
 
         for s in self.subs.values() {
-            if s.expired() {
+            if s.expired() || s.seq_exhausted {
                 continue;
             }
             let _ = writeln!(out, "<Subscription {}>", s.id);
@@ -755,23 +874,49 @@ impl Subscriptions {
 
     /// Parse `subscriptions.conf` from a buffered reader, skipping expired
     /// entries while preserving sequence numbers and `NextSubscriptionId`.
-    pub fn load_conf<R: BufRead>(&mut self, r: R) -> Vec<String> {
+    ///
+    /// Records I/O and non-UTF8 errors instead of silently truncating, trims
+    /// raw lines before unescaping, and rejects negative `ExpirationTime` (`BUG-93`).
+    pub fn load_conf<R: BufRead>(&mut self, mut r: R) -> Vec<String> {
         let mut errors = Vec::new();
         let mut cur: Option<Subscription> = None;
+        let mut raw_buf = Vec::new();
+        let mut linenum = 0usize;
 
-        for (idx, line_res) in r.lines().enumerate() {
-            let linenum = idx + 1;
-            let Ok(raw) = line_res else { break };
-            let stripped = strip_comment_and_unescape(&raw);
-            let line = stripped.trim();
-            if line.is_empty() {
+        loop {
+            raw_buf.clear();
+            let n = match r.read_until(b'\n', &mut raw_buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    errors.push(format!(
+                        "I/O error on line {} of subscriptions.conf: {e}",
+                        linenum + 1
+                    ));
+                    break;
+                }
+            };
+            linenum += 1;
+            let raw_slice = &raw_buf[..n];
+            let line_text: std::borrow::Cow<'_, str> = if let Ok(s) = std::str::from_utf8(raw_slice)
+            {
+                std::borrow::Cow::Borrowed(s)
+            } else {
+                errors.push(format!(
+                    "Non-UTF8 bytes on line {linenum} of subscriptions.conf; decoded lossily."
+                ));
+                String::from_utf8_lossy(raw_slice)
+            };
+
+            let Some((name, val)) = parse_sub_line(&line_text) else {
                 continue;
-            }
-
-            let (name, val) = split_directive(line);
+            };
             if name.eq_ignore_ascii_case("NextSubscriptionId") {
-                if let Ok(n) = val.parse::<i32>() {
-                    self.next_id = self.next_id.max(n.max(1));
+                if let Ok(id) = val.parse::<i32>() {
+                    if id >= 1 {
+                        self.next_id = self.next_id.max(id);
+                    }
                 }
             } else if name.eq_ignore_ascii_case("<Subscription") {
                 let id_str = val.strip_suffix('>').map(str::trim);
@@ -788,6 +933,7 @@ impl Subscriptions {
                             user_data: None,
                             recipient_uri: None,
                             next_seq: 1,
+                            seq_exhausted: false,
                             queue: VecDeque::new(),
                         });
                     } else {
@@ -801,7 +947,7 @@ impl Subscriptions {
             } else if name.eq_ignore_ascii_case("</Subscription>") {
                 if let Some(s) = cur.take() {
                     if s.id >= self.next_id {
-                        self.next_id = s.id.saturating_add(1);
+                        self.next_id = next_id_after(s.id);
                     }
                     if !s.expired() {
                         self.subs.insert(s.id, s);
@@ -812,7 +958,11 @@ impl Subscriptions {
                     ));
                 }
             } else if let Some(s) = cur.as_mut() {
-                apply_sub_directive(s, name, val);
+                if let Err(msg) = apply_sub_directive(s, &name, &val) {
+                    errors.push(format!(
+                        "Invalid directive on line {linenum} of subscriptions.conf: {msg}"
+                    ));
+                }
             }
         }
         if cur.is_some() {
@@ -831,14 +981,23 @@ impl Subscriptions {
         write_atomic(path, &self.save_conf(), mode)
     }
 
-    /// Load `subscriptions.conf` from disk (opening with `O_NOFOLLOW`).
+    /// Load `subscriptions.conf` from disk (`O_NONBLOCK | O_NOFOLLOW` +
+    /// `S_IFREG` + [`MAX_CONFIG_FILE_BYTES`] cap, `BUG-119`).
     /// Missing file returns `Ok(Vec::new())`.
     pub fn load_file(&mut self, path: &Path) -> io::Result<Vec<String>> {
-        match open_read_nofollow(path) {
-            Ok(f) => Ok(self.load_conf(BufReader::new(f))),
+        match sys::read_file_nofollow_bounded(path, MAX_CONFIG_FILE_BYTES) {
+            Ok(bytes) => Ok(self.load_conf(io::Cursor::new(bytes))),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
             Err(e) => Err(e),
         }
+    }
+}
+
+fn next_id_after(id: i32) -> i32 {
+    if (1..i32::MAX).contains(&id) {
+        id + 1
+    } else {
+        1
     }
 }
 
@@ -875,7 +1034,11 @@ impl Subscription {
     /// Highest sequence number assigned so far (`0` before the first event).
     #[must_use]
     pub fn latest_seq(&self) -> i32 {
-        self.next_seq.saturating_sub(1)
+        if self.seq_exhausted {
+            i32::MAX
+        } else {
+            self.next_seq.saturating_sub(1)
+        }
     }
 
     /// Non-destructive slice of buffered notifications with `n.seq > since_seq`.
@@ -897,14 +1060,65 @@ impl Subscription {
 
 // ---------- subscriptions.conf parsing & formatting ----------
 
-fn split_directive(line: &str) -> (&str, &str) {
-    match line.find(char::is_whitespace) {
-        Some(i) => (&line[..i], line[i..].trim()),
-        None => (line, ""),
+/// Strip unescaped `#` comments and trim raw line whitespace BEFORE unescaping
+/// so escaped leading/trailing whitespace (`\ `) and newlines (`\n`/`\r`) survive
+/// round-trips (`BUG-93`).
+fn parse_sub_line(raw: &str) -> Option<(String, String)> {
+    let bytes = raw.as_bytes();
+    let mut end = bytes.len();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'#' {
+            end = i;
+            break;
+        }
+        i += 1;
     }
+    let trimmed = trim_unescaped_end(&raw[..end]).trim_start();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let split_at = trimmed
+        .char_indices()
+        .find(|(_, c)| c.is_whitespace())
+        .map_or(trimmed.len(), |(idx, _)| idx);
+    let name = unescape_sub(&trimmed[..split_at]);
+    let val = if split_at < trimmed.len() {
+        unescape_sub(trimmed[split_at..].trim_start())
+    } else {
+        String::new()
+    };
+    Some((name, val))
 }
 
-fn apply_sub_directive(s: &mut Subscription, name: &str, val: &str) {
+fn trim_unescaped_end(s: &str) -> &str {
+    let s = s.trim_end_matches(['\r', '\n']);
+    let mut end = s.len();
+    while end > 0 {
+        let Some((idx, ch)) = s[..end].char_indices().next_back() else {
+            break;
+        };
+        if !ch.is_whitespace() {
+            break;
+        }
+        let bs = s.as_bytes()[..idx]
+            .iter()
+            .rev()
+            .take_while(|&&b| b == b'\\')
+            .count();
+        if bs % 2 == 1 {
+            break;
+        }
+        end = idx;
+    }
+    &s[..end]
+}
+
+fn apply_sub_directive(s: &mut Subscription, name: &str, val: &str) -> Result<(), String> {
     if name.eq_ignore_ascii_case("Events") {
         s.events = val
             .split_whitespace()
@@ -923,8 +1137,19 @@ fn apply_sub_directive(s: &mut Subscription, name: &str, val: &str) {
             s.lease_duration = d.max(0);
         }
     } else if name.eq_ignore_ascii_case("ExpirationTime") {
-        if let Ok(t) = val.parse::<i64>() {
-            s.lease = if t <= 0 { i64::MAX } else { t };
+        // BUG-93: Map ONLY `0` to `i64::MAX`; reject negative timestamps and
+        // mark expired (`lease = 0`) so corrupt entries never become immortal.
+        match val.parse::<i64>() {
+            Ok(0) => s.lease = i64::MAX,
+            Ok(t) if t > 0 => s.lease = t,
+            Ok(t) => {
+                s.lease = 0;
+                return Err(format!("negative ExpirationTime {t} rejected"));
+            }
+            Err(_) => {
+                s.lease = 0;
+                return Err(format!("invalid ExpirationTime '{val}'"));
+            }
         }
     } else if name.eq_ignore_ascii_case("NextEventId") {
         if let Ok(seq) = val.parse::<i32>() {
@@ -933,39 +1158,45 @@ fn apply_sub_directive(s: &mut Subscription, name: &str, val: &str) {
     } else if name.eq_ignore_ascii_case("UserData") {
         s.user_data = hex_decode(val);
     }
+    Ok(())
 }
 
 fn esc(s: &str) -> String {
     let mut o = String::with_capacity(s.len());
-    for c in s.chars() {
+    let char_count = s.chars().count();
+    for (idx, c) in s.chars().enumerate() {
         match c {
             '\\' => o.push_str("\\\\"),
             '#' => o.push_str("\\#"),
             '\n' => o.push_str("\\n"),
             '\r' => o.push_str("\\r"),
+            '\t' => o.push_str("\\t"),
+            ' ' if idx == 0 || idx + 1 == char_count => o.push_str("\\ "),
             c => o.push(c),
         }
     }
     o
 }
 
-fn strip_comment_and_unescape(raw: &str) -> String {
+fn unescape_sub(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut chars = raw.chars();
     while let Some(c) = chars.next() {
-        match c {
-            '#' => break,
-            '\\' => match chars.next() {
+        if c == '\\' {
+            match chars.next() {
                 Some('n') => out.push('\n'),
                 Some('r') => out.push('\r'),
+                Some('t') => out.push('\t'),
                 Some('\\') | None => out.push('\\'),
                 Some('#') => out.push('#'),
+                Some(' ') => out.push(' '),
                 Some(other) => {
                     out.push('\\');
                     out.push(other);
                 }
-            },
-            c => out.push(c),
+            }
+        } else {
+            out.push(c);
         }
     }
     out
@@ -996,73 +1227,11 @@ fn hex_decode(s: &str) -> Option<Vec<u8>> {
 
 // ---------- hardened atomic file I/O ----------
 
-fn open_read_nofollow(path: &Path) -> io::Result<File> {
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    opts.custom_flags(O_NOFOLLOW);
-    opts.open(path)
-}
-
-/// Atomically write `data` to `path` via a unique temp file in the same
-/// directory created with `O_CREAT | O_EXCL | O_NOFOLLOW` and `mode`,
-/// then `fchmod`, `fsync`, `rename`, and best-effort parent-dir `fsync`.
+/// Atomically write `data` to `path` via a CSPRNG-named temp file pinned inside
+/// the parent directory with `O_CREAT | O_EXCL | O_NOFOLLOW` and `mode`,
+/// then `fchmod`, `fsync`, `renameat`, and parent-dir `fsync`.
 pub fn write_atomic(path: &Path, data: &[u8], mode: u32) -> io::Result<()> {
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let base = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("subscriptions");
-    let pid = std::process::id();
-
-    let mut tmp_path = PathBuf::new();
-    let mut file = None;
-    for _ in 0..64 {
-        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let candidate = parent.join(format!(".{base}.tmp.{pid}.{seq}"));
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        opts.mode(mode).custom_flags(O_NOFOLLOW);
-        match opts.open(&candidate) {
-            Ok(f) => {
-                tmp_path = candidate;
-                file = Some(f);
-                break;
-            }
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(e),
-        }
-    }
-    let mut f =
-        file.ok_or_else(|| io::Error::new(io::ErrorKind::AlreadyExists, "tmp collision"))?;
-
-    let write_res = (|| -> io::Result<()> {
-        #[cfg(unix)]
-        f.set_permissions(fs::Permissions::from_mode(mode))?;
-        f.write_all(data)?;
-        f.sync_all()?;
-        Ok(())
-    })();
-
-    if let Err(e) = write_res {
-        drop(f);
-        let _ = fs::remove_file(&tmp_path);
-        return Err(e);
-    }
-    drop(f);
-
-    if let Err(e) = fs::rename(&tmp_path, path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(e);
-    }
-    if let Ok(dir) = File::open(parent) {
-        let _ = dir.sync_all();
-    }
-    Ok(())
+    sys::atomic_write_secure(path, data, mode, true)
 }
 
 fn now() -> i64 {
@@ -1074,6 +1243,10 @@ fn now() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
     use std::sync::atomic::AtomicBool;
     use std::task::Wake;
 
@@ -1220,6 +1393,7 @@ mod tests {
     fn non_destructive_ring_buffer_and_multi_client_ippget() {
         let mut t = Subscriptions::new();
         t.set_max_events(3);
+        t.set_lease_limits(DEFAULT_LEASE_DURATION, 0);
         let id = t.add(
             Some("laser".into()),
             None,
@@ -1400,6 +1574,7 @@ mod tests {
             "done",
         );
 
+        t.set_lease_limits(DEFAULT_LEASE_DURATION, 0);
         let id2 = t.add(
             None,
             None,
@@ -1479,7 +1654,237 @@ UserData abc
         symlink(&real, &link).unwrap();
         let mut t = Subscriptions::new();
         let err = t.load_file(&link).unwrap_err();
+        #[cfg(target_os = "linux")]
         assert_eq!(err.raw_os_error(), Some(40)); // ELOOP
+        #[cfg(any(target_os = "macos", target_os = "freebsd"))]
+        assert_eq!(err.raw_os_error(), Some(62)); // ELOOP
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bug_27_never_expire_clamped_by_max_lease_duration() {
+        let mut t = Subscriptions::new();
+        t.set_lease_limits(600, 300);
+
+        // Printer/system subscription requesting 0 (NEVER_EXPIRE) is clamped to max_lease_duration.
+        assert_eq!(t.clamp_lease_duration(NEVER_EXPIRE), 300);
+        let printer_sub = t.add(
+            Some("laser".into()),
+            None,
+            vec![Event::PrinterChanged],
+            "alice".into(),
+            NEVER_EXPIRE,
+            None,
+        );
+        let ps = t.find(printer_sub).unwrap();
+        assert_eq!(ps.lease_duration, 300);
+        assert!(ps.lease < i64::MAX);
+        assert!(ps.lease_remaining() > 0 && ps.lease_remaining() <= 300);
+
+        // Renewing with NEVER_EXPIRE is also clamped when max_lease_duration > 0.
+        assert_eq!(
+            t.renew_with_duration(printer_sub, Some(NEVER_EXPIRE)),
+            Some(300)
+        );
+        assert!(t.find(printer_sub).unwrap().lease < i64::MAX);
+
+        // Explicit job subscription (job_id.is_some()) still permits NEVER_EXPIRE
+        // because its lifetime is bounded by the job itself (RFC 3995 §5.3.3.4.2).
+        let job_sub = t.add(
+            None,
+            Some(99),
+            vec![Event::JobCompleted],
+            "alice".into(),
+            NEVER_EXPIRE,
+            None,
+        );
+        let js = t.find(job_sub).unwrap();
+        assert_eq!(js.lease_duration, NEVER_EXPIRE);
+        assert_eq!(js.lease, i64::MAX);
+
+        // When MaxLeaseDuration == 0 (unlimited), NEVER_EXPIRE is honored for printer subs too.
+        t.set_lease_limits(600, 0);
+        assert_eq!(t.clamp_lease_duration(NEVER_EXPIRE), NEVER_EXPIRE);
+        let unlimited_sub = t.add(
+            Some("laser".into()),
+            None,
+            vec![Event::PrinterChanged],
+            "alice".into(),
+            NEVER_EXPIRE,
+            None,
+        );
+        assert_eq!(t.find(unlimited_sub).unwrap().lease, i64::MAX);
+    }
+
+    #[test]
+    fn bug_33_expire_job_with_grace_preserves_terminal_ippget_events() {
+        let mut t = Subscriptions::new();
+        t.set_ippget_event_life(15);
+        let sub_id = t.add(
+            None,
+            Some(77),
+            vec![Event::JobCompleted, Event::JobStateChanged],
+            "alice".into(),
+            NEVER_EXPIRE,
+            None,
+        );
+        t.push(Event::JobCompleted, Some("p1"), Some(77), Some(9), "done");
+
+        // Graceful expiration caps lease to now + 15s instead of deleting immediately.
+        t.expire_job_with_grace(77);
+        let sub = t
+            .find(sub_id)
+            .expect("sub should remain readable during grace window");
+        assert!(sub.lease < i64::MAX);
+        assert!(sub.lease_remaining() > 0 && sub.lease_remaining() <= 15);
+        let notes = t.get_notifications(sub_id, 0);
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].event, Event::JobCompleted);
+
+        // Explicit zero grace drops immediately.
+        t.expire_job_after(77, 0);
+        assert!(t.find(sub_id).is_none());
+    }
+
+    #[test]
+    fn bug_87_sub_id_wrap_and_event_seq_exhaustion() {
+        let mut t = Subscriptions::new();
+        let seed_conf = format!(
+            "NextSubscriptionId {}\n<Subscription 1>\nEvents all\nOwner bob\nExpirationTime 0\nNextEventId {}\n</Subscription>\n",
+            i32::MAX,
+            i32::MAX
+        );
+        let errs = t.load_conf(io::Cursor::new(seed_conf.as_bytes()));
+        assert!(errs.is_empty(), "unexpected errs: {errs:?}");
+
+        // Next subscription gets i32::MAX, and the one after wraps past i32::MAX to 2 (skipping 1).
+        let id_max = t.add(None, None, vec![Event::All], "a".into(), 60, None);
+        assert_eq!(id_max, i32::MAX);
+        let id_wrapped = t.add(None, None, vec![Event::All], "b".into(), 60, None);
+        assert_eq!(id_wrapped, 2);
+
+        // Subscription 1 starts with next_seq = i32::MAX: pushing once delivers seq = i32::MAX,
+        // reports latest_seq == i32::MAX, and sets a bounded grace lease.
+        t.push(Event::ServerAudit, None, None, None, "final");
+        assert_eq!(t.latest_seq(1), Some(i32::MAX));
+        let notes = t.get_notifications(1, 0);
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].seq, i32::MAX);
+        assert!(t.find(1).unwrap().lease < i64::MAX);
+
+        // Subsequent push retires the exhausted subscription cleanly without overflowing.
+        t.push(Event::ServerAudit, None, None, None, "after-final");
+        assert!(t.find(1).is_none());
+    }
+
+    #[test]
+    fn bug_92_max_subscriptions_expire_on_add_drain_expired_and_wait_overflow() {
+        let mut t = Subscriptions::new();
+        t.set_max_subscriptions(2);
+        let s1 = t.add(None, None, vec![Event::All], "u".into(), 60, None);
+        let s2 = t.add(None, None, vec![Event::All], "u".into(), 60, None);
+        assert!(s1 > 0 && s2 > 0);
+
+        // Third live subscription rejected cleanly.
+        assert!(t
+            .try_add_with_recipient(None, None, vec![Event::All], "u".into(), 60, None, None)
+            .is_err());
+        assert_eq!(t.add(None, None, vec![Event::All], "u".into(), 60, None), 0);
+
+        // Push an event to s1, then expire s1: drain() must NOT return events for expired sub.
+        t.push(Event::ServerAudit, None, None, None, "ev");
+        t.find_mut(s1).unwrap().lease = now() - 10;
+        assert_eq!(t.drain(s1), Vec::<Notification>::new());
+
+        // Adding a new sub reaps expired s1 first, freeing a slot!
+        let s3 = t.add(None, None, vec![Event::All], "u".into(), 60, None);
+        assert!(s3 > 0);
+        assert_eq!(t.count(), 2);
+
+        // EventNotifier::wait_timeout(ver, Duration::MAX) must not panic on Instant overflow.
+        let notifier = EventNotifier::new();
+        let v0 = notifier.version();
+        let n2 = notifier.clone();
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(15));
+            n2.notify_all();
+        });
+        assert_eq!(notifier.wait_timeout(v0, Duration::MAX), Some(v0 + 1));
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn bug_93_load_conf_io_errors_utf8_whitespace_and_negative_expiration() {
+        // 1. I/O error is recorded rather than silently truncating.
+        struct FailingReader;
+        impl io::Read for FailingReader {
+            fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "simulated failure",
+                ))
+            }
+        }
+        let mut t_io = Subscriptions::new();
+        let io_errs = t_io.load_conf(io::BufReader::new(FailingReader));
+        assert!(
+            io_errs.iter().any(|e| e.contains("I/O error")),
+            "expected I/O error, got {io_errs:?}"
+        );
+
+        // 2. Non-UTF-8 line records an error but subsequent subscriptions still load.
+        let mut raw_bytes = Vec::new();
+        raw_bytes.extend_from_slice(
+            b"<Subscription 1>\nEvents all\nOwner bad\xffuser\nExpirationTime 0\n</Subscription>\n",
+        );
+        raw_bytes.extend_from_slice(
+            b"<Subscription 2>\nEvents all\nOwner good\nExpirationTime 0\n</Subscription>\n",
+        );
+        let mut t_utf8 = Subscriptions::new();
+        let utf8_errs = t_utf8.load_conf(io::Cursor::new(raw_bytes));
+        assert!(utf8_errs.iter().any(|e| e.contains("Non-UTF8")));
+        assert!(t_utf8.find(2).is_some());
+
+        // 3. Negative ExpirationTime is rejected and fails closed (not treated as i64::MAX).
+        let neg_conf =
+            "<Subscription 5>\nEvents all\nOwner evil\nExpirationTime -1\n</Subscription>\n";
+        let mut t_neg = Subscriptions::new();
+        let neg_errs = t_neg.load_conf(io::Cursor::new(neg_conf.as_bytes()));
+        assert!(neg_errs
+            .iter()
+            .any(|e| e.contains("negative ExpirationTime")));
+        assert!(t_neg.find(5).is_none());
+
+        // 4. Leading/trailing spaces, tabs, and newlines survive round-trip.
+        let dir = temp_dir("bug93-ws");
+        let path = dir.join("subscriptions.conf");
+        let mut t_ws = Subscriptions::new();
+        t_ws.set_lease_limits(DEFAULT_LEASE_DURATION, 0);
+        let id = t_ws.add_with_recipient(
+            Some("  spaced printer  ".into()),
+            None,
+            vec![Event::All],
+            "  alice \t\n ".into(),
+            NEVER_EXPIRE,
+            None,
+            Some(" mailto:a@b.c ".into()),
+        );
+        t_ws.save_file(&path).unwrap();
+        let mut t_loaded = Subscriptions::new();
+        assert_eq!(t_loaded.load_file(&path).unwrap(), Vec::<String>::new());
+        let s = t_loaded.find(id).unwrap();
+        assert_eq!(s.printer.as_deref(), Some("  spaced printer  "));
+        assert_eq!(s.owner, "  alice \t\n ");
+        assert_eq!(s.recipient_uri.as_deref(), Some(" mailto:a@b.c "));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bug_119_load_file_rejects_non_regular_file() {
+        let dir = temp_dir("bug119-dir");
+        let mut t = Subscriptions::new();
+        let err = t.load_file(&dir).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         let _ = fs::remove_dir_all(&dir);
     }
 }

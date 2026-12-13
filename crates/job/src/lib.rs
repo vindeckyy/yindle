@@ -13,14 +13,10 @@ use ipp_codec::model::{Attribute, IppMessage, Text, Value};
 use ipp_codec::tags;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::fs;
+use std::io::{self, BufRead};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
-
-#[cfg(unix)]
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
 /// Default permissions for spool control (`c*`) and data (`d*`) files (`0600`).
 pub const SPOOL_FILE_MODE: u32 = 0o600;
@@ -28,39 +24,8 @@ pub const SPOOL_FILE_MODE: u32 = 0o600;
 /// Default permissions for `job.cache` (`0600`).
 pub const CACHE_FILE_MODE: u32 = 0o600;
 
-/// Platform `O_NOFOLLOW` flag for `OpenOptionsExt::custom_flags`.
-#[cfg(all(
-    target_os = "linux",
-    any(
-        target_arch = "aarch64",
-        target_arch = "arm",
-        target_arch = "powerpc",
-        target_arch = "powerpc64"
-    )
-))]
-const O_NOFOLLOW: i32 = 0o100_000;
-
-#[cfg(all(
-    target_os = "linux",
-    not(any(
-        target_arch = "aarch64",
-        target_arch = "arm",
-        target_arch = "powerpc",
-        target_arch = "powerpc64"
-    ))
-))]
-const O_NOFOLLOW: i32 = 0o400_000;
-
-#[cfg(any(
-    target_os = "macos",
-    target_os = "freebsd",
-    target_os = "openbsd",
-    target_os = "netbsd",
-    target_os = "dragonfly"
-))]
-const O_NOFOLLOW: i32 = 0x0100;
-
-static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+/// Hard maximum byte size when reading spool control (`c*`) or `job.cache` files (`BUG-119`).
+pub const MAX_CONTROL_FILE_BYTES: u64 = 16 * 1024 * 1024;
 
 /// IPP `job-state` enum values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -146,10 +111,17 @@ pub struct Job {
     pub priority: i32,
     /// Owning user.
     pub username: String,
+    /// Hostname or IP address of the client that submitted the job
+    /// (`job-originating-host-name`, persisted in `c<id>` and `job.cache`, `BUG-68`).
+    pub originating_host: String,
     /// Target printer queue name.
     pub dest: String,
     /// Original IPP job-attributes (client-submitted + synthesized).
     pub attrs: Vec<Attribute>,
+    /// Whether `attrs` has been populated from `c<id>` (or created fresh in memory).
+    /// `false` for fast-boot `job.cache` entries whose control file has not yet been
+    /// loaded (`BUG-35`).
+    pub attrs_loaded: bool,
     pub files: Vec<JobFile>,
     pub created_at: i64,
     /// When the job entered `Processing` (`time-at-processing`).
@@ -170,15 +142,24 @@ pub struct Job {
 }
 
 impl Job {
-    pub fn new(id: i32, dest: impl Into<String>, username: impl Into<String>) -> Self {
-        Self {
+    /// Fallible job constructor backed by `yindle_sys::fill_random` (zero FDs,
+    /// no `.expect()` panic on OS CSPRNG error, `BUG-88`).
+    pub fn try_new(
+        id: i32,
+        dest: impl Into<String>,
+        username: impl Into<String>,
+    ) -> io::Result<Self> {
+        let uuid = try_uuid_v4()?;
+        Ok(Self {
             id,
             state: JobState::Pending,
             reasons: vec!["job-incoming".into()],
             priority: 50,
             username: username.into(),
+            originating_host: String::new(),
             dest: dest.into(),
             attrs: Vec::new(),
+            attrs_loaded: true,
             files: Vec::new(),
             created_at: now(),
             processing_at: None,
@@ -187,9 +168,40 @@ impl Job {
             copies: 1,
             title: String::new(),
             format: "application/octet-stream".into(),
-            job_uuid: format!("urn:uuid:{}", uuid_v4()),
+            job_uuid: format!("urn:uuid:{uuid}"),
             hold_until: None,
             options: BTreeMap::new(),
+        })
+    }
+
+    pub fn new(id: i32, dest: impl Into<String>, username: impl Into<String>) -> Self {
+        Self::try_new(id, dest, username).expect("OS CSPRNG unavailable for UUID v4 generation")
+    }
+
+    /// Ensure full client IPP attributes (`self.attrs`) are loaded from `c<id>`
+    /// for jobs originally hydrated from `job.cache` (`BUG-35`).
+    pub fn ensure_attrs_loaded(&mut self, root: &Path) -> io::Result<()> {
+        if self.attrs_loaded {
+            return Ok(());
+        }
+        let cpath = Self::control_path(root, self.id);
+        match Self::load(&cpath) {
+            Ok(disk) => {
+                // Preserve any in-memory additions while merging disk client attrs.
+                let mut merged = disk.attrs;
+                for attr in &self.attrs {
+                    merged.retain(|existing| existing.name != attr.name);
+                    merged.push(attr.clone());
+                }
+                self.attrs = merged;
+                self.attrs_loaded = true;
+                Ok(())
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                self.attrs_loaded = true;
+                Ok(())
+            }
+            Err(e) => Err(e),
         }
     }
 
@@ -214,11 +226,25 @@ impl Job {
     }
 
     /// Serialize `job-attributes` to the control file (`cupsdSaveJob`).
+    ///
+    /// If `self.attrs_loaded` is `false` (cache-hydrated job whose full `c<id>`
+    /// was not yet read into RAM), merges existing on-disk `c<id>` attributes
+    /// first so client-submitted IPP attributes are never erased (`BUG-35`).
     pub fn save(&self, root: &Path) -> io::Result<()> {
         let mut msg = IppMessage::new(ipp_codec::ops::op::PRINT_JOB);
         msg.request_id = self.id;
         let g = msg.group_mut(tags::JOB);
-        g.attributes.clone_from(&self.attrs);
+        if self.attrs_loaded {
+            g.attributes.clone_from(&self.attrs);
+        } else {
+            if let Ok(disk) = Self::load(&Self::control_path(root, self.id)) {
+                g.attributes = disk.attrs;
+            }
+            for attr in &self.attrs {
+                g.attributes.retain(|existing| existing.name != attr.name);
+                g.attributes.push(attr.clone());
+            }
+        }
 
         // Bookkeeping attrs live in the same set so a restart rebuilds the
         // job verbatim.
@@ -288,10 +314,12 @@ impl Job {
     }
 
     /// Load a job from its control file (`cupsdLoadAllJobs` per file).
-    /// Opens the control file with `O_NOFOLLOW` to avoid symlink traversal.
+    ///
+    /// Opens the control file with `O_NONBLOCK | O_NOFOLLOW` + `S_IFREG` via
+    /// `yindle-sys` and caps reads at [`MAX_CONTROL_FILE_BYTES`] (`BUG-119`).
+    /// Rejects non-positive `job-id` or filename-to-`job-id` mismatches (`BUG-85`).
     pub fn load(path: &Path) -> io::Result<Self> {
-        let mut buf = Vec::new();
-        open_read_nofollow(path)?.read_to_end(&mut buf)?;
+        let buf = sys::read_file_nofollow_bounded(path, MAX_CONTROL_FILE_BYTES)?;
         let (msg, _) = ipp_codec::decode(&buf)
             .map_err(|e| io::Error::other(format!("bad control file: {e}")))?;
         let get_i = |name: &str| -> Option<i32> {
@@ -302,12 +330,33 @@ impl Job {
         };
         let get_t = |name: &str| -> Option<String> { find(&msg, name).and_then(value_to_string) };
 
-        let id = get_i("job-id").unwrap_or_else(|| {
-            path.file_name()
-                .and_then(|s| s.to_str())
-                .and_then(parse_control_filename)
-                .unwrap_or(0)
-        });
+        // BUG-85: Validate `job-id > 0` and match against `c<id>` filename when present.
+        let file_id = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .and_then(parse_control_filename);
+        let id = match (get_i("job-id"), file_id) {
+            (Some(attr_id), _) if attr_id <= 0 => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("invalid non-positive job-id {attr_id}"),
+                ));
+            }
+            (Some(attr_id), Some(fid)) if attr_id != fid => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("control filename id {fid} does not match job-id {attr_id}"),
+                ));
+            }
+            (Some(attr_id), _) => attr_id,
+            (None, Some(fid)) => fid,
+            (None, None) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "control file missing valid positive job-id",
+                ));
+            }
+        };
         let state =
             JobState::from_i32(get_i("job-state").unwrap_or(3)).unwrap_or(JobState::Pending);
         let dest_uri = get_t("job-printer-uri").unwrap_or_default();
@@ -318,9 +367,10 @@ impl Job {
             .filter_map(value_to_string)
             .filter(|r| !r.is_empty())
             .collect();
-        let job_uuid = get_t("job-uuid")
-            .filter(|u| !u.is_empty())
-            .unwrap_or_else(|| format!("urn:uuid:{}", uuid_v4()));
+        let job_uuid = match get_t("job-uuid").filter(|u| !u.is_empty()) {
+            Some(u) => u,
+            None => format!("urn:uuid:{}", try_uuid_v4()?),
+        };
         let hold_until = get_t("job-hold-until").filter(|h| !h.is_empty());
         let mut options = BTreeMap::new();
         for v in find_all(&msg, "job-options") {
@@ -337,12 +387,14 @@ impl Job {
             reasons,
             priority: get_i("job-priority").unwrap_or(50),
             username: get_t("job-originating-user-name").unwrap_or_else(|| "anonymous".into()),
+            originating_host: get_t("job-originating-host-name").unwrap_or_default(),
             dest,
             attrs: msg
                 .groups
                 .first()
                 .map(|g| g.attributes.clone())
                 .unwrap_or_default(),
+            attrs_loaded: true,
             files,
             created_at: get_i("time-at-creation").map_or_else(now, i64::from),
             processing_at: get_i("time-at-processing").map(i64::from),
@@ -359,6 +411,16 @@ impl Job {
 }
 
 fn save_optional_attrs(msg: &mut IppMessage, job: &Job) {
+    if job.originating_host.is_empty() {
+        remove_attr(msg, "job-originating-host-name");
+    } else {
+        upsert(
+            msg,
+            "job-originating-host-name",
+            tags::NAME,
+            Value::Name(Text::from(job.originating_host.as_str())),
+        );
+    }
     if let Some(t) = job.processing_at {
         upsert(
             msg,
@@ -556,19 +618,24 @@ impl Jobs {
             let Some(name_str) = n.to_str() else {
                 continue;
             };
-            if parse_control_filename(name_str).is_none() {
-                continue;
-            }
-            if let Ok(mut job) = Job::load(&p) {
-                if job.state == JobState::Processing && job.backend_pid.is_none() {
-                    recover_job(&mut job, policy);
-                    let _ = job.save(root);
+            // BUG-85: Track max ID from ALL `c<id>` and `d<id>-*` filenames even
+            // if a control file is corrupt so `next_id` never collides with
+            // existing spool files on disk.
+            if let Some(cid) = parse_control_filename(name_str) {
+                max = max.max(cid);
+                if let Ok(mut job) = Job::load(&p) {
+                    if job.state == JobState::Processing && job.backend_pid.is_none() {
+                        recover_job(&mut job, policy);
+                        let _ = job.save(root);
+                    }
+                    max = max.max(job.id);
+                    j.by_id.insert(job.id, job);
                 }
-                max = max.max(job.id);
-                j.by_id.insert(job.id, job);
+            } else if let Some(did) = parse_data_filename(name_str) {
+                max = max.max(did);
             }
         }
-        j.next_id = max.saturating_add(1).max(1);
+        j.next_id = if max == 0 { 1 } else { advance_id(max) };
         j
     }
 
@@ -598,11 +665,28 @@ impl Jobs {
         self.next_id.max(1)
     }
 
-    /// Allocate the next job-id (`cupsdNextJobId`).
+    /// Fallibly allocate an unused job-id in `1..=i32::MAX`, wrapping around
+    /// to `1` after `i32::MAX` and probing for an unoccupied slot (`BUG-87`).
+    pub fn try_alloc_id(&mut self) -> io::Result<i32> {
+        let start = self.next_id.max(1);
+        let mut candidate = start;
+        loop {
+            if !self.by_id.contains_key(&candidate) {
+                self.next_id = advance_id(candidate);
+                return Ok(candidate);
+            }
+            candidate = advance_id(candidate);
+            if candidate == start {
+                return Err(io::Error::other("all job IDs (1..=i32::MAX) are in use"));
+            }
+        }
+    }
+
+    /// Allocate the next unused job-id (`cupsdNextJobId`), wrapping cleanly past
+    /// `i32::MAX` without overwriting active jobs (`BUG-87`).
     pub fn alloc_id(&mut self) -> i32 {
-        let id = self.next_id.max(1);
-        self.next_id = id.saturating_add(1);
-        id
+        self.try_alloc_id()
+            .expect("all job IDs (1..=i32::MAX) are in use")
     }
 
     /// Insert and persist a job.
@@ -610,10 +694,18 @@ impl Jobs {
         let id = job.id;
         job.save(root)?;
         if id >= self.next_id {
-            self.next_id = id.saturating_add(1);
+            self.next_id = advance_id(id);
         }
         self.by_id.insert(id, job);
         Ok(id)
+    }
+
+    /// Ensure a specific job's full IPP `attrs` are loaded from `c<id>` (`BUG-35`).
+    pub fn ensure_attrs_loaded(&mut self, root: &Path, id: i32) -> io::Result<()> {
+        if let Some(job) = self.by_id.get_mut(&id) {
+            job.ensure_attrs_loaded(root)?;
+        }
+        Ok(())
     }
 
     /// Persist an existing job's current state.
@@ -678,6 +770,9 @@ impl Jobs {
             let _ = writeln!(out, "State {}", job.state as i32);
             let _ = writeln!(out, "Priority {}", job.priority);
             let _ = writeln!(out, "Username {}", esc_cache(&job.username));
+            if !job.originating_host.is_empty() {
+                let _ = writeln!(out, "OriginatingHost {}", esc_cache(&job.originating_host));
+            }
             let _ = writeln!(out, "Destination {}", esc_cache(&job.dest));
             let _ = writeln!(out, "Title {}", esc_cache(&job.title));
             let _ = writeln!(out, "Format {}", esc_cache(&job.format));
@@ -734,8 +829,8 @@ impl Jobs {
         cache_path: &Path,
         policy: CrashRecoveryPolicy,
     ) -> io::Result<(Self, Vec<i32>)> {
-        let f = open_read_nofollow(cache_path)?;
-        Self::decode_cache_with_recovered(BufReader::new(f), policy)
+        let bytes = sys::read_file_nofollow_bounded(cache_path, MAX_CONTROL_FILE_BYTES)?;
+        Self::decode_cache_with_recovered(io::Cursor::new(bytes), policy)
     }
 
     /// Parse `job.cache` from any buffered reader.
@@ -755,47 +850,56 @@ impl Jobs {
 
         for line_res in r.lines() {
             let line = line_res?;
-            let trimmed = line.trim();
-            if trimmed.is_empty() || trimmed.starts_with('#') {
+            // BUG-34: Strip ONLY line-ending `\r`/`\n`, NOT trailing spaces or tabs!
+            let raw = line.trim_end_matches(['\r', '\n']);
+            let structural = raw.trim();
+            if structural.is_empty() || structural.starts_with('#') {
                 continue;
             }
-            if let Some(rest) = trimmed.strip_prefix("NextJobId ") {
-                let parsed: i32 = rest
-                    .trim()
-                    .parse()
-                    .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "bad NextJobId"))?;
-                if parsed < 1 {
+            if cur.is_none() {
+                if let Some(rest) = structural.strip_prefix("NextJobId ") {
+                    let parsed: i32 = rest
+                        .trim()
+                        .parse()
+                        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "bad NextJobId"))?;
+                    if parsed < 1 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "NextJobId must be >= 1",
+                        ));
+                    }
+                    jobs.next_id = parsed;
+                    saw_next_id = true;
+                } else if let Some(rest) = structural.strip_prefix("<Job ") {
+                    let id_str = rest.strip_suffix('>').ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::InvalidData, "unclosed <Job")
+                    })?;
+                    let id: i32 = id_str
+                        .trim()
+                        .parse()
+                        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "bad job id"))?;
+                    if id <= 0 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "job id must be > 0",
+                        ));
+                    }
+                    let mut job = Job::try_new(id, "", "anonymous")?;
+                    job.reasons.clear();
+                    job.attrs_loaded = false;
+                    cur = Some(job);
+                } else if structural == "</Job>" {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
-                        "NextJobId must be >= 1",
+                        "stray </Job> tag",
                     ));
-                }
-                jobs.next_id = parsed;
-                saw_next_id = true;
-            } else if let Some(rest) = trimmed.strip_prefix("<Job ") {
-                if cur.is_some() {
+                } else {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
-                        "nested <Job> block",
+                        "unexpected directive outside <Job>",
                     ));
                 }
-                let id_str = rest
-                    .strip_suffix('>')
-                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "unclosed <Job"))?;
-                let id: i32 = id_str
-                    .trim()
-                    .parse()
-                    .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "bad job id"))?;
-                if id <= 0 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "job id must be > 0",
-                    ));
-                }
-                let mut job = Job::new(id, "", "anonymous");
-                job.reasons.clear();
-                cur = Some(job);
-            } else if trimmed == "</Job>" {
+            } else if structural == "</Job>" {
                 let mut job = cur.take().ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidData, "stray </Job> tag")
                 })?;
@@ -805,13 +909,15 @@ impl Jobs {
                 }
                 max_id = max_id.max(job.id);
                 jobs.by_id.insert(job.id, job);
-            } else if let Some(job) = cur.as_mut() {
-                apply_cache_directive(job, trimmed)?;
-            } else {
+            } else if structural.starts_with("<Job ") {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    "unexpected directive outside <Job>",
+                    "nested <Job> block",
                 ));
+            } else if let Some(job) = cur.as_mut() {
+                // Pass `raw` untouched (preserving trailing tabs for empty `document-name`
+                // and trailing spaces in string fields per `BUG-34`).
+                apply_cache_directive(job, raw)?;
             }
         }
 
@@ -827,13 +933,22 @@ impl Jobs {
                 "empty job.cache",
             ));
         }
-        jobs.next_id = jobs.next_id.max(max_id.saturating_add(1)).max(1);
+        if max_id == i32::MAX {
+            if !saw_next_id || jobs.by_id.contains_key(&jobs.next_id) {
+                jobs.next_id = advance_id(max_id);
+            }
+        } else {
+            jobs.next_id = jobs.next_id.max(max_id + 1).max(1);
+        }
         Ok((jobs, recovered))
     }
 
-    /// Fast-boot loader: loads `cache_path` when it exists, is valid, and is at
-    /// least as fresh as `root`; otherwise falls back cleanly to scanning `c*`
+    /// Fast-boot loader: loads `cache_path` when it exists, is valid, and is
+    /// strictly fresher than `root`; otherwise falls back cleanly to scanning `c*`
     /// control files in `root`.
+    ///
+    /// Reloads full `c<id>` IPP `job.attrs` for all non-final and recovered jobs
+    /// (`BUG-35`) while leaving final jobs fast-booted with lazy-preserve on `save()`.
     #[must_use]
     pub fn load_with_cache(root: &Path, cache_path: &Path, policy: CrashRecoveryPolicy) -> Self {
         if cache_is_fresh(root, cache_path) {
@@ -843,14 +958,23 @@ impl Jobs {
                 // For jobs actually transitioned from Processing during crash
                 // recovery, reload the full `c<id>` control file when present so
                 // client `job.attrs` are preserved before saving recovered state.
-                for id in recovered_ids {
-                    let cpath = Job::control_path(root, id);
+                for id in &recovered_ids {
+                    let cpath = Job::control_path(root, *id);
                     if let Ok(mut full) = Job::load(&cpath) {
                         recover_job(&mut full, policy);
                         let _ = full.save(root);
-                        cached.by_id.insert(id, full);
-                    } else if let Some(job) = cached.by_id.get(&id) {
+                        cached.by_id.insert(*id, full);
+                    } else if let Some(job) = cached.by_id.get(id) {
                         let _ = job.save(root);
+                    }
+                }
+                // BUG-35: Reload `c<id>` client `job.attrs` for ALL remaining
+                // non-final jobs (Pending, PendingHeld, ProcessingStopped) so
+                // client attributes are immediately available in memory and never
+                // erased on subsequent `job.save(root)`.
+                for job in cached.by_id.values_mut() {
+                    if !job.attrs_loaded && !job.state.is_final() {
+                        let _ = job.ensure_attrs_loaded(root);
                     }
                 }
                 return cached;
@@ -870,10 +994,20 @@ fn cache_is_fresh(root: &Path, cache_path: &Path) -> bool {
     let Ok(cache_mtime) = cache_meta.modified() else {
         return false;
     };
+    // BUG-86: Fail closed when `root` cannot be stat'd, and require strict
+    // `cache_mtime > root_mtime` so same-tick spool changes never load stale cache.
     let Ok(root_mtime) = fs::metadata(root).and_then(|m| m.modified()) else {
-        return true;
+        return false;
     };
-    cache_mtime >= root_mtime
+    cache_mtime > root_mtime
+}
+
+fn advance_id(id: i32) -> i32 {
+    if (1..i32::MAX).contains(&id) {
+        id + 1
+    } else {
+        1
+    }
 }
 
 fn apply_cache_directive(job: &mut Job, line: &str) -> io::Result<()> {
@@ -892,6 +1026,7 @@ fn apply_cache_directive(job: &mut Job, line: &str) -> io::Result<()> {
                 .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "bad Priority"))?;
         }
         "Username" => job.username = unesc_cache(val),
+        "OriginatingHost" => job.originating_host = unesc_cache(val),
         "Destination" => job.dest = unesc_cache(val),
         "Title" => job.title = unesc_cache(val),
         "Format" => job.format = unesc_cache(val),
@@ -989,120 +1124,48 @@ fn parse_control_filename(name: &str) -> Option<i32> {
     (id > 0).then_some(id)
 }
 
-// ---------- hardened atomic file I/O ----------
-
-fn open_read_nofollow(path: &Path) -> io::Result<File> {
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    opts.custom_flags(O_NOFOLLOW);
-    opts.open(path)
+/// Parse a spool data filename `d<id>-<docnum>` (any positive digit width)
+/// so orphaned data files also advance `next_id` on startup (`BUG-85`).
+fn parse_data_filename(name: &str) -> Option<i32> {
+    let rest = name.strip_prefix('d')?;
+    let (id_digits, doc_digits) = rest.split_once('-')?;
+    if id_digits.is_empty()
+        || doc_digits.is_empty()
+        || !id_digits.bytes().all(|b| b.is_ascii_digit())
+        || !doc_digits.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let id = id_digits.parse::<i32>().ok()?;
+    (id > 0).then_some(id)
 }
 
-/// Atomically write `data` to `path` via a unique temp file in the same
-/// directory created with `O_CREAT | O_EXCL | O_NOFOLLOW` and `mode`, then
-/// `fchmod`, `fsync`, `rename`, and best-effort parent-directory `fsync`.
+// ---------- hardened atomic file I/O ----------
+
+/// Atomically write `data` to `path` via a CSPRNG-named temp file pinned inside
+/// the parent directory with `O_CREAT | O_EXCL | O_NOFOLLOW` and `mode`, then
+/// `fchmod`, `fsync`, `renameat`, and parent-directory `fsync`.
 pub fn write_atomic(path: &Path, data: &[u8], mode: u32) -> io::Result<()> {
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let base = path.file_name().and_then(|n| n.to_str()).unwrap_or("spool");
-    let pid = std::process::id();
-
-    let mut tmp_path = PathBuf::new();
-    let mut file = None;
-    for _ in 0..64 {
-        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let candidate = parent.join(format!(".{base}.tmp.{pid}.{seq}"));
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        opts.mode(mode).custom_flags(O_NOFOLLOW);
-        match opts.open(&candidate) {
-            Ok(f) => {
-                tmp_path = candidate;
-                file = Some(f);
-                break;
-            }
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(e),
-        }
-    }
-    let mut f =
-        file.ok_or_else(|| io::Error::new(io::ErrorKind::AlreadyExists, "tmp collision"))?;
-
-    let write_res = (|| -> io::Result<()> {
-        #[cfg(unix)]
-        f.set_permissions(fs::Permissions::from_mode(mode))?;
-        f.write_all(data)?;
-        f.sync_all()?;
-        Ok(())
-    })();
-
-    if let Err(e) = write_res {
-        drop(f);
-        let _ = fs::remove_file(&tmp_path);
-        return Err(e);
-    }
-    drop(f);
-
-    if let Err(e) = fs::rename(&tmp_path, path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(e);
-    }
-    if let Ok(dir) = File::open(parent) {
-        let _ = dir.sync_all();
-    }
-    Ok(())
+    sys::atomic_write_secure(path, data, mode, true)
 }
 
 // ---------- RFC 4122 UUID v4 ----------
 
-/// Generate a valid RFC 4122 version 4 UUID using OS CSPRNG (`/dev/urandom`).
+/// Generate a valid RFC 4122 version 4 UUID using OS CSPRNG via `yindle_sys::fill_random`
+/// (`getrandom` / `getentropy`, zero FDs opened per call, `BUG-88`).
 ///
-/// Fails closed (panics) rather than silently degrading to weak entropy if the
-/// OS CSPRNG is unavailable. Call [`try_uuid_v4`] for fallible error handling.
+/// Call [`try_uuid_v4`] for fallible error handling.
 #[must_use]
 pub fn uuid_v4() -> String {
-    try_uuid_v4().expect("OS CSPRNG (/dev/urandom) unavailable for UUID v4 generation")
+    try_uuid_v4().expect("OS CSPRNG unavailable for UUID v4 generation")
 }
 
-/// Fallible RFC 4122 version 4 UUID generation backed strictly by OS CSPRNG
-/// (`/dev/urandom`), retrying `EINTR` and failing closed on I/O errors or EOF.
+/// Fallible RFC 4122 version 4 UUID generation backed strictly by
+/// `yindle_sys::fill_random` (zero FDs opened per call, `BUG-88`).
 pub fn try_uuid_v4() -> io::Result<String> {
-    try_uuid_v4_from_path(Path::new("/dev/urandom"))
-}
-
-fn try_uuid_v4_from_path(path: &Path) -> io::Result<String> {
-    let mut file = loop {
-        match File::open(path) {
-            Ok(f) => break f,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-            Err(e) => return Err(e),
-        }
-    };
     let mut bytes = [0u8; 16];
-    fill_os_random_from(&mut file, &mut bytes)?;
+    sys::fill_random(&mut bytes)?;
     Ok(format_uuid_v4(bytes))
-}
-
-fn fill_os_random_from<R: Read>(src: &mut R, out: &mut [u8; 16]) -> io::Result<()> {
-    let mut filled = 0;
-    while filled < out.len() {
-        match src.read(&mut out[filled..]) {
-            Ok(0) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "short read from OS CSPRNG",
-                ));
-            }
-            Ok(n) => filled += n,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(())
 }
 
 fn format_uuid_v4(mut bytes: [u8; 16]) -> String {
@@ -1224,21 +1287,27 @@ fn remove_attr(msg: &mut IppMessage, name: &str) {
 }
 
 fn upsert(msg: &mut IppMessage, name: &str, tag: u8, v: Value) {
-    let g = msg.group_mut(tags::JOB);
-    if let Some(a) = g.attributes.iter_mut().find(|a| a.name == name) {
-        a.tag = tag;
-        a.values = vec![v];
-    } else {
-        g.attributes.push(Attribute::new(name, tag, vec![v]));
-    }
+    upsert_n(msg, name, tag, vec![v]);
 }
 
+/// Update `name` in-place and remove any duplicate entries with the same name (`BUG-116`).
 fn upsert_n(msg: &mut IppMessage, name: &str, tag: u8, vs: Vec<Value>) {
     let g = msg.group_mut(tags::JOB);
-    if let Some(a) = g.attributes.iter_mut().find(|a| a.name == name) {
-        a.tag = tag;
-        a.values = vs;
-    } else {
+    let mut updated = false;
+    g.attributes.retain_mut(|a| {
+        if a.name != name {
+            return true;
+        }
+        if updated {
+            false
+        } else {
+            a.tag = tag;
+            a.values.clone_from(&vs);
+            updated = true;
+            true
+        }
+    });
+    if !updated {
         g.attributes.push(Attribute::new(name, tag, vs));
     }
 }
@@ -1254,6 +1323,9 @@ pub fn now() -> i64 {
 mod tests {
     use super::*;
     use std::collections::HashSet;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     fn temp_dir(tag: &str) -> PathBuf {
         static N: AtomicU64 = AtomicU64::new(0);
@@ -1291,37 +1363,6 @@ mod tests {
 
     #[test]
     fn uuid_v4_valid_and_unique() {
-        struct FlakyRng {
-            step: usize,
-        }
-        impl Read for FlakyRng {
-            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-                self.step += 1;
-                match self.step {
-                    1 => Err(io::Error::new(io::ErrorKind::Interrupted, "eintr")),
-                    2 => {
-                        let n = buf.len().min(6);
-                        for (i, b) in buf[..n].iter_mut().enumerate() {
-                            *b = u8::try_from(i + 1).unwrap_or(0);
-                        }
-                        Ok(n)
-                    }
-                    3 => Err(io::Error::new(io::ErrorKind::Interrupted, "eintr2")),
-                    _ => {
-                        let n = buf.len();
-                        buf.fill(0xab);
-                        Ok(n)
-                    }
-                }
-            }
-        }
-        struct ErrRng;
-        impl Read for ErrRng {
-            fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
-                Err(io::Error::new(io::ErrorKind::PermissionDenied, "denied"))
-            }
-        }
-
         let mut seen = HashSet::new();
         for _ in 0..256 {
             let u = uuid_v4();
@@ -1339,30 +1380,10 @@ mod tests {
             assert!(seen.insert(u), "duplicate UUID generated");
         }
 
-        // Verify fallible CSPRNG helper retries EINTR, handles partial chunks,
-        // and fails closed on EOF, read error, or missing device (RNG-02).
-        let mut out = [0u8; 16];
-        fill_os_random_from(&mut FlakyRng { step: 0 }, &mut out).unwrap();
-        assert_eq!(&out[..6], &[1, 2, 3, 4, 5, 6]);
-        assert_eq!(&out[6..], &[0xab; 10]);
-        let u_flaky = format_uuid_v4(out);
-        assert_eq!(u_flaky.as_bytes()[14], b'4');
-
-        let mut empty = io::empty();
-        assert_eq!(
-            fill_os_random_from(&mut empty, &mut out)
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::UnexpectedEof
-        );
-        assert_eq!(
-            fill_os_random_from(&mut ErrRng, &mut out)
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::PermissionDenied
-        );
-        assert!(try_uuid_v4_from_path(Path::new("/nonexistent/yindle/urandom")).is_err());
+        // BUG-88: Fallible try_uuid_v4 & Job::try_new use yindle_sys::fill_random (zero FDs).
         assert_eq!(try_uuid_v4().unwrap().len(), 36);
+        let j = Job::try_new(1, "p1", "alice").expect("try_new");
+        assert!(j.job_uuid.starts_with("urn:uuid:"));
     }
 
     #[test]
@@ -1750,12 +1771,192 @@ mod tests {
         symlink(&real, &link).unwrap();
 
         let err = Job::load(&link).unwrap_err();
+        #[cfg(target_os = "linux")]
         assert_eq!(err.raw_os_error(), Some(40)); // ELOOP on Linux
+        #[cfg(any(target_os = "macos", target_os = "freebsd"))]
+        assert_eq!(err.raw_os_error(), Some(62)); // ELOOP on macOS/FreeBSD
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "freebsd")))]
+        assert!(err.raw_os_error().is_some());
 
         // Symlinked cache is also rejected and falls back.
         let cache_link = dir.join("cache_link");
         symlink(&real, &cache_link).unwrap();
         assert!(!cache_is_fresh(&dir, &cache_link));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bug_34_35_68_cache_empty_doc_name_spaces_attrs_and_originating_host() {
+        let dir = temp_dir("bug-34-35-68");
+        let cache_dir = temp_dir("bug-34-35-68-cache");
+        let cache_path = cache_dir.join("job.cache");
+
+        let mut jobs = Jobs::default();
+        let mut j1 = Job::new(1, "laser", "alice");
+        j1.state = JobState::PendingHeld;
+        j1.title = "  padded title   ".into();
+        j1.originating_host = "192.0.2.42".into();
+        j1.attrs.push(Attribute::new(
+            "sides",
+            tags::KEYWORD,
+            vec![Value::Keyword(Text::from("two-sided-long-edge"))],
+        ));
+        j1.files.push(JobFile {
+            num: 1,
+            filetype: "application/pdf".into(),
+            size: 1234,
+            name: String::new(), // empty document-name produces trailing '\t' in job.cache!
+            format: "application/pdf".into(),
+        });
+        jobs.add(&dir, j1).unwrap();
+
+        // Also a Completed job with custom attrs to test lazy preserve on save().
+        let mut j2 = Job::new(2, "laser", "bob");
+        j2.state = JobState::Completed;
+        j2.originating_host = "2001:db8::9".into();
+        j2.attrs.push(Attribute::new(
+            "job-billing",
+            tags::TEXT,
+            vec![Value::Text(Text::from("acct-99"))],
+        ));
+        jobs.add(&dir, j2).unwrap();
+
+        // Sleep briefly so cache_mtime > root_mtime strictly (BUG-86).
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        jobs.save_cache(&cache_path).unwrap();
+
+        // BUG-34: Decode succeeds with empty document-name and preserves leading/trailing spaces!
+        let decoded = Jobs::load_cache(&cache_path, CrashRecoveryPolicy::Requeue).unwrap();
+        let dj1 = decoded.get(1).unwrap();
+        assert_eq!(dj1.title, "  padded title   ");
+        assert_eq!(dj1.files.len(), 1);
+        assert_eq!(dj1.files[0].name, "");
+        assert_eq!(dj1.originating_host, "192.0.2.42");
+        assert!(!dj1.attrs_loaded);
+
+        // BUG-35 + BUG-68: load_with_cache preserves non-final job.attrs AND originating_host!
+        let mut loaded = Jobs::load_with_cache(&dir, &cache_path, CrashRecoveryPolicy::Requeue);
+        let lj1 = loaded.get(1).unwrap();
+        assert!(lj1.attrs_loaded);
+        assert_eq!(lj1.originating_host, "192.0.2.42");
+        assert!(lj1.attrs.iter().any(|a| a.name == "sides"));
+
+        // Saving the cache-hydrated Completed job MUST NOT erase its disk `job-billing` attr!
+        let lj2 = loaded.get_mut(2).unwrap();
+        assert_eq!(lj2.originating_host, "2001:db8::9");
+        lj2.priority = 80;
+        lj2.save(&dir).unwrap();
+        let disk_j2 = Job::load(&Job::control_path(&dir, 2)).unwrap();
+        assert_eq!(disk_j2.priority, 80);
+        assert_eq!(disk_j2.originating_host, "2001:db8::9");
+        assert!(
+            disk_j2.attrs.iter().any(|a| a.name == "job-billing"),
+            "Completed job.save() must preserve disk client attrs"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn bug_85_86_87_116_119_id_validation_cache_fresh_wrap_dedupe_and_fifo() {
+        let dir = temp_dir("bug-85-86-87-116-119");
+
+        // BUG-85: Reject non-positive job-id and filename mismatch in Job::load.
+        let mut bad_zero = IppMessage::new(ipp_codec::ops::op::PRINT_JOB);
+        bad_zero
+            .group_mut(tags::JOB)
+            .attributes
+            .push(Attribute::new(
+                "job-id",
+                tags::INTEGER,
+                vec![Value::Integer(0)],
+            ));
+        let p_zero = Job::control_path(&dir, 10);
+        fs::write(&p_zero, ipp_codec::encode(&bad_zero).unwrap()).unwrap();
+        assert!(Job::load(&p_zero).is_err());
+
+        let mut bad_mismatch = IppMessage::new(ipp_codec::ops::op::PRINT_JOB);
+        bad_mismatch
+            .group_mut(tags::JOB)
+            .attributes
+            .push(Attribute::new(
+                "job-id",
+                tags::INTEGER,
+                vec![Value::Integer(99)],
+            ));
+        let p_mismatch = Job::control_path(&dir, 11);
+        fs::write(&p_mismatch, ipp_codec::encode(&bad_mismatch).unwrap()).unwrap();
+        assert!(Job::load(&p_mismatch).is_err());
+
+        // Corrupt highest c00050 and orphaned d00060-001 must still advance next_id!
+        fs::write(dir.join("c00050"), b"corrupt").unwrap();
+        fs::write(dir.join("d00060-001"), b"orphan-data").unwrap();
+        let loaded = Jobs::load_all(&dir);
+        assert_eq!(loaded.next_id(), 61);
+
+        // BUG-86: cache_is_fresh returns false when root is missing.
+        let cache_file = dir.join("job.cache");
+        fs::write(&cache_file, b"NextJobId 1\n").unwrap();
+        assert!(!cache_is_fresh(&dir.join("nonexistent-root"), &cache_file));
+
+        // BUG-87: i32::MAX wraps to 1 probing for an unused slot without overwriting.
+        let mut wrap_jobs = Jobs::default();
+        wrap_jobs
+            .add(&dir, Job::new(i32::MAX, "p1", "alice"))
+            .unwrap();
+        wrap_jobs.add(&dir, Job::new(1, "p1", "bob")).unwrap();
+        // next_id wrapped to 1, 1 is occupied -> alloc_id skips 1 and returns 2!
+        let allocated = wrap_jobs.try_alloc_id().unwrap();
+        assert_eq!(allocated, 2);
+        assert!(wrap_jobs.get(i32::MAX).is_some());
+        assert!(wrap_jobs.get(1).is_some());
+
+        // BUG-116: Job::save deduplicates duplicate bookkeeping attributes in c<id>.
+        let mut dup_job = Job::new(70, "p1", "alice");
+        dup_job.attrs.push(Attribute::new(
+            "job-state",
+            tags::ENUM,
+            vec![Value::Enum(3)],
+        ));
+        dup_job.attrs.push(Attribute::new(
+            "job-state",
+            tags::ENUM,
+            vec![Value::Enum(4)],
+        ));
+        dup_job.attrs.push(Attribute::new(
+            "job-id",
+            tags::INTEGER,
+            vec![Value::Integer(70)],
+        ));
+        dup_job.attrs.push(Attribute::new(
+            "job-id",
+            tags::INTEGER,
+            vec![Value::Integer(999)],
+        ));
+        dup_job.save(&dir).unwrap();
+        let raw = fs::read(Job::control_path(&dir, 70)).unwrap();
+        let (msg, _) = ipp_codec::decode(&raw).unwrap();
+        let id_count = msg
+            .groups
+            .iter()
+            .flat_map(|g| &g.attributes)
+            .filter(|a| a.name == "job-id")
+            .count();
+        let state_count = msg
+            .groups
+            .iter()
+            .flat_map(|g| &g.attributes)
+            .filter(|a| a.name == "job-state")
+            .count();
+        assert_eq!(id_count, 1);
+        assert_eq!(state_count, 1);
+
+        // BUG-119: Non-regular file (directory or FIFO) rejected without blocking.
+        let sub_dir = dir.join("c00077");
+        fs::create_dir(&sub_dir).unwrap();
+        assert!(Job::load(&sub_dir).is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -30,11 +30,13 @@ pub mod security;
 pub mod status;
 
 use std::collections::HashMap;
-use std::io;
+use std::io::{self, PipeReader, Write as _};
+use std::os::fd::{OwnedFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{mpsc, Arc};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -48,19 +50,23 @@ pub use exit::{
 };
 pub use sandbox::{
     apply_current_process_sandbox, apply_sandbox_with_ops, build_cups_exec_args,
-    build_landlock_rules, is_allowed_backend_device_path, is_clean_abs_rule_path,
-    is_network_backend_scheme, resolve_backend_device_paths, sandbox_profile_name,
-    sandbox_profile_name_for_stage, LandlockContext, OsSandboxOps, SandboxConfig, SandboxOps,
-    SandboxReport, DEFAULT_FILTER_UMASK,
+    build_landlock_rules, has_custom_cups_exec_profile_overrides, is_allowed_backend_device_path,
+    is_clean_abs_rule_path, is_network_backend_scheme, render_cups_exec_profile,
+    resolve_backend_device_paths, sandbox_profile_name, sandbox_profile_name_for_stage,
+    LandlockContext, OsSandboxOps, SandboxConfig, SandboxOps, SandboxReport, DEFAULT_FILTER_UMASK,
 };
 pub use security::{
-    current_euid_egid, parse_proc_status_ids, resolve_trusted_executable, sanitize_env_value,
+    current_euid_egid, exec_verified_executable, is_prohibited_pipeline_env, is_valid_env_name,
+    open_trusted_executable, open_trusted_executable_with_upg, parse_proc_status_ids,
+    resolve_trusted_executable, resolve_trusted_executable_with_upg, sanitize_env_value,
     sanitize_extra_env, try_backend_for_uri, validate_program_name, validate_uri_scheme,
-    verify_executable_metadata, verify_executable_path, SecurityPolicy,
+    verify_directory_chain, verify_executable_metadata, verify_executable_metadata_with_upg,
+    verify_executable_path, verify_executable_path_with_upg, SecurityPolicy,
 };
 pub use status::{
     parse_kv_pairs, parse_page_event, parse_state_changes, parse_status_line, spawn_stderr_reader,
-    LogSeverity, PageEvent, StatBuf, StateChange, StatusEvent, StatusMessage, MAX_STATBUF_LINE,
+    spawn_stderr_reader_bounded, LogSeverity, PageEvent, StatBuf, StateChange, StatusEvent,
+    StatusMessage, DEFAULT_STATUS_CHANNEL_CAPACITY, MAX_STATBUF_LINE,
 };
 
 /// Safe default `PATH` injected into filter and backend subprocesses.
@@ -106,9 +112,18 @@ pub fn parse_ppd_filters(ppd: &str) -> Vec<PpdFilter> {
         } else {
             continue;
         };
-        let Some((_, val)) = rest.split_once(':') else {
+        // BUG-118: Require ':' or ASCII whitespace immediately after the keyword
+        // (and nothing other than whitespace before ':') so unrelated PPD keywords
+        // like `*cupsFilterPath:` never match.
+        if !rest.starts_with(':') && !rest.starts_with(|c: char| c.is_ascii_whitespace()) {
+            continue;
+        }
+        let Some((before_colon, val)) = rest.split_once(':') else {
             continue;
         };
+        if !before_colon.trim().is_empty() {
+            continue;
+        }
         let val = val.trim().trim_matches('"');
         let parts: Vec<&str> = val.split_whitespace().collect();
         let (src, dst, cost_str, prog) = if is_v2 {
@@ -187,10 +202,23 @@ pub struct SpawnOptions {
     pub security: SecurityPolicy,
     /// Sandboxing, privilege-drop, rlimit, nice, and `cups-exec` settings.
     pub sandbox: SandboxConfig,
-    /// Optional external channel to receive structured filter/backend stderr
-    /// [`StatusMessage`] events. When `None`, `Pipeline` creates an internal
-    /// channel accessible via [`Pipeline::take_status_receiver`] / [`Pipeline::drain_status_events`].
+    /// Optional backend-only [`cups_config::Sandboxing`] override (e.g.
+    /// `Some(Sandboxing::Off)` for `FileDevice Yes` `file://` queues) so untrusted
+    /// filters retain `sandbox.mode` (`CRYPTO-14`).
+    pub backend_sandbox_mode: Option<cups_config::Sandboxing>,
+    /// Optional per-file User Private Group `(uid, gid)` group-write allowance
+    /// (`0775`, never world-writable, ignored when `security.require_root_owner`
+    /// is `true`) for unprivileged developer builds (`CRYPTO-14`).
+    pub allow_upg_group_writable_for: Option<(u32, u32)>,
+    /// Optional external unbounded channel to receive structured filter/backend
+    /// stderr [`StatusMessage`] events (retained for backward compatibility; prefer
+    /// `status_sync_tx` for bounded backpressure per `BUG-15`).
     pub status_tx: Option<mpsc::Sender<StatusMessage>>,
+    /// Optional external bounded channel (`mpsc::sync_channel`) to receive
+    /// structured filter/backend stderr [`StatusMessage`] events (`BUG-15`).
+    /// When both `status_sync_tx` and `status_tx` are `None`, `Pipeline` creates an
+    /// internal bounded `sync_channel(DEFAULT_STATUS_CHANNEL_CAPACITY)`.
+    pub status_sync_tx: Option<mpsc::SyncSender<StatusMessage>>,
     /// Allocate a [`BackChannel`] OS pipe (`CUPS_BC_FD = 3`).
     pub enable_backchannel: bool,
     /// Allocate a [`SideChannel`] `AF_UNIX` `SOCK_DGRAM` socketpair (`CUPS_SC_FD = 4`).
@@ -238,7 +266,10 @@ impl Default for SpawnOptions {
         Self {
             security: SecurityPolicy::for_current_process(),
             sandbox: SandboxConfig::default(),
+            backend_sandbox_mode: None,
+            allow_upg_group_writable_for: None,
             status_tx: None,
+            status_sync_tx: None,
             enable_backchannel: true,
             enable_sidechannel: false,
             process_group: true,
@@ -277,6 +308,56 @@ impl SpawnOptions {
             ..Self::default()
         }
     }
+    /// Effective [`cups_config::Sandboxing`] mode for a stage (`backend_sandbox_mode`
+    /// overrides `sandbox.mode` only for backend stages, keeping filters confined per `CRYPTO-14`).
+    #[must_use]
+    pub const fn stage_sandbox_mode(&self, is_backend: bool) -> cups_config::Sandboxing {
+        if is_backend {
+            match self.backend_sandbox_mode {
+                Some(m) => m,
+                None => self.sandbox.mode,
+            }
+        } else {
+            self.sandbox.mode
+        }
+    }
+}
+
+/// Temporary `0o600` `cups-exec` profile file automatically unlinked on drop.
+struct TempProfileFile {
+    path: PathBuf,
+}
+
+impl TempProfileFile {
+    fn create(dir: Option<&Path>, contents: &str) -> io::Result<Self> {
+        let base_dir = dir
+            .filter(|d| is_clean_abs_rule_path(d) && d.is_dir())
+            .map_or_else(std::env::temp_dir, Path::to_path_buf);
+        let mut rand_bytes = [0u8; 16];
+        sys::fill_random(&mut rand_bytes)?;
+        let mut hex = String::with_capacity(32);
+        for b in rand_bytes {
+            use std::fmt::Write as _;
+            let _ = write!(hex, "{b:02x}");
+        }
+        let path = base_dir.join(format!("yindle-profile-{}-{hex}.conf", std::process::id()));
+        let mut file = sys::open_write_nofollow(&path, true, 0o600)?;
+        if let Err(e) = file.write_all(contents.as_bytes()) {
+            let _ = std::fs::remove_file(&path);
+            return Err(e);
+        }
+        Ok(Self { path })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempProfileFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
 }
 
 /// A running filter+backend pipeline — child handles in spawn order plus
@@ -288,10 +369,13 @@ pub struct Pipeline {
     pub backend: Child,
     pgid: Option<i32>,
     status_rx: Option<mpsc::Receiver<StatusMessage>>,
+    status_dropped: Arc<AtomicU64>,
     status_threads: Vec<JoinHandle<()>>,
     backchannel: Option<BackChannel>,
     sidechannel: Option<SideChannel>,
     backend_stdout: Option<ChildStdout>,
+    final_exit: Option<PipelineExit>,
+    _temp_profiles: Vec<TempProfileFile>,
 }
 
 impl Pipeline {
@@ -310,9 +394,15 @@ impl Pipeline {
     }
 
     /// Take ownership of the structured stderr [`StatusMessage`] receiver (if an
-    /// external `status_tx` was not supplied in [`SpawnOptions`]).
+    /// external `status_tx` / `status_sync_tx` was not supplied in [`SpawnOptions`]).
     pub fn take_status_receiver(&mut self) -> Option<mpsc::Receiver<StatusMessage>> {
         self.status_rx.take()
+    }
+
+    /// Number of stderr status messages dropped due to bounded channel backpressure (`BUG-15`).
+    #[must_use]
+    pub fn dropped_status_count(&self) -> u64 {
+        self.status_dropped.load(Ordering::Relaxed)
     }
 
     /// Drain all currently buffered status messages from the internal receiver.
@@ -328,24 +418,26 @@ impl Pipeline {
         out
     }
 
-    /// Borrow the allocated [`BackChannel`] pipe, if enabled.
+    /// Borrow the parent-side [`BackChannel`] pipe, if retained (returns `None`
+    /// once wired into child fd 3 and closed in the parent per `BUG-14`).
     #[must_use]
     pub const fn backchannel(&self) -> Option<&BackChannel> {
         self.backchannel.as_ref()
     }
 
-    /// Take ownership of the [`BackChannel`] pipe.
+    /// Take ownership of the parent-side [`BackChannel`] pipe, if retained.
     pub fn take_backchannel(&mut self) -> Option<BackChannel> {
         self.backchannel.take()
     }
 
-    /// Borrow the allocated [`SideChannel`] socketpair, if enabled.
+    /// Borrow the parent-side [`SideChannel`] socketpair, if retained (returns `None`
+    /// once wired into child fd 4 and closed in the parent per `BUG-14`).
     #[must_use]
     pub const fn sidechannel(&self) -> Option<&SideChannel> {
         self.sidechannel.as_ref()
     }
 
-    /// Take ownership of the [`SideChannel`] socketpair.
+    /// Take ownership of the parent-side [`SideChannel`] socketpair, if retained.
     pub fn take_sidechannel(&mut self) -> Option<SideChannel> {
         self.sidechannel.take()
     }
@@ -357,21 +449,50 @@ impl Pipeline {
 
     /// Wait for the backend and all filter stages to finish, join all stderr
     /// status reader threads, and return the classified [`PipelineExit`].
+    ///
+    /// Always reaps every child and joins all status threads even if an individual
+    /// `wait()` returns an error (`BUG-16`).
     pub fn wait_all(mut self) -> io::Result<PipelineExit> {
+        if let Some(exit) = self.final_exit.take() {
+            self.pgid = None;
+            self.join_status_threads();
+            return Ok(exit);
+        }
         // Drop any unread backend stdout pipe before waiting so a backend
         // writing >64 KiB to stdout cannot deadlock waiting for a reader.
         drop(self.backend_stdout.take());
-        let bstatus = self.backend.wait()?;
+
+        let mut first_err: Option<io::Error> = None;
+        let bstatus = match self.backend.wait() {
+            Ok(st) => Some(st),
+            Err(e) => {
+                first_err = Some(e);
+                None
+            }
+        };
         let mut filter_exits = Vec::with_capacity(self.filters.len());
         for (i, f) in self.filters.iter_mut().enumerate() {
-            let st = f.wait()?;
-            filter_exits.push(FilterExit::from_status(i, f.id(), st));
+            match f.wait() {
+                Ok(st) => filter_exits.push(FilterExit::from_status(i, f.id(), st)),
+                Err(e) => {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+            }
         }
+        self.pgid = None;
         self.join_status_threads();
-        Ok(PipelineExit {
-            backend: BackendExit::from_exit_status(bstatus),
+
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        let exit = PipelineExit {
+            backend: bstatus.map_or(BackendExit::Failed, BackendExit::from_exit_status),
             filters: filter_exits,
-        })
+        };
+        self.final_exit = Some(exit.clone());
+        Ok(exit)
     }
 
     /// Gracefully cancel the entire filter+backend job process group (`SIGTERM`,
@@ -383,26 +504,85 @@ impl Pipeline {
     }
 
     /// Testable variant of [`Self::kill_job`] accepting a custom [`SignalSender`].
+    ///
+    /// Repeat calls after the pipeline has been reaped return the cached
+    /// [`PipelineExit`] without firing signals against potentially recycled PIDs (`BUG-91`).
     pub fn kill_job_with_sender<S: SignalSender>(
         &mut self,
         kill_delay: Duration,
         sender: &mut S,
     ) -> io::Result<PipelineExit> {
+        if let Some(ref exit) = self.final_exit {
+            return Ok(exit.clone());
+        }
+        drop(self.backend_stdout.take());
+        let pgid = self.pgid.take();
         let res = exit::kill_children_gracefully(
-            self.pgid,
+            pgid,
             &mut self.filters,
             &mut self.backend,
             kill_delay,
             sender,
-        )?;
+        );
         self.join_status_threads();
-        Ok(res)
+        let exit = res?;
+        self.final_exit = Some(exit.clone());
+        Ok(exit)
     }
 
     fn join_status_threads(&mut self) {
         for handle in self.status_threads.drain(..) {
             let _ = handle.join();
         }
+    }
+}
+
+impl Drop for Pipeline {
+    fn drop(&mut self) {
+        drop(self.backend_stdout.take());
+        drop(self.status_rx.take());
+        drop(self.backchannel.take());
+        drop(self.sidechannel.take());
+
+        // Check whether any stage is still running before signaling the process
+        // group so already-waited pipelines never signal a recycled PGID (`BUG-16`, `BUG-91`).
+        let mut live_filters = vec![false; self.filters.len()];
+        let mut any_live = false;
+        for (i, f) in self.filters.iter_mut().enumerate() {
+            if matches!(f.try_wait(), Ok(None)) {
+                live_filters[i] = true;
+                any_live = true;
+            }
+        }
+        let backend_live = matches!(self.backend.try_wait(), Ok(None));
+        if backend_live {
+            any_live = true;
+        }
+
+        if any_live {
+            if let Some(g) = self.pgid.take() {
+                let _ = kill_process_group(g, KillSignal::Kill);
+            }
+            for (i, f) in self.filters.iter_mut().enumerate() {
+                if live_filters[i] {
+                    let _ = f.kill();
+                }
+            }
+            if backend_live {
+                let _ = self.backend.kill();
+            }
+            for (i, f) in self.filters.iter_mut().enumerate() {
+                if live_filters[i] {
+                    let _ = f.wait();
+                }
+            }
+            if backend_live {
+                let _ = self.backend.wait();
+            }
+        } else {
+            self.pgid = None;
+        }
+        self.join_status_threads();
     }
 }
 
@@ -414,7 +594,9 @@ pub struct FilterRun {
     pub stdout: Option<ChildStdout>,
     pgid: Option<i32>,
     status_rx: Option<mpsc::Receiver<StatusMessage>>,
+    status_dropped: Arc<AtomicU64>,
     status_threads: Vec<JoinHandle<()>>,
+    _temp_profiles: Vec<TempProfileFile>,
 }
 
 impl FilterRun {
@@ -429,17 +611,75 @@ impl FilterRun {
         self.status_rx.take()
     }
 
+    /// Number of stderr status messages dropped due to bounded channel backpressure (`BUG-15`).
+    #[must_use]
+    pub fn dropped_status_count(&self) -> u64 {
+        self.status_dropped.load(Ordering::Relaxed)
+    }
+
     /// Wait for every filter in the chain to finish and join status threads.
+    ///
+    /// Drops any unread `stdout` pipe first (`BUG-16`) so chains producing >64 KiB
+    /// never deadlock, and reaps every filter + joins all status threads before
+    /// returning any error.
     pub fn wait_all(mut self) -> io::Result<Vec<FilterExit>> {
+        drop(self.stdout.take());
+        let mut first_err: Option<io::Error> = None;
         let mut exits = Vec::with_capacity(self.filters.len());
         for (i, f) in self.filters.iter_mut().enumerate() {
-            let st = f.wait()?;
-            exits.push(FilterExit::from_status(i, f.id(), st));
+            match f.wait() {
+                Ok(st) => exits.push(FilterExit::from_status(i, f.id(), st)),
+                Err(e) => {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+            }
+        }
+        self.pgid = None;
+        for handle in self.status_threads.drain(..) {
+            let _ = handle.join();
+        }
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        Ok(exits)
+    }
+}
+
+impl Drop for FilterRun {
+    fn drop(&mut self) {
+        drop(self.stdout.take());
+        drop(self.status_rx.take());
+
+        let mut live_filters = vec![false; self.filters.len()];
+        let mut any_live = false;
+        for (i, f) in self.filters.iter_mut().enumerate() {
+            if matches!(f.try_wait(), Ok(None)) {
+                live_filters[i] = true;
+                any_live = true;
+            }
+        }
+        if any_live {
+            if let Some(g) = self.pgid.take() {
+                let _ = kill_process_group(g, KillSignal::Kill);
+            }
+            for (i, f) in self.filters.iter_mut().enumerate() {
+                if live_filters[i] {
+                    let _ = f.kill();
+                }
+            }
+            for (i, f) in self.filters.iter_mut().enumerate() {
+                if live_filters[i] {
+                    let _ = f.wait();
+                }
+            }
+        } else {
+            self.pgid = None;
         }
         for handle in self.status_threads.drain(..) {
             let _ = handle.join();
         }
-        Ok(exits)
     }
 }
 
@@ -642,6 +882,7 @@ impl JobSpec {
     }
 
     /// Resolve and spawn the full filter+backend pipeline with explicit [`SpawnOptions`].
+    #[allow(clippy::too_many_lines)]
     pub fn spawn_with_options(
         &self,
         chain: &[mime_db::Conv],
@@ -649,42 +890,97 @@ impl JobSpec {
     ) -> io::Result<Pipeline> {
         // Validate backend URI scheme & executable BEFORE spawning any filters so
         // invalid URIs/backends fail fast without side effects.
+        // CRYPTO-36: `self.backend`, when non-empty, MUST match `expected_backend`
+        // derived from `self.device_uri` so network sandbox policy cannot diverge.
         let expected_backend = try_backend_for_uri(&self.device_uri)?;
         let backend_name = if self.backend.is_empty() {
             expected_backend.as_str()
         } else {
             validate_program_name(&self.backend)?;
-            self.backend.as_str()
+            if self.backend != expected_backend {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "backend '{}' does not match device URI backend '{}'",
+                        self.backend, expected_backend
+                    ),
+                ));
+            }
+            expected_backend.as_str()
         };
-        let bprog = resolve_trusted_executable(&self.backend_dir, backend_name, &opts.security)?;
-        let active_filters = self.resolve_active_filters(chain, &opts.security)?;
-        let cups_exec = resolve_cups_exec(opts, &self.filter_dir)?;
+        let bprog = resolve_trusted_executable_with_upg(
+            &self.backend_dir,
+            backend_name,
+            &opts.security,
+            opts.allow_upg_group_writable_for,
+        )?;
+        let active_filters = self.resolve_active_filters_with_upg(
+            chain,
+            &opts.security,
+            opts.allow_upg_group_writable_for,
+        )?;
+
+        let filter_mode = opts.stage_sandbox_mode(false);
+        let backend_mode = opts.stage_sandbox_mode(true);
+        let filter_cups_exec = if active_filters.is_empty() {
+            None
+        } else {
+            resolve_cups_exec_for_mode(opts, filter_mode, &self.filter_dir, &self.backend_dir)?
+        };
+        let backend_cups_exec =
+            resolve_cups_exec_for_mode(opts, backend_mode, &self.filter_dir, &self.backend_dir)?;
 
         let (eff_user, _) = current_euid_egid();
         if !active_filters.is_empty() {
-            validate_stage_privilege_drop(eff_user, false, &opts.sandbox, cups_exec.is_some())?;
+            let mut f_sb = opts.sandbox.clone();
+            f_sb.mode = filter_mode;
+            validate_stage_privilege_drop(eff_user, false, &f_sb, filter_cups_exec.is_some())?;
         }
-        validate_stage_privilege_drop(eff_user, true, &opts.sandbox, cups_exec.is_some())?;
+        {
+            let mut b_sb = opts.sandbox.clone();
+            b_sb.mode = backend_mode;
+            validate_stage_privilege_drop(eff_user, true, &b_sb, backend_cups_exec.is_some())?;
+        }
 
-        let (tx, internal_rx) = make_status_channel(opts);
-        let backchannel = opts.enable_backchannel.then(BackChannel::new).transpose()?;
-        let sidechannel = opts.enable_sidechannel.then(SideChannel::new).transpose()?;
+        let (status_sink, internal_rx, status_dropped) = make_status_channel(opts);
+
+        // BUG-14: Allocate BackChannel (fd 3) and SideChannel (fd 4) ONLY when
+        // filters are present to communicate with the backend, wire the ends into
+        // children with FD_CLOEXEC cleared via `sys::wire_child_fds`, and drop all
+        // parent copies immediately after spawn so zero FDs leak.
+        let (bc_reader, bc_writer) = if opts.enable_backchannel && !active_filters.is_empty() {
+            let (r, w) = BackChannel::new()?.split();
+            (Some(r), Some(w))
+        } else {
+            (None, None)
+        };
+        let (sc_filter, sc_backend) = if opts.enable_sidechannel && !active_filters.is_empty() {
+            let (f, b) = SideChannel::new()?.split();
+            (Some(f), Some(b))
+        } else {
+            (None, None)
+        };
 
         let data = sys::open_readonly_nofollow(&self.data_file)?;
-        let mut spawned = self.spawn_filter_stages(
+        let mut guard = self.spawn_filter_stages(
             &active_filters,
             data.into(),
             opts,
-            cups_exec.as_deref(),
-            &tx,
+            filter_cups_exec.as_deref(),
+            &status_sink,
             None,
+            bc_reader.as_ref(),
+            sc_filter.as_ref(),
         )?;
+        // Close parent copies of filter-side backchannel/sidechannel FDs immediately.
+        drop(bc_reader);
+        drop(sc_filter);
 
         // Backend: receives `argv(true)` ONLY when no filters ran (`input_is_file == true`).
-        let backend_args = self.argv(spawned.input_is_file);
+        let backend_args = self.argv(guard.input_is_file);
         let backend_env = self.build_stage_env(&self.src_type, &self.dst_type, true, opts);
         let allow_backend_net =
-            opts.sandbox.allow_network || is_network_backend_scheme(&expected_backend);
+            opts.sandbox.allow_network || is_network_backend_scheme(backend_name);
         let mut bc = build_stage_command(
             &bprog,
             &self.printer,
@@ -693,50 +989,72 @@ impl JobSpec {
             true,
             allow_backend_net,
             opts,
-            cups_exec.as_deref(),
+            backend_cups_exec.as_deref(),
+            &mut guard.temp_profiles,
         )?;
-        apply_process_group(&mut bc, opts.process_group, spawned.pgid);
+        apply_process_group(&mut bc, opts.process_group, guard.pgid);
+
+        // Wire backend-side fd 3 (backchannel write end) and fd 4 (sidechannel backend end).
+        let mut backend_fds: Vec<(OwnedFd, RawFd)> = Vec::new();
+        if let Some(w) = bc_writer {
+            backend_fds.push((w.into(), CUPS_BC_FD));
+        }
+        if let Some(sc_b) = sc_backend {
+            backend_fds.push((sc_b.into_owned_fd(), CUPS_SC_FD));
+        }
+        if !backend_fds.is_empty() {
+            sys::wire_child_fds(&mut bc, backend_fds)?;
+        }
+
         let backend_stdout_cfg = if opts.capture_backend_stdout {
             Stdio::piped()
         } else {
             Stdio::null()
         };
-        bc.stdin(spawned.next_stdin)
+        let next_stdin = guard.next_stdin.take().unwrap_or_else(Stdio::null);
+        bc.stdin(next_stdin)
             .stdout(backend_stdout_cfg)
             .stderr(Stdio::piped());
 
         let mut backend = match bc.spawn() {
             Ok(c) => c,
             Err(e) => {
-                cleanup_partial_children(&mut spawned.filters);
+                // `guard` drops automatically here, killing/reaping all spawned
+                // filters, joining status threads, and cleaning temp profiles (`BUG-16`).
                 return Err(io::Error::new(
                     e.kind(),
                     format!("{}: {e}", bprog.display()),
                 ));
             }
         };
-        if opts.process_group && spawned.pgid.is_none() {
-            spawned.pgid = i32::try_from(backend.id()).ok();
+        // Drop `bc` immediately so parent closes backend-side fd 3/4 OwnedFds (`BUG-14`).
+        drop(bc);
+
+        if opts.process_group && guard.pgid.is_none() {
+            guard.pgid = i32::try_from(backend.id()).ok();
         }
         let backend_stdout = backend.stdout.take();
         if let Some(stderr) = backend.stderr.take() {
-            spawned.status_threads.push(spawn_stderr_reader(
+            guard.status_threads.push(status_sink.spawn_reader(
                 stderr,
                 format!("backend:{backend_name}"),
                 true,
-                tx,
             ));
         }
 
+        let (filters, pgid, status_threads, temp_profiles) = guard.disarm();
         Ok(Pipeline {
-            filters: spawned.filters,
+            filters,
             backend,
-            pgid: spawned.pgid,
+            pgid,
             status_rx: internal_rx,
-            status_threads: spawned.status_threads,
-            backchannel,
-            sidechannel,
+            status_dropped,
+            status_threads,
+            backchannel: None,
+            sidechannel: None,
             backend_stdout,
+            final_exit: None,
+            _temp_profiles: temp_profiles,
         })
     }
 
@@ -748,7 +1066,11 @@ impl JobSpec {
         opts: &SpawnOptions,
         final_stdout: Stdio,
     ) -> io::Result<FilterRun> {
-        let active_filters = self.resolve_active_filters(chain, &opts.security)?;
+        let active_filters = self.resolve_active_filters_with_upg(
+            chain,
+            &opts.security,
+            opts.allow_upg_group_writable_for,
+        )?;
         if active_filters.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -756,51 +1078,67 @@ impl JobSpec {
             ));
         }
 
-        let cups_exec = resolve_cups_exec(opts, &self.filter_dir)?;
+        let filter_mode = opts.stage_sandbox_mode(false);
+        let cups_exec =
+            resolve_cups_exec_for_mode(opts, filter_mode, &self.filter_dir, &self.backend_dir)?;
         let (eff_user, _) = current_euid_egid();
-        validate_stage_privilege_drop(eff_user, false, &opts.sandbox, cups_exec.is_some())?;
+        let mut f_sb = opts.sandbox.clone();
+        f_sb.mode = filter_mode;
+        validate_stage_privilege_drop(eff_user, false, &f_sb, cups_exec.is_some())?;
         let data = sys::open_readonly_nofollow(&self.data_file)?;
-        let (tx, internal_rx) = make_status_channel(opts);
-        let mut spawned = self.spawn_filter_stages(
+        let (status_sink, internal_rx, status_dropped) = make_status_channel(opts);
+        let guard = self.spawn_filter_stages(
             &active_filters,
             data.into(),
             opts,
             cups_exec.as_deref(),
-            &tx,
+            &status_sink,
             Some(final_stdout),
+            None,
+            None,
         )?;
 
-        let stdout = spawned.filters.last_mut().and_then(|c| c.stdout.take());
+        let (mut filters, pgid, status_threads, temp_profiles) = guard.disarm();
+        let stdout = filters.last_mut().and_then(|c| c.stdout.take());
         Ok(FilterRun {
-            filters: spawned.filters,
+            filters,
             stdout,
-            pgid: spawned.pgid,
+            pgid,
             status_rx: internal_rx,
-            status_threads: spawned.status_threads,
+            status_dropped,
+            status_threads,
+            _temp_profiles: temp_profiles,
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn spawn_filter_stages(
         &self,
         active_filters: &[Stage],
         initial_stdin: Stdio,
         opts: &SpawnOptions,
         cups_exec: Option<&Path>,
-        tx: &mpsc::Sender<StatusMessage>,
+        status_sink: &StatusSink,
         mut final_stdout: Option<Stdio>,
-    ) -> io::Result<SpawnedFilters> {
-        let mut filters: Vec<Child> = Vec::with_capacity(active_filters.len());
-        let mut status_threads: Vec<JoinHandle<()>> = Vec::with_capacity(active_filters.len());
-        let mut next_stdin = initial_stdin;
-        let mut input_is_file = opts.input_is_file;
-        let mut pgid: Option<i32> = None;
+        bc_reader: Option<&PipeReader>,
+        sc_filter: Option<&SideChannelEnd>,
+    ) -> io::Result<PartialSpawnGuard> {
+        let mut guard = PartialSpawnGuard {
+            filters: Vec::with_capacity(active_filters.len()),
+            next_stdin: Some(initial_stdin),
+            input_is_file: opts.input_is_file,
+            pgid: None,
+            status_threads: Vec::with_capacity(active_filters.len()),
+            temp_profiles: Vec::new(),
+            armed: true,
+        };
         let last_idx = active_filters.len().saturating_sub(1);
         let pipe_last_to_backend = final_stdout.is_none();
 
         for (idx, stage) in active_filters.iter().enumerate() {
             // P0 FIX: pass `data_file` as `argv[6]` ONLY to the first stage when
             // reading from a file; subsequent stages receive 5 args and read stdin!
-            let stage_args = self.argv(input_is_file);
+            let stage_args = self.argv(guard.input_is_file);
             let env = self.build_stage_env(&stage.src_type, &self.dst_type, false, opts);
             let mut cmd = build_stage_command(
                 &stage.program,
@@ -811,58 +1149,68 @@ impl JobSpec {
                 false,
                 opts,
                 cups_exec,
+                &mut guard.temp_profiles,
             )?;
-            apply_process_group(&mut cmd, opts.process_group, pgid);
+            apply_process_group(&mut cmd, opts.process_group, guard.pgid);
+
+            // Wire filter-side fd 3 (backchannel read end) and fd 4 (sidechannel filter end).
+            let mut filter_fds: Vec<(OwnedFd, RawFd)> = Vec::new();
+            if let Some(r) = bc_reader {
+                filter_fds.push((r.try_clone()?.into(), CUPS_BC_FD));
+            }
+            if let Some(sc_f) = sc_filter {
+                filter_fds.push((sc_f.try_clone_fd()?, CUPS_SC_FD));
+            }
+            if !filter_fds.is_empty() {
+                sys::wire_child_fds(&mut cmd, filter_fds)?;
+            }
+
             let stage_stdout = if idx == last_idx && !pipe_last_to_backend {
                 final_stdout.take().unwrap_or_else(Stdio::inherit)
             } else {
                 Stdio::piped()
             };
-            cmd.stdin(next_stdin)
+            let stage_stdin = guard.next_stdin.take().unwrap_or_else(Stdio::null);
+            cmd.stdin(stage_stdin)
                 .stdout(stage_stdout)
                 .stderr(Stdio::piped());
 
             let mut child = match cmd.spawn() {
                 Ok(c) => c,
                 Err(e) => {
-                    cleanup_partial_children(&mut filters);
                     return Err(io::Error::new(
                         e.kind(),
                         format!("{}: {e}", stage.program.display()),
                     ));
                 }
             };
-            if opts.process_group && pgid.is_none() {
-                pgid = i32::try_from(child.id()).ok();
+            // Drop `cmd` immediately so cloned fd 3/4 OwnedFds close in parent.
+            drop(cmd);
+
+            if opts.process_group && guard.pgid.is_none() {
+                guard.pgid = i32::try_from(child.id()).ok();
             }
             if let Some(stderr) = child.stderr.take() {
                 let name = stage
                     .program
                     .file_name()
                     .map_or_else(|| "filter".into(), |n| n.to_string_lossy().into_owned());
-                status_threads.push(spawn_stderr_reader(
+                guard.status_threads.push(status_sink.spawn_reader(
                     stderr,
                     format!("filter[{idx}]:{name}"),
                     false,
-                    tx.clone(),
                 ));
             }
-            next_stdin = if idx < last_idx || pipe_last_to_backend {
+            guard.next_stdin = Some(if idx < last_idx || pipe_last_to_backend {
                 child.stdout.take().map_or_else(Stdio::null, Into::into)
             } else {
                 Stdio::null()
-            };
-            input_is_file = false;
-            filters.push(child);
+            });
+            guard.input_is_file = false;
+            guard.filters.push(child);
         }
 
-        Ok(SpawnedFilters {
-            filters,
-            next_stdin,
-            input_is_file,
-            pgid,
-            status_threads,
-        })
+        Ok(guard)
     }
 
     /// Resolve and security-verify every non-passthrough (`!= "-"`) filter in `chain`.
@@ -870,6 +1218,15 @@ impl JobSpec {
         &self,
         chain: &[mime_db::Conv],
         policy: &SecurityPolicy,
+    ) -> io::Result<Vec<Stage>> {
+        self.resolve_active_filters_with_upg(chain, policy, None)
+    }
+
+    fn resolve_active_filters_with_upg(
+        &self,
+        chain: &[mime_db::Conv],
+        policy: &SecurityPolicy,
+        allow_upg_for: Option<(u32, u32)>,
     ) -> io::Result<Vec<Stage>> {
         let mut stages = Vec::new();
         let mut current_type = self.src_type.clone();
@@ -880,7 +1237,12 @@ impl JobSpec {
                 }
                 continue;
             }
-            let prog = resolve_trusted_executable(&self.filter_dir, &conv.program, policy)?;
+            let prog = resolve_trusted_executable_with_upg(
+                &self.filter_dir,
+                &conv.program,
+                policy,
+                allow_upg_for,
+            )?;
             let src_type = if conv.src.contains('*') {
                 current_type.clone()
             } else {
@@ -902,25 +1264,117 @@ impl JobSpec {
     }
 }
 
-struct SpawnedFilters {
+/// RAII cleanup guard ensuring any partial pipeline spawn failure (whether from
+/// `build_stage_command`, `wire_child_fds`, or `Command::spawn`) kills and reaps
+/// all already-spawned children, joins all `status_threads`, and deletes temp
+/// profile files (`BUG-16`).
+struct PartialSpawnGuard {
     filters: Vec<Child>,
-    next_stdin: Stdio,
+    next_stdin: Option<Stdio>,
     input_is_file: bool,
     pgid: Option<i32>,
     status_threads: Vec<JoinHandle<()>>,
+    temp_profiles: Vec<TempProfileFile>,
+    armed: bool,
+}
+
+impl PartialSpawnGuard {
+    fn disarm(
+        mut self,
+    ) -> (
+        Vec<Child>,
+        Option<i32>,
+        Vec<JoinHandle<()>>,
+        Vec<TempProfileFile>,
+    ) {
+        self.armed = false;
+        (
+            std::mem::take(&mut self.filters),
+            self.pgid.take(),
+            std::mem::take(&mut self.status_threads),
+            std::mem::take(&mut self.temp_profiles),
+        )
+    }
+}
+
+impl Drop for PartialSpawnGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        drop(self.next_stdin.take());
+        if let Some(g) = self.pgid.take() {
+            let _ = kill_process_group(g, KillSignal::Kill);
+        }
+        for c in &mut self.filters {
+            let _ = c.kill();
+        }
+        for c in &mut self.filters {
+            let _ = c.wait();
+        }
+        self.filters.clear();
+        for handle in self.status_threads.drain(..) {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[derive(Clone)]
+enum StatusSink {
+    Bounded {
+        tx: mpsc::SyncSender<StatusMessage>,
+        dropped: Arc<AtomicU64>,
+    },
+    Unbounded(mpsc::Sender<StatusMessage>),
+}
+
+impl StatusSink {
+    fn spawn_reader<R>(&self, reader: R, stage: String, is_backend: bool) -> JoinHandle<()>
+    where
+        R: io::Read + Send + 'static,
+    {
+        match self {
+            Self::Bounded { tx, dropped } => spawn_stderr_reader_bounded(
+                reader,
+                stage,
+                is_backend,
+                tx.clone(),
+                Arc::clone(dropped),
+            ),
+            Self::Unbounded(tx) => spawn_stderr_reader(reader, stage, is_backend, tx.clone()),
+        }
+    }
 }
 
 fn make_status_channel(
     opts: &SpawnOptions,
 ) -> (
-    mpsc::Sender<StatusMessage>,
+    StatusSink,
     Option<mpsc::Receiver<StatusMessage>>,
+    Arc<AtomicU64>,
 ) {
-    if let Some(ext) = &opts.status_tx {
-        (ext.clone(), None)
+    let dropped = Arc::new(AtomicU64::new(0));
+    if let Some(ext) = &opts.status_sync_tx {
+        (
+            StatusSink::Bounded {
+                tx: ext.clone(),
+                dropped: Arc::clone(&dropped),
+            },
+            None,
+            dropped,
+        )
+    } else if let Some(ext) = &opts.status_tx {
+        (StatusSink::Unbounded(ext.clone()), None, dropped)
     } else {
-        let (tx, rx) = mpsc::channel();
-        (tx, Some(rx))
+        let (tx, rx) = mpsc::sync_channel(DEFAULT_STATUS_CHANNEL_CAPACITY);
+        (
+            StatusSink::Bounded {
+                tx,
+                dropped: Arc::clone(&dropped),
+            },
+            Some(rx),
+            dropped,
+        )
     }
 }
 
@@ -968,28 +1422,43 @@ pub fn validate_stage_privilege_drop(
     Ok(())
 }
 
-fn resolve_cups_exec(opts: &SpawnOptions, filter_dir: &Path) -> io::Result<Option<PathBuf>> {
+/// Resolve and security-verify `cups-exec` for a stage with `stage_mode` (`CRYPTO-13`).
+///
+/// Discovers `<server_bin>/daemon/cups-exec` for both root and non-root callers
+/// whenever `stage_mode != Sandboxing::Off` (or root privilege drop is requested),
+/// and fails closed under `Sandboxing::Strict` if `cups-exec` is absent.
+fn resolve_cups_exec_for_mode(
+    opts: &SpawnOptions,
+    stage_mode: cups_config::Sandboxing,
+    filter_dir: &Path,
+    backend_dir: &Path,
+) -> io::Result<Option<PathBuf>> {
     let (eff_user, _) = current_euid_egid();
     let wants_root_drop = eff_user == 0
         && (opts.sandbox.uid.is_some_and(|u| u != 0) || opts.sandbox.gid.is_some_and(|g| g != 0));
-    if opts.sandbox.mode == cups_config::Sandboxing::Off && !wants_root_drop {
+    if stage_mode == cups_config::Sandboxing::Off && !wants_root_drop {
         return Ok(None);
     }
 
     let candidate = if let Some(ref exec_path) = opts.sandbox.cups_exec_path {
         Some(exec_path.clone())
-    } else if eff_user == 0 {
+    } else {
         let base = opts
             .server_bin
             .clone()
-            .or_else(|| filter_dir.parent().map(Path::to_path_buf));
+            .or_else(|| filter_dir.parent().map(Path::to_path_buf))
+            .or_else(|| backend_dir.parent().map(Path::to_path_buf));
         base.map(|b| b.join("daemon").join("cups-exec"))
             .filter(|p| p.is_file())
-    } else {
-        None
     };
 
     let Some(exec_path) = candidate else {
+        if stage_mode == cups_config::Sandboxing::Strict {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Sandboxing::Strict requires cups-exec binary under ServerBin/daemon/cups-exec",
+            ));
+        }
         return Ok(None);
     };
     let parent = exec_path.parent().ok_or_else(|| {
@@ -1002,7 +1471,12 @@ fn resolve_cups_exec(opts: &SpawnOptions, filter_dir: &Path) -> io::Result<Optio
         .file_name()
         .and_then(|n| n.to_str())
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid cups-exec filename"))?;
-    let verified = resolve_trusted_executable(parent, name, &opts.security)?;
+    let verified = resolve_trusted_executable_with_upg(
+        parent,
+        name,
+        &opts.security,
+        opts.allow_upg_group_writable_for,
+    )?;
     Ok(Some(verified))
 }
 
@@ -1016,6 +1490,7 @@ fn build_stage_command(
     allow_network: bool,
     opts: &SpawnOptions,
     cups_exec: Option<&Path>,
+    temp_profiles: &mut Vec<TempProfileFile>,
 ) -> io::Result<Command> {
     let (eff_user, eff_group) = current_euid_egid();
     build_stage_command_for_ids(
@@ -1029,6 +1504,7 @@ fn build_stage_command(
         cups_exec,
         eff_user,
         eff_group,
+        temp_profiles,
     )
 }
 
@@ -1044,8 +1520,12 @@ fn build_stage_command_for_ids(
     cups_exec: Option<&Path>,
     eff_user: u32,
     eff_group: u32,
+    temp_profiles: &mut Vec<TempProfileFile>,
 ) -> io::Result<Command> {
-    validate_stage_privilege_drop(eff_user, is_backend, &opts.sandbox, cups_exec.is_some())?;
+    let stage_mode = opts.stage_sandbox_mode(is_backend);
+    let mut stage_sb = opts.sandbox.clone();
+    stage_sb.mode = stage_mode;
+    validate_stage_privilege_drop(eff_user, is_backend, &stage_sb, cups_exec.is_some())?;
 
     let (run_user, run_group) = if eff_user == 0 {
         let u = opts.sandbox.uid.unwrap_or(eff_user);
@@ -1062,9 +1542,18 @@ fn build_stage_command_for_ids(
     };
 
     if let Some(exec_bin) = cups_exec {
-        let profile = sandbox_profile_name_for_stage(opts.sandbox.mode, is_backend, allow_network);
+        let profile_arg: String = if has_custom_cups_exec_profile_overrides(&opts.sandbox) {
+            let text =
+                render_cups_exec_profile(stage_mode, is_backend, allow_network, &opts.sandbox)?;
+            let tf = TempProfileFile::create(opts.temp_dir.as_deref(), &text)?;
+            let p = tf.path().to_string_lossy().into_owned();
+            temp_profiles.push(tf);
+            p
+        } else {
+            sandbox_profile_name_for_stage(stage_mode, is_backend, allow_network).to_string()
+        };
         let exec_args = build_cups_exec_args(
-            profile,
+            &profile_arg,
             run_user,
             run_group,
             opts.sandbox.nice,
@@ -1074,6 +1563,9 @@ fn build_stage_command_for_ids(
         );
         let mut cmd = Command::new(exec_bin);
         cmd.args(exec_args).env_clear().envs(env);
+        if opts.sandbox.require_landlock {
+            cmd.env("YINDLE_REQUIRE_LANDLOCK", "1");
+        }
         return Ok(cmd);
     }
 
@@ -1086,14 +1578,6 @@ fn apply_process_group(cmd: &mut Command, enabled: bool, existing_pgid: Option<i
     if enabled {
         cmd.process_group(existing_pgid.unwrap_or(0));
     }
-}
-
-fn cleanup_partial_children(children: &mut Vec<Child>) {
-    for c in children.iter_mut() {
-        let _ = c.kill();
-        let _ = c.wait();
-    }
-    children.clear();
 }
 
 /// The backend name for a device URI: strictly validated RFC 3986 scheme part,

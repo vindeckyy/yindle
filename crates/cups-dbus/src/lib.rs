@@ -13,8 +13,10 @@
 use std::fmt::Write as _;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
@@ -25,10 +27,21 @@ pub const SYSTEM_BUS_SOCKET: &str = "/run/dbus/system_bus_socket";
 pub const OBJECT_PATH: &str = "/org/cups/cupsd/Notifier";
 /// CUPS D-Bus notifier interface name.
 pub const INTERFACE: &str = "org.cups.cupsd.Notifier";
+/// Maximum allowed byte length of a single D-Bus SASL handshake line (`BUG-94`).
+pub const MAX_SASL_LINE_BYTES: usize = 1024;
+/// Default bounded outbound signal queue capacity for [`Notifier`] (`BUG-94`).
+pub const DEFAULT_QUEUE_CAPACITY: usize = 256;
+/// Default minimum delay between automatic D-Bus reconnect attempts (`BUG-94`).
+pub const DEFAULT_RECONNECT_BACKOFF: Duration = Duration::from_secs(5);
 
 const DBUS_PATH: &str = "/org/freedesktop/DBus";
 const DBUS_IFACE: &str = "org.freedesktop.DBus";
+const PEER_IFACE: &str = "org.freedesktop.DBus.Peer";
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
+const DRAIN_INTERVAL: Duration = Duration::from_millis(50);
+const MAX_SASL_ROUNDS: usize = 4;
+const MAX_INBOUND_DRAIN_PER_TICK: usize = 64 * 1024;
+const MAX_INBOUND_BUF_BYTES: usize = 1024 * 1024 + 64 * 1024 + 32;
 
 /// Server lifecycle signals on `org.cups.cupsd.Notifier` (signature `"s"`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -443,6 +456,30 @@ pub mod wire {
         )
     }
 
+    /// Marshal an empty `METHOD_RETURN` message (e.g. reply to `Peer.Ping`).
+    #[must_use]
+    pub fn marshal_method_return_empty(
+        reply_serial: u32,
+        serial: u32,
+        destination: Option<&str>,
+    ) -> Vec<u8> {
+        let mut fields = BodyWriter::new();
+        fields.align(8);
+        fields.write_byte(FIELD_REPLY_SERIAL);
+        fields.write_signature("u");
+        fields.write_u32(reply_serial);
+        if let Some(dest) = destination {
+            push_header_field_str(&mut fields, FIELD_DESTINATION, "s", dest);
+        }
+        finish_message(
+            MessageType::MethodReturn,
+            0,
+            serial,
+            &fields.into_bytes(),
+            &[],
+        )
+    }
+
     /// Marshal a `METHOD_RETURN` message carrying a single string (used for replies/tests).
     #[must_use]
     pub fn marshal_method_return_string(reply_serial: u32, serial: u32, value: &str) -> Vec<u8> {
@@ -540,11 +577,15 @@ pub mod wire {
         /// Read a `UINT32` (`u`).
         pub fn read_u32(&mut self) -> io::Result<u32> {
             self.align(4)?;
+            let end = self
+                .pos
+                .checked_add(4)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "u32 offset overflow"))?;
             let slice = self
                 .buf
-                .get(self.pos..self.pos + 4)
+                .get(self.pos..end)
                 .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "truncated u32"))?;
-            self.pos += 4;
+            self.pos = end;
             let arr = [slice[0], slice[1], slice[2], slice[3]];
             Ok(if self.le {
                 u32::from_le_bytes(arr)
@@ -595,7 +636,13 @@ pub mod wire {
         /// Read a `SIGNATURE` (`g`).
         pub fn read_signature(&mut self) -> io::Result<String> {
             let len = usize::from(self.read_byte()?);
-            let end = self.pos + len + 1;
+            let end = self
+                .pos
+                .checked_add(len)
+                .and_then(|v| v.checked_add(1))
+                .ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "signature length overflow")
+                })?;
             let slice = self.buf.get(self.pos..end).ok_or_else(|| {
                 io::Error::new(io::ErrorKind::UnexpectedEof, "truncated signature")
             })?;
@@ -659,7 +706,10 @@ pub mod wire {
         let fields_end = 16usize
             .checked_add(fields_len)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "fields length overflow"))?;
-        let header_padded = (fields_end + 7) & !7;
+        let header_padded = fields_end
+            .checked_add(7)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "header padding overflow"))?
+            & !7;
         let total_len = header_padded
             .checked_add(body_len)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "message length overflow"))?;
@@ -812,19 +862,95 @@ fn unescape_bus_value(raw: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn current_uid_hex() -> Option<String> {
-    let status = std::fs::read_to_string("/proc/self/status").ok()?;
-    parse_euid_hex_from_status(&status)
-}
-
-fn parse_euid_hex_from_status(status: &str) -> Option<String> {
-    let uid_line = status.lines().find(|l| l.starts_with("Uid:"))?;
-    let euid = uid_line.split_whitespace().nth(2)?;
-    let mut hex = String::with_capacity(euid.len() * 2);
-    for b in euid.bytes() {
+fn encode_uid_hex(uid: u32) -> String {
+    let dec = uid.to_string();
+    let mut hex = String::with_capacity(dec.len() * 2);
+    for b in dec.bytes() {
         let _ = write!(hex, "{b:02x}");
     }
-    Some(hex)
+    hex
+}
+
+#[cfg(unix)]
+fn current_uid_hex() -> String {
+    // BUG-40: Resolve EUID directly via libc::geteuid() instead of /proc/self/status.
+    encode_uid_hex(sys::euid())
+}
+
+fn read_sasl_line<R: BufRead>(r: &mut R) -> io::Result<String> {
+    let mut buf = Vec::new();
+    let mut limited = r.by_ref().take((MAX_SASL_LINE_BYTES + 1) as u64);
+    loop {
+        match limited.read_until(b'\n', &mut buf) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "unexpected EOF during D-Bus SASL handshake",
+                ));
+            }
+            Ok(_) => break,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    if buf.len() > MAX_SASL_LINE_BYTES || !buf.ends_with(b"\n") {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "D-Bus SASL response line exceeds maximum length",
+        ));
+    }
+    String::from_utf8(buf).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
+fn perform_sasl_external<W: Write, R: BufRead>(
+    writer: &mut W,
+    reader: &mut R,
+    uid_hex: Option<&str>,
+) -> io::Result<()> {
+    // D-Bus Unix transport requires a leading NUL byte followed by SASL.
+    writer.write_all(&[0])?;
+    let mut sent_uid = false;
+    let auth_cmd = match uid_hex {
+        Some(hex) => {
+            sent_uid = true;
+            format!("AUTH EXTERNAL {hex}\r\n")
+        }
+        None => "AUTH EXTERNAL\r\n".to_string(),
+    };
+    writer.write_all(auth_cmd.as_bytes())?;
+    writer.flush()?;
+
+    for _ in 0..MAX_SASL_ROUNDS {
+        let line = read_sasl_line(reader)?;
+        if line.starts_with("OK ") {
+            writer.write_all(b"BEGIN\r\n")?;
+            writer.flush()?;
+            return Ok(());
+        }
+        if line == "DATA\r\n" || line == "DATA\n" || line.starts_with("DATA ") {
+            // BUG-40: Handle server SASL DATA challenge cleanly before reading OK.
+            let resp = if sent_uid {
+                "DATA\r\n".to_string()
+            } else {
+                sent_uid = true;
+                match uid_hex {
+                    Some(hex) => format!("DATA {hex}\r\n"),
+                    None => "DATA\r\n".to_string(),
+                }
+            };
+            writer.write_all(resp.as_bytes())?;
+            writer.flush()?;
+            continue;
+        }
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("D-Bus SASL auth rejected: {}", line.trim()),
+        ));
+    }
+    Err(io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        "D-Bus SASL auth exceeded maximum challenge rounds",
+    ))
 }
 
 #[cfg(unix)]
@@ -832,19 +958,280 @@ struct BusConn {
     stream: UnixStream,
     unique_name: String,
     next_serial: u32,
+    inbound_buf: Vec<u8>,
 }
 
-#[cfg(not(unix))]
-struct BusConn {
-    unique_name: String,
-    next_serial: u32,
+struct SharedState {
+    connected: AtomicBool,
+    closing: AtomicBool,
+    dropped: AtomicU64,
+    unique_name: Mutex<Option<String>>,
+}
+
+impl SharedState {
+    fn new(connected: bool, unique_name: Option<String>) -> Self {
+        Self {
+            connected: AtomicBool::new(connected),
+            closing: AtomicBool::new(false),
+            dropped: AtomicU64::new(0),
+            unique_name: Mutex::new(unique_name),
+        }
+    }
+
+    #[cfg(unix)]
+    fn set_connected(&self, name: &str) {
+        *self
+            .unique_name
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(name.to_string());
+        self.connected.store(true, Ordering::Release);
+    }
+
+    #[cfg(unix)]
+    fn set_disconnected(&self) {
+        self.connected.store(false, Ordering::Release);
+        *self
+            .unique_name
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+}
+
+#[cfg(unix)]
+fn establish_connection(path: &Path) -> io::Result<BusConn> {
+    let mut stream = UnixStream::connect(path)?;
+    stream.set_read_timeout(Some(IO_TIMEOUT))?;
+    stream.set_write_timeout(Some(IO_TIMEOUT))?;
+
+    let mut reader = BufReader::new(stream.try_clone()?);
+    let uid_hex = current_uid_hex();
+    perform_sasl_external(&mut stream, &mut reader, Some(uid_hex.as_str()))?;
+
+    // Send Hello (serial 1) and wait for METHOD_RETURN with our unique bus name.
+    let hello = wire::marshal_hello(1);
+    stream.write_all(&hello)?;
+    stream.flush()?;
+
+    let reply = read_hello_reply(&mut reader)?;
+    let leftover = reader.buffer().to_vec();
+    Ok(BusConn {
+        stream,
+        unique_name: reply,
+        next_serial: 2,
+        inbound_buf: leftover,
+    })
+}
+
+#[cfg(unix)]
+fn drain_inbound(bus: &mut BusConn) -> io::Result<()> {
+    bus.stream.set_nonblocking(true)?;
+    let mut read_res = Ok(());
+    let mut drained = 0usize;
+    let mut tmp = [0u8; 4096];
+
+    while drained < MAX_INBOUND_DRAIN_PER_TICK {
+        match bus.stream.read(&mut tmp) {
+            Ok(0) => {
+                read_res = Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "D-Bus peer closed connection",
+                ));
+                break;
+            }
+            Ok(n) => {
+                drained += n;
+                if bus.inbound_buf.len().saturating_add(n) > MAX_INBOUND_BUF_BYTES {
+                    read_res = Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "D-Bus inbound buffer limit exceeded",
+                    ));
+                    break;
+                }
+                bus.inbound_buf.extend_from_slice(&tmp[..n]);
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => {
+                read_res = Err(e);
+                break;
+            }
+        }
+    }
+    let restore_res = bus.stream.set_nonblocking(false);
+    read_res?;
+    restore_res?;
+
+    process_inbound_frames(bus)
+}
+
+#[cfg(unix)]
+fn process_inbound_frames(bus: &mut BusConn) -> io::Result<()> {
+    while bus.inbound_buf.len() >= 16 {
+        let head = &bus.inbound_buf[..16];
+        let le = match head[0] {
+            b'l' => true,
+            b'B' => false,
+            other => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("invalid D-Bus endian byte 0x{other:02x}"),
+                ));
+            }
+        };
+        let rd = |off: usize| -> usize {
+            let arr = [head[off], head[off + 1], head[off + 2], head[off + 3]];
+            (if le {
+                u32::from_le_bytes(arr)
+            } else {
+                u32::from_be_bytes(arr)
+            }) as usize
+        };
+        let body_len = rd(4);
+        let fields_len = rd(12);
+        if fields_len > 64 * 1024 || body_len > 1024 * 1024 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "inbound D-Bus message exceeds size cap",
+            ));
+        }
+        let header_padded = 16usize
+            .checked_add(fields_len)
+            .and_then(|v| v.checked_add(7))
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "header padding overflow"))?
+            & !7;
+        let total_len = header_padded
+            .checked_add(body_len)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "message length overflow"))?;
+        if bus.inbound_buf.len() < total_len {
+            break;
+        }
+        let msg = wire::decode_message(&bus.inbound_buf[..total_len])?;
+        bus.inbound_buf.drain(..total_len);
+
+        if msg.msg_type == wire::MessageType::MethodCall
+            && (msg.flags & wire::FLAG_NO_REPLY_EXPECTED) == 0
+            && msg.interface.as_deref() == Some(PEER_IFACE)
+            && msg.member.as_deref() == Some("Ping")
+        {
+            let serial = bus.next_serial;
+            bus.next_serial = bus.next_serial.wrapping_add(1).max(1);
+            let pong = wire::marshal_method_return_empty(msg.serial, serial, msg.sender.as_deref());
+            bus.stream.write_all(&pong)?;
+            bus.stream.flush()?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn send_signal(bus: &mut BusConn, signal: &CupsSignal) -> io::Result<()> {
+    drain_inbound(bus)?;
+    let serial = bus.next_serial;
+    bus.next_serial = bus.next_serial.wrapping_add(1).max(1);
+    let wire_bytes = signal.marshal(serial);
+    bus.stream.write_all(&wire_bytes)?;
+    bus.stream.flush()
+}
+
+#[cfg(unix)]
+fn worker_loop(
+    path: &Path,
+    initial_conn: BusConn,
+    rx: &mpsc::Receiver<CupsSignal>,
+    state: &SharedState,
+    reconnect_backoff: Duration,
+) {
+    let mut conn: Option<BusConn> = Some(initial_conn);
+    let mut next_reconnect_at: Option<Instant> = None;
+
+    let mark_disconnected = |conn: &mut Option<BusConn>,
+                             next_reconnect_at: &mut Option<Instant>| {
+        *conn = None;
+        state.set_disconnected();
+        *next_reconnect_at = Instant::now().checked_add(reconnect_backoff);
+    };
+
+    let try_reconnect = |conn: &mut Option<BusConn>, next_reconnect_at: &mut Option<Instant>| {
+        if state.closing.load(Ordering::Acquire) {
+            return;
+        }
+        let due = next_reconnect_at.is_none_or(|t| Instant::now() >= t);
+        if !due {
+            return;
+        }
+        match establish_connection(path) {
+            Ok(new_conn) => {
+                state.set_connected(&new_conn.unique_name);
+                *conn = Some(new_conn);
+                *next_reconnect_at = None;
+            }
+            Err(_) => {
+                *next_reconnect_at = Instant::now().checked_add(reconnect_backoff);
+            }
+        }
+    };
+
+    loop {
+        if let Some(bus) = conn.as_mut() {
+            if drain_inbound(bus).is_err() {
+                mark_disconnected(&mut conn, &mut next_reconnect_at);
+            }
+        }
+
+        match rx.recv_timeout(DRAIN_INTERVAL) {
+            Ok(signal) => {
+                if conn.is_none() {
+                    try_reconnect(&mut conn, &mut next_reconnect_at);
+                }
+                if let Some(bus) = conn.as_mut() {
+                    if send_signal(bus, &signal).is_err() {
+                        mark_disconnected(&mut conn, &mut next_reconnect_at);
+                        state.dropped.fetch_add(1, Ordering::Relaxed);
+                    }
+                } else {
+                    state.dropped.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if conn.is_none() {
+                    try_reconnect(&mut conn, &mut next_reconnect_at);
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
 }
 
 /// Thread-safe `org.cups.cupsd.Notifier` D-Bus publisher.
 ///
-/// Degrades cleanly to a no-op when no system D-Bus daemon is available.
+/// Offloads socket I/O onto a bounded background worker thread so callers never
+/// block on a slow or hung D-Bus daemon, drains inbound bus frames (including
+/// `Peer.Ping`), and performs rate-limited automatic reconnection on transient
+/// bus restarts (`BUG-94`). Degrades cleanly to a no-op when no system D-Bus
+/// daemon is available.
 pub struct Notifier {
-    conn: Mutex<Option<BusConn>>,
+    tx: Mutex<Option<mpsc::SyncSender<CupsSignal>>>,
+    state: Arc<SharedState>,
+    worker: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl Drop for Notifier {
+    fn drop(&mut self) {
+        self.state.closing.store(true, Ordering::Release);
+        let _ = self
+            .tx
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(handle) = self
+            .worker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            let _ = handle.join();
+        }
+    }
 }
 
 impl std::fmt::Debug for Notifier {
@@ -861,7 +1248,9 @@ impl Notifier {
     #[must_use]
     pub fn noop() -> Self {
         Self {
-            conn: Mutex::new(None),
+            tx: Mutex::new(None),
+            state: Arc::new(SharedState::new(false, None)),
+            worker: Mutex::new(None),
         }
     }
 
@@ -884,43 +1273,40 @@ impl Notifier {
     /// `EXTERNAL` + `org.freedesktop.DBus.Hello` handshake.
     #[cfg(unix)]
     pub fn connect_path(path: impl AsRef<Path>) -> io::Result<Self> {
-        let mut stream = UnixStream::connect(path)?;
-        stream.set_read_timeout(Some(IO_TIMEOUT))?;
-        stream.set_write_timeout(Some(IO_TIMEOUT))?;
+        Self::connect_path_with_options(path, DEFAULT_QUEUE_CAPACITY, DEFAULT_RECONNECT_BACKOFF)
+    }
 
-        // D-Bus Unix transport requires a leading NUL byte followed by SASL.
-        stream.write_all(&[0])?;
-        let auth_cmd = match current_uid_hex() {
-            Some(hex) => format!("AUTH EXTERNAL {hex}\r\n"),
-            None => "AUTH EXTERNAL\r\n".to_string(),
-        };
-        stream.write_all(auth_cmd.as_bytes())?;
-        stream.flush()?;
-
-        let mut reader = BufReader::new(stream.try_clone()?);
-        let mut line = String::new();
-        reader.read_line(&mut line)?;
-        if !line.starts_with("OK ") {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!("D-Bus SASL auth rejected: {}", line.trim()),
-            ));
-        }
-        stream.write_all(b"BEGIN\r\n")?;
-        stream.flush()?;
-
-        // Send Hello (serial 1) and wait for METHOD_RETURN with our unique bus name.
-        let hello = wire::marshal_hello(1);
-        stream.write_all(&hello)?;
-        stream.flush()?;
-
-        let reply = read_hello_reply(&mut reader)?;
+    /// Connect to an explicit Unix-socket D-Bus daemon with custom bounded
+    /// outbound queue capacity and automatic reconnect backoff (`BUG-94`).
+    #[cfg(unix)]
+    pub fn connect_path_with_options(
+        path: impl AsRef<Path>,
+        queue_capacity: usize,
+        reconnect_backoff: Duration,
+    ) -> io::Result<Self> {
+        let path_buf = path.as_ref().to_path_buf();
+        let initial_conn = establish_connection(&path_buf)?;
+        let state = Arc::new(SharedState::new(
+            true,
+            Some(initial_conn.unique_name.clone()),
+        ));
+        let (tx, rx) = mpsc::sync_channel(queue_capacity.max(1));
+        let worker_state = Arc::clone(&state);
+        let handle = std::thread::Builder::new()
+            .name("cups-dbus".into())
+            .spawn(move || {
+                worker_loop(
+                    &path_buf,
+                    initial_conn,
+                    &rx,
+                    &worker_state,
+                    reconnect_backoff,
+                );
+            })?;
         Ok(Self {
-            conn: Mutex::new(Some(BusConn {
-                stream,
-                unique_name: reply,
-                next_serial: 2,
-            })),
+            tx: Mutex::new(Some(tx)),
+            state,
+            worker: Mutex::new(Some(handle)),
         })
     }
 
@@ -933,51 +1319,67 @@ impl Notifier {
         ))
     }
 
+    /// Connect stub for non-Unix platforms (always returns `Unsupported`).
+    #[cfg(not(unix))]
+    pub fn connect_path_with_options(
+        _path: impl AsRef<Path>,
+        _queue_capacity: usize,
+        _reconnect_backoff: Duration,
+    ) -> io::Result<Self> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "D-Bus Unix sockets require Unix",
+        ))
+    }
+
     /// `true` when backed by an active D-Bus daemon connection.
     #[must_use]
     pub fn is_connected(&self) -> bool {
-        self.conn
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .is_some()
+        self.state.connected.load(Ordering::Acquire)
     }
 
     /// Unique D-Bus connection name returned by `Hello` (e.g. `":1.42"`).
     #[must_use]
     pub fn unique_name(&self) -> Option<String> {
-        self.conn
+        self.state
+            .unique_name
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_ref()
-            .map(|c| c.unique_name.clone())
+            .clone()
     }
 
-    /// Emit a [`CupsSignal`] on the bus.
+    /// Number of emitted signals dropped due to backpressure or disconnected backoff.
+    #[must_use]
+    pub fn dropped_count(&self) -> u64 {
+        self.state.dropped.load(Ordering::Relaxed)
+    }
+
+    /// Queue a [`CupsSignal`] for non-blocking background emission on the bus.
     ///
-    /// Returns `Ok(false)` in no-op/disconnected mode, `Ok(true)` if written
-    /// to the bus, or `Err` (and transitions cleanly to disconnected) if the
-    /// socket fails.
+    /// Returns `Ok(false)` in no-op/disconnected mode, `Ok(true)` when queued
+    /// onto an active connection, or `Err(WouldBlock)` if the bounded outbound
+    /// queue is full (never blocking the caller across socket I/O).
     #[cfg(unix)]
     pub fn emit(&self, signal: &CupsSignal) -> io::Result<bool> {
-        let mut guard = self
-            .conn
+        let guard = self
+            .tx
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(conn) = guard.as_mut() else {
+        let Some(tx) = guard.as_ref() else {
             return Ok(false);
         };
-        let serial = conn.next_serial;
-        conn.next_serial = conn.next_serial.wrapping_add(1).max(1);
-        let wire_bytes = signal.marshal(serial);
-        if let Err(e) = conn
-            .stream
-            .write_all(&wire_bytes)
-            .and_then(|()| conn.stream.flush())
-        {
-            *guard = None;
-            return Err(e);
+        let connected = self.is_connected();
+        match tx.try_send(signal.clone()) {
+            Ok(()) => Ok(connected),
+            Err(mpsc::TrySendError::Full(_)) => {
+                self.state.dropped.fetch_add(1, Ordering::Relaxed);
+                Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "D-Bus outbound queue full",
+                ))
+            }
+            Err(mpsc::TrySendError::Disconnected(_)) => Ok(false),
         }
-        Ok(true)
     }
 
     /// Emit stub for non-Unix platforms.
@@ -1200,12 +1602,10 @@ mod tests {
         assert_eq!(parse_bus_address("unix:path="), None);
         assert_eq!(parse_bus_address("tcp:host=localhost"), None);
 
-        let fake_status = "Name:\tcupsd\nUid:\t1000\t1000\t1000\t1000\n";
-        assert_eq!(
-            parse_euid_hex_from_status(fake_status).as_deref(),
-            Some("31303030")
-        );
-        assert!(current_uid_hex().is_some());
+        assert_eq!(encode_uid_hex(1000), "31303030");
+        assert_eq!(encode_uid_hex(0), "30");
+        #[cfg(unix)]
+        assert_eq!(current_uid_hex(), encode_uid_hex(sys::euid()));
     }
 
     #[test]
@@ -1299,10 +1699,11 @@ mod tests {
         assert_eq!(m2.member.as_deref(), Some("PrinterModified"));
         assert_eq!(m3.member.as_deref(), Some("JobCreated"));
 
-        // Server thread closed socket; next emit fails cleanly and marks disconnected.
-        assert!(notifier
-            .emit_server(ServerEventKind::Stopped, "bye")
-            .is_err());
+        // Server thread closed socket; background worker drains EOF and marks disconnected.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while notifier.is_connected() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
         assert!(!notifier.is_connected());
         assert!(!notifier
             .emit_server(ServerEventKind::Stopped, "bye2")
@@ -1482,5 +1883,263 @@ mod tests {
             ));
         }
         assert!(read_hello_reply(&mut &flood[..]).is_err());
+    }
+
+    #[test]
+    fn bug_40_sasl_data_challenge_and_sys_euid() {
+        // 1. Direct SASL EXTERNAL handshake where server responds with DATA challenge
+        //    even after initial response, AND where client had no initial response.
+        let mut client_out = Vec::new();
+        let mut server_in = io::Cursor::new(b"DATA\r\nOK deadbeef\r\n".as_slice());
+        perform_sasl_external(&mut client_out, &mut server_in, None).unwrap();
+        assert_eq!(client_out, b"\0AUTH EXTERNAL\r\nDATA\r\nBEGIN\r\n");
+
+        // 2. End-to-end mock daemon issuing DATA challenge on Unix socket.
+        let sock = unique_sock("bug40-data");
+        let _ = std::fs::remove_file(&sock);
+        let listener = UnixListener::bind(&sock).unwrap();
+        let expected_hex = encode_uid_hex(sys::euid());
+
+        let server = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut nul = [0u8; 1];
+            conn.read_exact(&mut nul).unwrap();
+            assert_eq!(nul[0], 0);
+            let mut r = BufReader::new(conn.try_clone().unwrap());
+            let mut auth = String::new();
+            r.read_line(&mut auth).unwrap();
+            assert_eq!(auth, format!("AUTH EXTERNAL {expected_hex}\r\n"));
+
+            // Issue DATA challenge -> client replies DATA\r\n -> server sends OK.
+            conn.write_all(b"DATA\r\n").unwrap();
+            conn.flush().unwrap();
+            let mut data_resp = String::new();
+            r.read_line(&mut data_resp).unwrap();
+            assert_eq!(data_resp, "DATA\r\n");
+
+            conn.write_all(b"OK cafebabe\r\n").unwrap();
+            conn.flush().unwrap();
+            let mut begin = String::new();
+            r.read_line(&mut begin).unwrap();
+            assert_eq!(begin, "BEGIN\r\n");
+
+            let hello = wire::read_message(&mut r).unwrap();
+            let reply = wire::marshal_method_return_string(hello.serial, 2, ":1.40");
+            conn.write_all(&reply).unwrap();
+            conn.flush().unwrap();
+        });
+
+        let notifier = Notifier::connect_path(&sock).unwrap();
+        assert!(notifier.is_connected());
+        assert_eq!(notifier.unique_name().as_deref(), Some(":1.40"));
+        drop(notifier);
+        server.join().unwrap();
+        let _ = std::fs::remove_file(&sock);
+
+        // 3. Infinite DATA loop rejected cleanly after MAX_SASL_ROUNDS.
+        let mut loop_out = Vec::new();
+        let mut loop_in = io::Cursor::new(b"DATA\r\nDATA\r\nDATA\r\nDATA\r\nDATA\r\n".as_slice());
+        let err = perform_sasl_external(&mut loop_out, &mut loop_in, Some("30")).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn bug_94_sasl_line_cap_and_decode_overflow() {
+        // 1. Oversized SASL response line (> MAX_SASL_LINE_BYTES) is rejected cleanly.
+        let sock = unique_sock("bug94-sasl-cap");
+        let _ = std::fs::remove_file(&sock);
+        let listener = UnixListener::bind(&sock).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut nul = [0u8; 1];
+            let _ = conn.read_exact(&mut nul);
+            let mut r = BufReader::new(conn.try_clone().unwrap());
+            let mut line = String::new();
+            let _ = r.read_line(&mut line);
+            let mut huge = vec![b'A'; MAX_SASL_LINE_BYTES + 256];
+            huge.extend_from_slice(b"\r\n");
+            let _ = conn.write_all(&huge);
+        });
+        let err = Notifier::connect_path(&sock).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        server.join().unwrap();
+        let _ = std::fs::remove_file(&sock);
+
+        // 2. Extreme fields_len values never panic on padding arithmetic overflow.
+        let mut pkt = [0u8; 16];
+        pkt[0] = b'l';
+        pkt[1] = wire::MessageType::Signal as u8;
+        pkt[3] = 1;
+        pkt[12..16].copy_from_slice(&(u32::MAX - 16).to_le_bytes());
+        assert!(wire::decode_message(&pkt).is_err());
+        pkt[12..16].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(wire::decode_message(&pkt).is_err());
+    }
+
+    #[test]
+    fn bug_94_inbound_drain_peer_ping_and_auto_reconnect() {
+        let sock = unique_sock("bug94-reconnect");
+        let _ = std::fs::remove_file(&sock);
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let handshake = |conn: &mut UnixStream, unique_name: &str| -> BufReader<UnixStream> {
+            let mut nul = [0u8; 1];
+            conn.read_exact(&mut nul).unwrap();
+            let mut r = BufReader::new(conn.try_clone().unwrap());
+            let mut line = String::new();
+            r.read_line(&mut line).unwrap();
+            conn.write_all(b"OK 1111\r\n").unwrap();
+            conn.flush().unwrap();
+            line.clear();
+            r.read_line(&mut line).unwrap();
+            assert_eq!(line, "BEGIN\r\n");
+            let hello = wire::read_message(&mut r).unwrap();
+            let reply = wire::marshal_method_return_string(hello.serial, 1, unique_name);
+            conn.write_all(&reply).unwrap();
+            conn.flush().unwrap();
+            r
+        };
+
+        let server = std::thread::spawn(move || {
+            // Connection 1: send unsolicited NameAcquired + Peer.Ping, verify Pong reply,
+            // receive signal 1, then drop connection to simulate dbus-daemon restart.
+            let (mut c1, _) = listener.accept().unwrap();
+            let mut r1 = handshake(&mut c1, ":1.10");
+
+            // Send unsolicited NameAcquired signal and a Peer.Ping method call.
+            let acquired = wire::marshal_signal(DBUS_PATH, DBUS_IFACE, "NameAcquired", "", &[], 2);
+            c1.write_all(&acquired).unwrap();
+
+            let mut ping_fields = wire::BodyWriter::new();
+            ping_fields.align(8);
+            ping_fields.write_byte(wire::FIELD_PATH);
+            ping_fields.write_signature("o");
+            ping_fields.write_string(OBJECT_PATH);
+            ping_fields.align(8);
+            ping_fields.write_byte(wire::FIELD_INTERFACE);
+            ping_fields.write_signature("s");
+            ping_fields.write_string(PEER_IFACE);
+            ping_fields.align(8);
+            ping_fields.write_byte(wire::FIELD_MEMBER);
+            ping_fields.write_signature("s");
+            ping_fields.write_string("Ping");
+            ping_fields.align(8);
+            ping_fields.write_byte(wire::FIELD_SENDER);
+            ping_fields.write_signature("s");
+            ping_fields.write_string(":1.0");
+            let pfb = ping_fields.into_bytes();
+            let mut ping = vec![b'l', wire::MessageType::MethodCall as u8, 0, 1];
+            ping.extend_from_slice(&0u32.to_le_bytes());
+            ping.extend_from_slice(&99u32.to_le_bytes());
+            ping.extend_from_slice(&(u32::try_from(pfb.len()).unwrap()).to_le_bytes());
+            ping.extend_from_slice(&pfb);
+            while ping.len() % 8 != 0 {
+                ping.push(0);
+            }
+            c1.write_all(&ping).unwrap();
+            c1.flush().unwrap();
+
+            // Client worker should answer Peer.Ping with METHOD_RETURN reply_serial=99.
+            let ping_reply = wire::read_message(&mut r1).unwrap();
+            assert_eq!(ping_reply.msg_type, wire::MessageType::MethodReturn);
+            assert_eq!(ping_reply.reply_serial, Some(99));
+            assert_eq!(ping_reply.destination.as_deref(), Some(":1.0"));
+
+            // Receive signal 1, then drop c1 to force reconnect.
+            let s1 = wire::read_message(&mut r1).unwrap();
+            assert_eq!(s1.member.as_deref(), Some("ServerStarted"));
+            drop(r1);
+            drop(c1);
+
+            // Connection 2: accept automatic reconnect and receive signal 2.
+            let (mut c2, _) = listener.accept().unwrap();
+            let mut r2 = handshake(&mut c2, ":1.20");
+            let s2 = wire::read_message(&mut r2).unwrap();
+            assert_eq!(s2.member.as_deref(), Some("ServerRestarted"));
+        });
+
+        let notifier =
+            Notifier::connect_path_with_options(&sock, 16, Duration::from_millis(30)).unwrap();
+        assert_eq!(notifier.unique_name().as_deref(), Some(":1.10"));
+
+        // Allow Peer.Ping to be answered before emitting signal 1 so order is deterministic.
+        std::thread::sleep(Duration::from_millis(120));
+        assert!(notifier
+            .emit_server(ServerEventKind::Started, "first")
+            .unwrap());
+
+        // Wait for automatic reconnect to connection 2 (":1.20").
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while notifier.unique_name().as_deref() != Some(":1.20") && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(notifier.unique_name().as_deref(), Some(":1.20"));
+
+        assert!(notifier
+            .emit_server(ServerEventKind::Restarted, "second")
+            .unwrap());
+
+        server.join().unwrap();
+        drop(notifier);
+        let _ = std::fs::remove_file(&sock);
+    }
+
+    #[test]
+    fn bug_94_emit_never_blocks_and_enforces_bounded_queue() {
+        let sock = unique_sock("bug94-nonblock");
+        let _ = std::fs::remove_file(&sock);
+        let listener = UnixListener::bind(&sock).unwrap();
+        let release = Arc::new(AtomicBool::new(false));
+        let release_srv = Arc::clone(&release);
+
+        let server = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut nul = [0u8; 1];
+            conn.read_exact(&mut nul).unwrap();
+            let mut r = BufReader::new(conn.try_clone().unwrap());
+            let mut line = String::new();
+            r.read_line(&mut line).unwrap();
+            conn.write_all(b"OK 2222\r\n").unwrap();
+            conn.flush().unwrap();
+            line.clear();
+            r.read_line(&mut line).unwrap();
+            let hello = wire::read_message(&mut r).unwrap();
+            let reply = wire::marshal_method_return_string(hello.serial, 1, ":1.55");
+            conn.write_all(&reply).unwrap();
+            conn.flush().unwrap();
+
+            // Hold socket open without reading until test finishes.
+            while !release_srv.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+
+        let notifier =
+            Notifier::connect_path_with_options(&sock, 2, Duration::from_secs(5)).unwrap();
+        let big_payload = "x".repeat(32 * 1024);
+        let start = Instant::now();
+        let mut saw_would_block = false;
+        for _ in 0..64 {
+            match notifier.emit_server(ServerEventKind::Audit, big_payload.clone()) {
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    saw_would_block = true;
+                    break;
+                }
+                Err(e) => panic!("unexpected emit error: {e}"),
+            }
+        }
+        // Must return in well under IO_TIMEOUT (2s) — never blocks caller!
+        assert!(start.elapsed() < Duration::from_millis(500));
+        assert!(
+            saw_would_block,
+            "expected bounded queue WouldBlock backpressure"
+        );
+        assert!(notifier.dropped_count() >= 1);
+
+        release.store(true, Ordering::Release);
+        server.join().unwrap();
+        drop(notifier);
+        let _ = std::fs::remove_file(&sock);
     }
 }
