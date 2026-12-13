@@ -61,33 +61,32 @@ impl<R: BufRead> Iterator for ConfLines<R> {
             }
             self.linenum += 1;
 
-            let line = unescape_and_strip(&raw);
-            let line = line.trim().to_string();
-            if line.is_empty() {
+            let without_comment = strip_comment_raw(&raw);
+            let trimmed = without_comment.trim();
+            if trimmed.is_empty() {
                 continue;
             }
 
-            // Split directive / value on first whitespace run.
-            let it = line.char_indices();
-            let mut end = line.len();
-            for (i, c) in it {
+            // Split directive / value on first raw whitespace run BEFORE
+            // unescaping `\n`/`\r` so escaped leading/trailing newlines and
+            // whitespace survive round-trips intact (`BUG-90`).
+            let mut end = trimmed.len();
+            for (i, c) in trimmed.char_indices() {
                 if c.is_whitespace() {
                     end = i;
                     break;
                 }
             }
-            let name = line[..end].to_string();
+            let name = unescape_only(&trimmed[..end]);
             let mut value: Option<String> = None;
-            if end < line.len() {
-                let rest = line[end..].trim_start();
-                if !rest.is_empty() {
-                    let mut v = rest.to_string();
-                    if name.starts_with('<') {
+            if end < trimmed.len() {
+                let raw_rest = trimmed[end..].trim_start();
+                if !raw_rest.is_empty() {
+                    let raw_val = if name.starts_with('<') {
                         // Must end with '>' — strip it, else syntax error
                         // (value = NULL in the C original).
-                        if v.ends_with('>') {
-                            v.pop();
-                            v = v.trim_end().to_string();
+                        if let Some(stripped) = raw_rest.strip_suffix('>') {
+                            stripped.trim_end()
                         } else {
                             return Some(Ok(ConfLine {
                                 linenum: self.linenum,
@@ -95,7 +94,10 @@ impl<R: BufRead> Iterator for ConfLines<R> {
                                 value: None,
                             }));
                         }
-                    }
+                    } else {
+                        raw_rest
+                    };
+                    let v = unescape_only(raw_val);
                     if !v.is_empty() {
                         value = Some(v);
                     }
@@ -118,30 +120,46 @@ pub fn conf_lines<R: Read>(r: R) -> ConfLines<std::io::BufReader<R>> {
     ConfLines::new(std::io::BufReader::new(r))
 }
 
-/// Apply `cupsFileGetConf`'s escape processing and comment stripping.
-///
-/// `#` terminates the line; `\\` `\#` `\n` `\r` are unescaped.
-fn unescape_and_strip(raw: &str) -> String {
+/// Strip an unescaped `#` comment from a raw configuration line without
+/// unescaping escape sequences yet.
+fn strip_comment_raw(raw: &str) -> &str {
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'#' => return &raw[..i],
+            b'\\' if i + 1 < bytes.len() && matches!(bytes[i + 1], b'\\' | b'#' | b'n' | b'r') => {
+                i += 2;
+            }
+            _ => {
+                i += utf8_len(bytes[i]);
+            }
+        }
+    }
+    raw
+}
+
+/// Unescape `\\`, `\#`, `\n`, and `\r` sequences in place.
+fn unescape_only(raw: &str) -> String {
     let bytes = raw.as_bytes();
     let mut out = String::with_capacity(raw.len());
     let mut i = 0;
     while i < bytes.len() {
-        match bytes[i] {
-            b'#' => break,
-            b'\\' if i + 1 < bytes.len() && matches!(bytes[i + 1], b'\\' | b'#' | b'n' | b'r') => {
-                match bytes[i + 1] {
-                    b'n' => out.push('\n'),
-                    b'r' => out.push('\r'),
-                    c => out.push(c as char),
-                }
-                i += 2;
+        if bytes[i] == b'\\'
+            && i + 1 < bytes.len()
+            && matches!(bytes[i + 1], b'\\' | b'#' | b'n' | b'r')
+        {
+            match bytes[i + 1] {
+                b'n' => out.push('\n'),
+                b'r' => out.push('\r'),
+                c => out.push(c as char),
             }
-            _ => {
-                // Preserve UTF-8: copy the whole codepoint.
-                let ch_len = utf8_len(bytes[i]);
-                out.push_str(&raw[i..(i + ch_len).min(raw.len())]);
-                i += ch_len;
-            }
+            i += 2;
+        } else {
+            // Preserve UTF-8: copy the whole codepoint.
+            let ch_len = utf8_len(bytes[i]);
+            out.push_str(&raw[i..(i + ch_len).min(raw.len())]);
+            i += ch_len;
         }
     }
     out

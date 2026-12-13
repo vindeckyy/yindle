@@ -212,7 +212,7 @@ fn lookup(table: &[(&str, VarType)], name: &str) -> Option<VarType> {
 
 /// The coercion switch — mirrors `parse_variable`'s `switch (var->type)`.
 #[allow(clippy::too_many_lines)]
-fn coerce<D: Diag>(
+pub(crate) fn coerce<D: Diag>(
     name: &str,
     ty: VarType,
     value: Option<&str>,
@@ -238,6 +238,7 @@ fn coerce<D: Diag>(
                 return Err(());
             }
             // strtol base 0 semantics: 0x hex, 0 octal, else decimal.
+            // Require pure radix digits (rejects `0x+10`, `0+7`, `0x-1`, etc.).
             let (digits, radix) =
                 if let Some(h) = v.strip_prefix("0x").or_else(|| v.strip_prefix("0X")) {
                     (h, 16)
@@ -246,6 +247,16 @@ fn coerce<D: Diag>(
                 } else {
                     (v, 10)
                 };
+            let valid_digits = !digits.is_empty()
+                && match radix {
+                    16 => digits.bytes().all(|b| b.is_ascii_hexdigit()),
+                    8 => digits.bytes().all(|b| (b'0'..=b'7').contains(&b)),
+                    _ => digits.bytes().all(|b| b.is_ascii_digit()),
+                };
+            if !valid_digits {
+                lerr("Bad integer value");
+                return Err(());
+            }
             match i64::from_str_radix(digits, radix) {
                 Ok(n) if (0..=i64::from(i32::MAX)).contains(&n) => Ok(Typed::Int(n)),
                 _ => {
@@ -264,31 +275,30 @@ fn coerce<D: Diag>(
                 return Err(());
             }
             let (num, unit) = split_num(v);
-            let mut n: f64 = num.parse().map_err(|_| lerr("Bad size value"))?;
-            match unit.chars().next().map(|c| c.to_ascii_lowercase()) {
-                None => {}
-                Some('g') => n *= 1024.0 * 1024.0 * 1024.0,
-                Some('m') => n *= 1024.0 * 1024.0,
-                Some('k') => n *= 1024.0,
+            let mult: u64 = match unit.to_ascii_lowercase().as_str() {
+                "" | "b" => 1,
+                "k" | "kb" | "kib" => 1024,
+                "m" | "mb" | "mib" => 1024 * 1024,
+                "g" | "gb" | "gib" => 1024 * 1024 * 1024,
+                "t" | "tb" | "tib" => 1024 * 1024 * 1024 * 1024,
                 _ => {
                     lerr("Unknown size units");
                     return Err(());
                 }
-            }
-            #[allow(clippy::cast_precision_loss)] // loose range sanity bound
-            if !(0.0..=(i64::MAX as f64)).contains(&n) {
+            };
+            if let Ok(n) = parse_scaled_u64(num, mult, i64::MAX as u64) {
+                Ok(Typed::Size(n))
+            } else {
                 lerr("Bad size value");
-                return Err(());
+                Err(())
             }
-            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            Ok(Typed::Size(n as u64))
         }
         VarType::Perm => {
             let Some(v) = value else {
                 lerr("Missing permissions value");
                 return Err(());
             };
-            if !v.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+            if v.is_empty() || !v.bytes().all(|b| (b'0'..=b'7').contains(&b)) {
                 lerr("Bad permissions value");
                 return Err(());
             }
@@ -342,26 +352,28 @@ fn coerce<D: Diag>(
                 return Err(());
             }
             let (num, unit) = split_num(v);
-            let mut n: f64 = num
-                .parse()
-                .map_err(|_| lerr("Unknown time interval value"))?;
-            match unit.chars().next().map(|c| c.to_ascii_lowercase()) {
-                None => {}
-                Some('w') => n *= 7.0 * 24.0 * 60.0 * 60.0,
-                Some('d') => n *= 24.0 * 60.0 * 60.0,
-                Some('h') => n *= 60.0 * 60.0,
-                Some('m') => n *= 60.0,
+            let mult: u64 = match unit.to_ascii_lowercase().as_str() {
+                "" | "s" | "sec" | "secs" | "second" | "seconds" => 1,
+                "m" | "min" | "mins" | "minute" | "minutes" => 60,
+                "h" | "hr" | "hrs" | "hour" | "hours" => 60 * 60,
+                "d" | "day" | "days" => 24 * 60 * 60,
+                "w" | "wk" | "wks" | "week" | "weeks" => 7 * 24 * 60 * 60,
                 _ => {
                     lerr("Unknown time interval value");
                     return Err(());
                 }
+            };
+            match parse_scaled_u64(num, mult, i32::MAX as u64) {
+                Ok(n) => Ok(Typed::Time(i64::try_from(n).unwrap_or(i64::from(i32::MAX)))),
+                Err(ScaleErr::Syntax) => {
+                    lerr("Unknown time interval value");
+                    Err(())
+                }
+                Err(ScaleErr::Overflow) => {
+                    lerr("Bad time value");
+                    Err(())
+                }
             }
-            if !(0.0..=f64::from(i32::MAX)).contains(&n) {
-                lerr("Bad time value");
-                return Err(());
-            }
-            #[allow(clippy::cast_possible_truncation)]
-            Ok(Typed::Time(n as i64))
         }
         VarType::Boolean => {
             let Some(v) = value else {
@@ -410,6 +422,62 @@ fn split_num(v: &str) -> (&str, &str) {
         .find(|c: char| !(c.is_ascii_digit() || c == '.'))
         .unwrap_or(v.len());
     (&v[..i], &v[i..])
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScaleErr {
+    Syntax,
+    Overflow,
+}
+
+/// Parse a non-negative integer or decimal number and scale by `mult` using
+/// checked integer arithmetic (no `f64` precision loss or rounding past `max_val`).
+fn parse_scaled_u64(num: &str, mult: u64, max_val: u64) -> Result<u64, ScaleErr> {
+    if num.is_empty() {
+        return Err(ScaleErr::Syntax);
+    }
+    if let Some((whole_s, frac_s)) = num.split_once('.') {
+        if whole_s.is_empty()
+            || frac_s.is_empty()
+            || !whole_s.bytes().all(|b| b.is_ascii_digit())
+            || !frac_s.bytes().all(|b| b.is_ascii_digit())
+        {
+            return Err(ScaleErr::Syntax);
+        }
+        let whole = whole_s.parse::<u64>().map_err(|_| ScaleErr::Overflow)?;
+        let whole_scaled = u128::from(whole)
+            .checked_mul(u128::from(mult))
+            .ok_or(ScaleErr::Overflow)?;
+        let mut frac_num: u128 = 0;
+        let mut frac_den: u128 = 1;
+        for b in frac_s.bytes() {
+            if frac_den < 1_000_000_000_000 {
+                frac_num = frac_num * 10 + u128::from(b - b'0');
+                frac_den *= 10;
+            }
+        }
+        let frac_scaled = frac_num
+            .checked_mul(u128::from(mult))
+            .ok_or(ScaleErr::Overflow)?
+            / frac_den;
+        let total = whole_scaled
+            .checked_add(frac_scaled)
+            .ok_or(ScaleErr::Overflow)?;
+        if total > u128::from(max_val) {
+            return Err(ScaleErr::Overflow);
+        }
+        u64::try_from(total).map_err(|_| ScaleErr::Overflow)
+    } else {
+        if !num.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(ScaleErr::Syntax);
+        }
+        let whole = num.parse::<u64>().map_err(|_| ScaleErr::Overflow)?;
+        let total = whole.checked_mul(mult).ok_or(ScaleErr::Overflow)?;
+        if total > max_val {
+            return Err(ScaleErr::Overflow);
+        }
+        Ok(total)
+    }
 }
 
 /// Store a typed value into `CupsdConfig`.
@@ -522,7 +590,12 @@ fn apply_files(c: &mut CupsFilesConfig, server_root: &str, name: &str, v: Typed)
     }
     match name.to_ascii_lowercase().as_str() {
         "accesslog" => strf!(c.access_log),
-        "cachedir" => strf!(c.cache_dir),
+        "cachedir" => {
+            if let Typed::Str(s) = v {
+                c.cache_dir = Some(s);
+                c.cache_dir_explicit = true;
+            }
+        }
         "configfileperm" => {
             if let Typed::Perm(p) = v {
                 c.config_file_perm = p;
@@ -557,9 +630,15 @@ fn apply_files(c: &mut CupsFilesConfig, server_root: &str, name: &str, v: Typed)
         "serverroot" => {
             if let Typed::Str(s) = v {
                 c.server_root = Some(s);
+                c.server_root_explicit = true;
             }
         }
-        "statedir" => strf!(c.state_dir),
+        "statedir" => {
+            if let Typed::Str(s) = v {
+                c.state_dir = Some(s);
+                c.state_dir_explicit = true;
+            }
+        }
         "stripuserdomain" => boolf!(c.strip_user_domain),
         "synconclose" => boolf!(c.sync_on_close),
         "systemgroupauthkey" => strf!(c.system_group_auth_key),

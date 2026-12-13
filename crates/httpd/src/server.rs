@@ -6,7 +6,7 @@
 
 use std::fmt::Write as _;
 use std::future::Future;
-use std::io::{self, Read as _};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -39,6 +39,54 @@ pub const DEFAULT_BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 pub const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Default keep-alive idle timeout between pipelined/persistent requests (30s).
 pub const DEFAULT_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// RFC 2817 `Upgrade` protocol token for TLS 1.2 (`CRYPTO-45`).
+pub const TLS_UPGRADE_1_2: &str = "TLS/1.2";
+/// RFC 2817 `Upgrade` protocol token for TLS 1.3 (`CRYPTO-45`).
+pub const TLS_UPGRADE_1_3: &str = "TLS/1.3";
+
+/// Choose the advertised RFC 2817 `Upgrade` header token (`"TLS/1.3"` when
+/// TLS 1.3 is the minimum configured protocol, otherwise `"TLS/1.2"`; `CRYPTO-45`).
+#[must_use]
+pub const fn tls_upgrade_token(min_tls_1_3: bool) -> &'static str {
+    if min_tls_1_3 {
+        TLS_UPGRADE_1_3
+    } else {
+        TLS_UPGRADE_1_2
+    }
+}
+
+/// Returns `true` if `tok` matches RFC 2817 `TLS/<digit>.<digit>` (e.g. `TLS/1.2`,
+/// `TLS/1.3`; `BUG-50`).
+pub(crate) fn is_valid_tls_upgrade_token(tok: &str) -> bool {
+    let bytes = tok.as_bytes();
+    bytes.len() == 7
+        && bytes[..4].eq_ignore_ascii_case(b"TLS/")
+        && bytes[4].is_ascii_digit()
+        && bytes[5] == b'.'
+        && bytes[6].is_ascii_digit()
+}
+
+/// Select the default fallback `Upgrade` token when a handler returns `101`
+/// without setting an explicit `Upgrade` header (`CRYPTO-45`).
+fn negotiate_tls_upgrade_token(headers: &Headers) -> &'static str {
+    let mut saw_12 = false;
+    let mut saw_13 = false;
+    for raw in headers.get_all("upgrade") {
+        for tok in raw.split(',').map(str::trim) {
+            if tok.eq_ignore_ascii_case(TLS_UPGRADE_1_2) {
+                saw_12 = true;
+            } else if tok.eq_ignore_ascii_case(TLS_UPGRADE_1_3) {
+                saw_13 = true;
+            }
+        }
+    }
+    if saw_13 && !saw_12 {
+        TLS_UPGRADE_1_3
+    } else {
+        TLS_UPGRADE_1_2
+    }
+}
 
 const MAX_CHUNK_LINE_LEN: usize = 64;
 const STREAM_CHUNK_SIZE: usize = 16 * 1024;
@@ -239,8 +287,23 @@ pub fn validate_host(
     validator.is_allowed(host_header)
 }
 
-/// Parse an HTTP `Host` header value into its normalized lowercase host (without port).
-fn parse_host_header(raw: &str) -> Option<String> {
+fn parse_host_port(port_str: &str) -> Option<u16> {
+    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let port = port_str.parse::<u16>().ok()?;
+    if port == 0 {
+        return None;
+    }
+    Some(port)
+}
+
+/// Parse an HTTP `Host` header value (or URI authority) into its canonical
+/// lowercase host and optional non-zero port (`BUG-49`).
+///
+/// Canonicalizes IPv6 literals via [`std::net::Ipv6Addr::to_string`], rejects
+/// port `0`, leading/consecutive dots, empty labels, and disallowed bytes.
+fn parse_host_header_with_port(raw: &str) -> Option<(String, Option<u16>)> {
     let s = raw.trim();
     if s.is_empty()
         || s.bytes()
@@ -251,42 +314,45 @@ fn parse_host_header(raw: &str) -> Option<String> {
     if let Some(rest) = s.strip_prefix('[') {
         // IPv6 literal: `[::1]` or `[::1]:631`
         let (addr, after) = rest.split_once(']')?;
-        if addr.is_empty() || addr.parse::<std::net::Ipv6Addr>().is_err() {
-            return None;
-        }
-        if !after.is_empty() {
+        let v6: std::net::Ipv6Addr = addr.parse().ok()?;
+        let port = if after.is_empty() {
+            None
+        } else {
             let port_str = after.strip_prefix(':')?;
-            if port_str.is_empty()
-                || !port_str.bytes().all(|b| b.is_ascii_digit())
-                || port_str.parse::<u16>().is_err()
-            {
-                return None;
-            }
-        }
-        return Some(addr.to_ascii_lowercase());
+            Some(parse_host_port(port_str)?)
+        };
+        return Some((v6.to_string(), port));
     }
-    let host_part = match s.rsplit_once(':') {
+    let (host_part, port) = match s.rsplit_once(':') {
         Some((h, port_str)) => {
-            if h.contains(':')
-                || port_str.is_empty()
-                || !port_str.bytes().all(|b| b.is_ascii_digit())
-                || port_str.parse::<u16>().is_err()
-            {
+            if h.contains(':') {
                 return None;
             }
-            h
+            (h, Some(parse_host_port(port_str)?))
         }
-        None => s,
+        None => (s, None),
     };
-    let clean = host_part.trim_end_matches('.');
-    if clean.is_empty()
-        || !clean
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
-    {
+    // Allow at most one trailing FQDN dot (`srv.example.`); reject leading or
+    // consecutive dots (`..corp.example`, `a..b`, `srv.example..`).
+    let clean = host_part.strip_suffix('.').unwrap_or(host_part);
+    if clean.is_empty() {
         return None;
     }
-    Some(clean.to_ascii_lowercase())
+    for label in clean.split('.') {
+        if label.is_empty()
+            || !label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return None;
+        }
+    }
+    Some((clean.to_ascii_lowercase(), port))
+}
+
+/// Parse an HTTP `Host` header value into its normalized lowercase host (without port).
+fn parse_host_header(raw: &str) -> Option<String> {
+    parse_host_header_with_port(raw).map(|(host, _)| host)
 }
 
 fn is_loopback_host(host: &str) -> bool {
@@ -298,17 +364,41 @@ fn is_loopback_host(host: &str) -> bool {
 }
 
 fn host_pattern_matches(pattern: &str, host: &str) -> bool {
-    let pat = pattern.trim().trim_end_matches('.');
-    if pat.is_empty() {
+    let raw = pattern.trim();
+    if raw.is_empty() {
         return false;
     }
-    if pat == "*" {
+    // Reject `"*."` / `"*.."` before trimming dots so they never degrade to `"*"` (`BUG-49`).
+    if raw == "*" {
         return true;
     }
-    if let Some(suffix) = pat.strip_prefix("*.") {
+    if let Some(rest) = raw.strip_prefix("*.") {
+        let suffix = rest.strip_suffix('.').unwrap_or(rest);
+        if suffix.is_empty()
+            || suffix.starts_with('.')
+            || suffix.ends_with('.')
+            || suffix.contains("..")
+        {
+            return false;
+        }
         let suffix_lower = suffix.to_ascii_lowercase();
         let dot_suffix = format!(".{suffix_lower}");
         return host.ends_with(&dot_suffix) && host.len() > dot_suffix.len();
+    }
+    if raw.contains('*') {
+        return false;
+    }
+    // Canonicalize IPv6 patterns (bare `2001:db8::1` or bracketed `[2001:db8::1]`).
+    let unbracketed = raw
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(raw);
+    if let Ok(v6) = unbracketed.parse::<std::net::Ipv6Addr>() {
+        return host == v6.to_string();
+    }
+    let pat = raw.strip_suffix('.').unwrap_or(raw);
+    if pat.is_empty() || pat.starts_with('.') || pat.ends_with('.') || pat.contains("..") {
+        return false;
     }
     host.eq_ignore_ascii_case(pat)
 }
@@ -700,11 +790,30 @@ where
             }
         };
 
+        // RFC 9110 §10.1.1 (`BUG-48`): validate ALL `Expect` headers before precheck,
+        // returning `417 Expectation Failed` on any unknown/malformed expectation token.
+        if validate_expect_headers(&req).is_err() {
+            let resp = Response::status(StatusCode::EXPECTATION_FAILED);
+            let _ = write_response(stream, &resp, false, false, cfg.write_timeout).await;
+            return Ok(ConnectionOutcome::Closed);
+        }
+
         let head_only = req.method == Method::Head;
         let client_keep = req.keep_alive && cfg.keep_alive;
         let wants_tls_upgrade = req.wants_tls_upgrade;
+        let default_upgrade_token = negotiate_tls_upgrade_token(&req.headers);
         let has_pending_body =
             !matches!(framing, BodyFraming::None | BodyFraming::ContentLength(0));
+
+        // RFC 2817 / `BUG-50`: reject `OPTIONS *` TLS upgrade carrying a request body
+        // with `400 Bad Request` rather than allowing `101 Switching Protocols`.
+        if wants_tls_upgrade && has_pending_body {
+            let resp = Response::status(StatusCode::BAD_REQUEST);
+            let _ = write_response(stream, &resp, false, false, cfg.write_timeout).await;
+            return Err(ServeError::BadRequest(
+                "OPTIONS * TLS upgrade must not carry a request body",
+            ));
+        }
 
         // Headers-first pre-body check (HTTP-01): may reject 401/403/426/429 or
         // answer 101 BEFORE emitting `100 Continue` or reading/spooling the body.
@@ -715,6 +824,7 @@ where
                     head_only,
                     keep_alive: client_keep && !has_pending_body,
                     allow_tls_upgrade: wants_tls_upgrade && !has_pending_body,
+                    default_upgrade_token,
                 };
                 if let Some(outcome) = finish_response(stream, &mut buf, cfg, resp, flags).await? {
                     return Ok(outcome);
@@ -735,6 +845,7 @@ where
             head_only,
             keep_alive: client_keep,
             allow_tls_upgrade: wants_tls_upgrade,
+            default_upgrade_token,
         };
         if let Some(outcome) = finish_response(stream, &mut buf, cfg, resp, flags).await? {
             return Ok(outcome);
@@ -779,6 +890,7 @@ struct ResponseFlags {
     head_only: bool,
     keep_alive: bool,
     allow_tls_upgrade: bool,
+    default_upgrade_token: &'static str,
 }
 
 async fn finish_response<S: AsyncWrite + Unpin>(
@@ -791,13 +903,13 @@ async fn finish_response<S: AsyncWrite + Unpin>(
     resp.headers.set("Server", cfg.server_tokens.clone());
 
     // HTTP-07: Only trigger RFC 2817 TLS upgrade handoff when the request
-    // genuinely requested `OPTIONS *` + `Connection: Upgrade` + `Upgrade: TLS/...`.
+    // genuinely requested `OPTIONS *` + `Connection: Upgrade` + `Upgrade: TLS/<d>.<d>`.
     if resp.status == StatusCode::SWITCHING_PROTOCOLS && flags.allow_tls_upgrade {
         if !resp.headers.connection_has("upgrade") {
             resp.headers.set("Connection", "Upgrade");
         }
         if !resp.headers.contains("upgrade") {
-            resp.headers.set("Upgrade", "TLS/1.2");
+            resp.headers.set("Upgrade", flags.default_upgrade_token);
         }
         write_response(stream, &resp, false, true, cfg.write_timeout).await?;
         let leftover = std::mem::replace(buf, ReadBuf::with_capacity(0)).into_remaining();
@@ -818,6 +930,40 @@ async fn finish_response<S: AsyncWrite + Unpin>(
     Ok(None)
 }
 
+/// Extract `(scheme, authority)` from an absolute-form HTTP request-target
+/// (RFC 9112 §3.2.2, `BUG-49`).
+fn parse_absolute_uri_authority(uri: &str) -> Result<Option<(&str, &str)>, ServeError> {
+    let Some((scheme, rest)) = uri.split_once("://") else {
+        return Ok(None);
+    };
+    if scheme.is_empty()
+        || !scheme.as_bytes()[0].is_ascii_alphabetic()
+        || !scheme
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+    {
+        return Ok(None);
+    }
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..end];
+    if authority.is_empty() || authority.contains('@') {
+        return Err(ServeError::BadRequest("invalid absolute-URI authority"));
+    }
+    Ok(Some((scheme, authority)))
+}
+
+fn default_port_for_scheme(scheme: &str) -> Option<u16> {
+    if scheme.eq_ignore_ascii_case("http") {
+        Some(80)
+    } else if scheme.eq_ignore_ascii_case("https") {
+        Some(443)
+    } else if scheme.eq_ignore_ascii_case("ipp") || scheme.eq_ignore_ascii_case("ipps") {
+        Some(631)
+    } else {
+        None
+    }
+}
+
 fn validate_request_host(
     req: &Request,
     validator: Option<&HostValidator>,
@@ -826,20 +972,75 @@ fn validate_request_host(
     if host_count > 1 {
         return Err(ServeError::BadRequest("duplicate Host header"));
     }
-    if req.version == HttpVersion::V11 && host_count == 0 {
+    // RFC 9112 §3.2 & `BUG-04`: HTTP/1.1 always requires `Host`, and when
+    // `HostValidator` (DNS-rebinding defense) is enabled, HTTP/1.0 and HTTP/0.9
+    // requests without `Host` must also be rejected with `400 Bad Request`.
+    if (req.version == HttpVersion::V11 || validator.is_some()) && host_count == 0 {
         return Err(ServeError::BadRequest("missing Host header"));
     }
+    let mut parsed_host: Option<(String, Option<u16>)> = None;
     if let Some(host_val) = req.headers.get("host") {
-        if parse_host_header(host_val).is_none() {
+        let Some(hp) = parse_host_header_with_port(host_val) else {
             return Err(ServeError::BadRequest("malformed Host header"));
-        }
+        };
         if let Some(v) = validator {
             if !v.is_allowed(host_val) {
                 return Err(ServeError::BadRequest("disallowed Host header"));
             }
         }
+        parsed_host = Some(hp);
+    }
+    // RFC 9112 §3.2.2 (`BUG-49`): if request-target is in absolute-form, its
+    // authority must be syntactically valid and match the `Host` header.
+    if let Some((scheme, authority)) = parse_absolute_uri_authority(&req.uri)? {
+        let Some((auth_host, auth_port)) = parse_host_header_with_port(authority) else {
+            return Err(ServeError::BadRequest("malformed absolute-URI authority"));
+        };
+        if let Some((ref hdr_host, hdr_port)) = parsed_host {
+            let def_port = default_port_for_scheme(scheme);
+            let ports_match = auth_port == hdr_port
+                || (auth_port.or(def_port).is_some()
+                    && auth_port.or(def_port) == hdr_port.or(def_port));
+            if auth_host != *hdr_host || !ports_match {
+                return Err(ServeError::BadRequest(
+                    "absolute-URI authority does not match Host header",
+                ));
+            }
+        } else if let Some(v) = validator {
+            if !v.is_allowed(authority) {
+                return Err(ServeError::BadRequest("disallowed absolute-URI authority"));
+            }
+        }
     }
     Ok(())
+}
+
+/// Validate all `Expect` headers per RFC 9110 §10.1.1 (`BUG-48`).
+///
+/// Returns `Ok(true)` if `100-continue` was requested and no unknown tokens
+/// exist, `Ok(false)` if no `Expect` headers were sent, or `Err(())` for any
+/// unknown/empty expectation token (caller responds `417 Expectation Failed`).
+fn validate_expect_headers(req: &Request) -> Result<bool, ()> {
+    let mut wants_continue = false;
+    for raw in req.headers.get_all("expect") {
+        let mut saw_token = false;
+        for part in raw.split(',') {
+            let tok = part.trim();
+            if tok.is_empty() {
+                return Err(());
+            }
+            if tok.eq_ignore_ascii_case("100-continue") {
+                wants_continue = true;
+                saw_token = true;
+            } else {
+                return Err(());
+            }
+        }
+        if !saw_token {
+            return Err(());
+        }
+    }
+    Ok(wants_continue)
 }
 
 /// Read one request line + headers enforcing strict `\r\n\r\n` framing and
@@ -872,7 +1073,7 @@ async fn read_request<R: AsyncRead + Unpin>(
             }
             break pos;
         }
-        if buf.len() > MAX_HEADER_BLOCK {
+        if buf.len() > MAX_HEADER_BLOCK + 3 {
             return Err(ServeError::HeaderTooLarge);
         }
         match tokio::time::timeout_at(deadline, r.read(&mut buf.scratch)).await {
@@ -922,7 +1123,8 @@ fn parse_request_head(head: &str) -> Result<Request, ServeError> {
             };
             (*m, *u, ver)
         }
-        [m, u] => (*m, *u, HttpVersion::V09),
+        [m, u] if *m == "GET" => (*m, *u, HttpVersion::V09),
+        [_, _] => return Err(ServeError::BadRequest("HTTP/0.9 only permits GET")),
         _ => return Err(ServeError::BadRequest("malformed request line")),
     };
 
@@ -978,12 +1180,13 @@ fn parse_request_head(head: &str) -> Result<Request, ServeError> {
         _ => false,
     };
 
-    let wants_tls_upgrade = method == Method::Options
+    let wants_tls_upgrade = version == HttpVersion::V11
+        && method == Method::Options
         && uri == "*"
         && headers.connection_has("upgrade")
         && headers.get_all("upgrade").any(|v| {
             v.split(',')
-                .any(|tok| tok.trim().to_ascii_lowercase().starts_with("tls/"))
+                .any(|tok| is_valid_tls_upgrade_token(tok.trim()))
         });
 
     Ok(Request {
@@ -1032,6 +1235,12 @@ fn validate_body_framing(req: &Request) -> Result<BodyFraming, ServeError> {
     }
 
     if te_count > 0 {
+        // RFC 9112 §6.1 & `BUG-05`: Transfer-Encoding is only defined for HTTP/1.1.
+        if req.version != HttpVersion::V11 {
+            return Err(ServeError::BadRequest(
+                "Transfer-Encoding is not allowed on non-HTTP/1.1 requests",
+            ));
+        }
         let mut codings = Vec::new();
         for raw in req.headers.get_all("transfer-encoding") {
             for part in raw.split(',') {
@@ -1132,10 +1341,13 @@ async fn read_body_with_framing<S: AsyncRead + AsyncWrite + Unpin>(
         }
     }
 
-    if req
-        .headers
-        .get("expect")
-        .is_some_and(|v| v.eq_ignore_ascii_case("100-continue"))
+    // RFC 9110 §10.1.1 (`BUG-48`): send `100 Continue` only for HTTP/1.1 requests
+    // carrying a `100-continue` expectation across any `Expect` header.
+    if req.version == HttpVersion::V11
+        && req.headers.get_all("expect").any(|v| {
+            v.split(',')
+                .any(|t| t.trim().eq_ignore_ascii_case("100-continue"))
+        })
     {
         write_all_timeout(s, b"HTTP/1.1 100 Continue\r\n\r\n", cfg.write_timeout).await?;
     }
@@ -1255,13 +1467,11 @@ impl Drop for BodySink {
     }
 }
 
-/// Generate 128 bits of CSPRNG randomness encoded as 32 lowercase hex chars.
-///
-/// Fails closed if `/dev/urandom` cannot be read (HTTP-04).
+/// Generate 128 bits of CSPRNG randomness encoded as 32 lowercase hex chars
+/// using `yindle_sys::fill_random` (zero per-call `/dev/urandom` FDs; `CRYPTO-34`).
 fn random_u128_hex() -> io::Result<String> {
     let mut raw = [0u8; 16];
-    let mut f = std::fs::File::open("/dev/urandom")?;
-    f.read_exact(&mut raw)?;
+    sys::fill_random(&mut raw)?;
     let mut hex = String::with_capacity(32);
     for b in raw {
         let _ = write!(hex, "{b:02x}");
@@ -1420,6 +1630,22 @@ async fn read_chunked_to_sink<R: AsyncRead + Unpin>(
                 let tl = read_crlf_line(r, buf, MAX_TRAILER_BYTES, deadline, idle_timeout).await?;
                 if tl.is_empty() {
                     break;
+                }
+                // Validate every chunked trailer with RFC 9112 header-line grammar (`BUG-50`).
+                if tl.starts_with([' ', '\t']) {
+                    return Err(ServeError::BadRequest(
+                        "obs-fold continuation rejected in chunked trailer",
+                    ));
+                }
+                let Some((tname, raw_tval)) = tl.split_once(':') else {
+                    return Err(ServeError::BadRequest("malformed chunked trailer line"));
+                };
+                if !is_valid_header_name(tname) {
+                    return Err(ServeError::BadRequest("invalid chunked trailer name"));
+                }
+                let tval = raw_tval.trim_matches([' ', '\t']);
+                if !is_valid_header_value(tval) {
+                    return Err(ServeError::BadRequest("invalid chunked trailer value"));
                 }
                 trailer_lines += 1;
                 if trailer_lines > MAX_TRAILER_LINES {
@@ -2771,5 +2997,326 @@ mod tests {
         rb.consume(6);
         assert!(rb.is_empty());
         drop(rb);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn wave2_audit_regressions_bug03_04_05_48_49_50_crypto34_44_45() {
+        // BUG-03: 304 Not Modified must never emit body bytes or synthesized Content-Length.
+        let mut r304 = Response::with_body(
+            StatusCode::NOT_MODIFIED,
+            "text/plain",
+            b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nevil".to_vec(),
+        );
+        r304.headers.set("Content-Length", "42");
+        r304.headers.set("ETag", "\"abc\"");
+        let wire304 = String::from_utf8(r304.encode(false, true)).unwrap();
+        assert!(wire304.starts_with("HTTP/1.1 304 Not Modified\r\n"));
+        assert!(wire304.contains("ETag: \"abc\"\r\n"));
+        assert!(!wire304.contains("Content-Length:"));
+        assert!(wire304.ends_with("\r\n\r\n"));
+
+        // CRYPTO-44: Cookie & Set-Cookie redacted in Debug and zeroized on overwrite/remove/zeroize.
+        let mut ch = Headers::new();
+        ch.set("Cookie", "sid=supersecret");
+        ch.set("Set-Cookie", "sid=newsecret; HttpOnly");
+        let cdbg = format!("{ch:?}");
+        assert!(!cdbg.contains("supersecret"));
+        assert!(!cdbg.contains("newsecret"));
+        assert!(cdbg.contains("<redacted>"));
+        ch.zeroize_sensitive();
+        assert_eq!(ch.get("cookie"), Some(""));
+        assert_eq!(ch.get("set-cookie"), Some(""));
+
+        // CRYPTO-34: random_u128_hex produces unique 32-char hex strings via sys::fill_random.
+        let h1 = random_u128_hex().unwrap();
+        let h2 = random_u128_hex().unwrap();
+        assert_eq!(h1.len(), 32);
+        assert_eq!(h2.len(), 32);
+        assert_ne!(h1, h2);
+        assert!(h1.bytes().all(|b| b.is_ascii_hexdigit()));
+
+        // BUG-50 (header CTLs): reject 0x00..=0x1f except `\t`, and reject 0x7f DEL.
+        assert!(is_valid_header_value("hello\tworld ~!"));
+        for ctl in [0x00u8, 0x01, 0x08, 0x0a, 0x0b, 0x0c, 0x0d, 0x1f, 0x7f] {
+            let s = format!("a{}b", ctl as char);
+            assert!(
+                !is_valid_header_value(&s),
+                "CTL 0x{ctl:02x} must be rejected"
+            );
+        }
+
+        // BUG-49: HostValidator rejects `*.`, leading/consecutive dots, port 0; canonicalizes IPv6.
+        assert!(!validate_host("rebind.evil.com", None, &["*.".into()]));
+        assert!(!validate_host("rebind.evil.com", None, &["*..".into()]));
+        assert!(!validate_host(
+            "..corp.example",
+            None,
+            &["*.corp.example".into()]
+        ));
+        assert!(!validate_host(
+            ".corp.example",
+            None,
+            &["*.corp.example".into()]
+        ));
+        assert!(!validate_host(
+            "a..corp.example",
+            None,
+            &["*.corp.example".into()]
+        ));
+        assert!(!validate_host("srv.example..", Some("srv.example"), &[]));
+        assert!(!validate_host("localhost:0", None, &[]));
+        assert!(!validate_host("[::1]:0", None, &[]));
+        assert!(validate_host(
+            "[2001:0db8::1]:631",
+            Some("2001:db8::1"),
+            &[]
+        ));
+        assert!(validate_host(
+            "[2001:db8::1]",
+            Some("[2001:0db8:0:0::1]"),
+            &[]
+        ));
+
+        // CRYPTO-45: Dynamic TLS upgrade token helpers and opt-in HSTS.
+        assert_eq!(tls_upgrade_token(false), TLS_UPGRADE_1_2);
+        assert_eq!(tls_upgrade_token(true), TLS_UPGRADE_1_3);
+        let r_hsts = Response::status(StatusCode::OK)
+            .with_security_headers()
+            .with_hsts(31_536_000, true);
+        let wire_hsts = String::from_utf8(r_hsts.encode(false, true)).unwrap();
+        assert!(wire_hsts
+            .contains("Strict-Transport-Security: max-age=31536000; includeSubDomains\r\n"));
+        let r_no_hsts = Response::status(StatusCode::OK).with_security_headers();
+        assert!(!String::from_utf8(r_no_hsts.encode(false, true))
+            .unwrap()
+            .contains("Strict-Transport-Security"));
+        let r_up13 = Response::upgrade_required_tls(tls_upgrade_token(true));
+        assert_eq!(r_up13.headers.get("upgrade"), Some("TLS/1.3"));
+        let r_sw13 = Response::switching_protocols_tls(tls_upgrade_token(true));
+        assert_eq!(r_sw13.headers.get("upgrade"), Some("TLS/1.3"));
+
+        block_on(async {
+            let cfg = ServerConfig::default();
+            let cfg_with_hv = ServerConfig {
+                host_validator: Some(HostValidator::new(
+                    Some("2001:db8::1".into()),
+                    vec!["print.internal".into()],
+                )),
+                ..ServerConfig::default()
+            };
+
+            // BUG-04: HTTP/0.9 non-GET methods always rejected; missing Host on 1.0/0.9 rejected
+            // when HostValidator is active.
+            for raw in [
+                &b"DELETE /printers/lp\r\n\r\n"[..],
+                &b"POST /admin\r\n\r\n"[..],
+                &b"PUT /x\r\n\r\n"[..],
+            ] {
+                let (resp, out) = exchange(raw, &cfg).await;
+                assert!(resp.starts_with("HTTP/1.1 400 "), "got {resp:?}");
+                assert!(out.is_err());
+            }
+            for raw in [
+                &b"POST /admin HTTP/1.0\r\nContent-Type: application/ipp\r\nContent-Length: 2\r\n\r\nhi"[..],
+                &b"GET /legacy\r\n\r\n"[..],
+            ] {
+                let (resp, out) = exchange(raw, &cfg_with_hv).await;
+                assert!(
+                    resp.starts_with("HTTP/1.1 400 "),
+                    "missing Host must be 400 under HostValidator, got {resp:?}"
+                );
+                assert!(out.is_err());
+            }
+
+            // BUG-05: Transfer-Encoding: chunked rejected on HTTP/1.0.
+            let (resp_te10, out_te10) = exchange(
+                b"POST / HTTP/1.0\r\nConnection: keep-alive\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
+                &cfg,
+            )
+            .await;
+            assert!(resp_te10.starts_with("HTTP/1.1 400 "));
+            assert!(out_te10.is_err());
+
+            // BUG-48: Unknown Expect returns 417 BEFORE precheck; HTTP/1.0 never receives 100 Continue.
+            for raw_expect in [
+                &b"POST / HTTP/1.1\r\nHost: localhost\r\nExpect: bogus\r\nContent-Length: 2\r\n\r\nhi"[..],
+                &b"POST / HTTP/1.1\r\nHost: localhost\r\nExpect: 100-continue\r\nExpect: bogus\r\nContent-Length: 2\r\n\r\nhi"[..],
+                &b"GET / HTTP/1.1\r\nHost: localhost\r\nExpect: 100-continue, unknown\r\n\r\n"[..],
+                &b"GET / HTTP/1.1\r\nHost: localhost\r\nExpect: \r\n\r\n"[..],
+            ] {
+                let (mut cli, mut srv) = duplex(4096);
+                let c = cfg.clone();
+                let h = tokio::spawn(async move {
+                    serve_connection_with_precheck(
+                        &mut srv,
+                        &c,
+                        |_req| async move {
+                            panic!("precheck must not run when Expect is unsupported");
+                        },
+                        |_req, ()| async move { Response::status(StatusCode::OK) },
+                    )
+                    .await
+                });
+                cli.write_all(raw_expect).await.unwrap();
+                cli.shutdown().await.unwrap();
+                let mut resp = Vec::new();
+                cli.read_to_end(&mut resp).await.unwrap();
+                assert_eq!(h.await.unwrap().unwrap(), ConnectionOutcome::Closed);
+                let text = String::from_utf8_lossy(&resp);
+                assert!(
+                    text.starts_with("HTTP/1.1 417 Expectation Failed\r\n"),
+                    "expected 417, got {text:?}"
+                );
+                assert!(!text.contains("100 Continue"));
+            }
+
+            let (resp_exp10, out_exp10) = exchange(
+                b"POST / HTTP/1.0\r\nExpect: 100-continue\r\nContent-Length: 5\r\n\r\nhello",
+                &cfg,
+            )
+            .await;
+            assert!(!resp_exp10.contains("100 Continue"));
+            assert!(resp_exp10.starts_with("HTTP/1.1 200 OK\r\n"));
+            assert!(resp_exp10.ends_with("hello"));
+            assert_eq!(out_exp10.unwrap(), ConnectionOutcome::Closed);
+
+            // BUG-49: Absolute-form URI authority cross-checked against Host.
+            let (resp_abs_bad, out_abs_bad) = exchange(
+                b"GET http://evil.attacker.com/admin HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                &cfg_with_hv,
+            )
+            .await;
+            assert!(resp_abs_bad.starts_with("HTTP/1.1 400 "));
+            assert!(out_abs_bad.is_err());
+
+            let (resp_abs_port_bad, out_abs_port_bad) = exchange(
+                b"GET http://localhost:631/admin HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                &cfg_with_hv,
+            )
+            .await;
+            assert!(resp_abs_port_bad.starts_with("HTTP/1.1 400 "));
+            assert!(out_abs_port_bad.is_err());
+
+            let (resp_abs_ok, out_abs_ok) = exchange(
+                b"GET https://[2001:0db8::1]:631/admin HTTP/1.1\r\nHost: [2001:db8::1]:631\r\nConnection: close\r\n\r\n",
+                &cfg_with_hv,
+            )
+            .await;
+            assert!(resp_abs_ok.starts_with("HTTP/1.1 200 OK\r\n"));
+            assert_eq!(out_abs_ok.unwrap(), ConnectionOutcome::Closed);
+
+            let (resp_abs_defport, out_abs_defport) = exchange(
+                b"GET http://localhost:80/admin HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                &cfg_with_hv,
+            )
+            .await;
+            assert!(resp_abs_defport.starts_with("HTTP/1.1 200 OK\r\n"));
+            assert_eq!(out_abs_defport.unwrap(), ConnectionOutcome::Closed);
+
+            // BUG-50: Header CTLs, invalid chunked trailers, HTTP/1.0 / bogus Upgrade, OPTIONS * body -> 400.
+            let (resp_ctl, out_ctl) = exchange(
+                b"GET / HTTP/1.1\r\nHost: localhost\r\nX-Test: a\x0bb\r\n\r\n",
+                &cfg,
+            )
+            .await;
+            assert!(resp_ctl.starts_with("HTTP/1.1 400 "));
+            assert!(out_ctl.is_err());
+
+            for bad_trailer in [
+                &b"POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nnot-a-header\r\n\r\n"[..],
+                &b"POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n obs-fold: 1\r\n\r\n"[..],
+                &b"POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nBad Name: 1\r\n\r\n"[..],
+                &b"POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX-Ctl: a\x7fb\r\n\r\n"[..],
+            ] {
+                let (resp_tr, out_tr) = exchange(bad_trailer, &cfg).await;
+                assert!(resp_tr.starts_with("HTTP/1.1 400 "), "got {resp_tr:?}");
+                assert!(out_tr.is_err());
+            }
+
+            let upg10 =
+                parse_request_head("OPTIONS * HTTP/1.0\r\nConnection: Upgrade\r\nUpgrade: TLS/1.2")
+                    .unwrap();
+            assert!(!upg10.wants_tls_upgrade);
+            let upg_bogus = parse_request_head(
+                "OPTIONS * HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: TLS/bogus",
+            )
+            .unwrap();
+            assert!(!upg_bogus.wants_tls_upgrade);
+            let upg_empty = parse_request_head(
+                "OPTIONS * HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: TLS/",
+            )
+            .unwrap();
+            assert!(!upg_empty.wants_tls_upgrade);
+
+            let (resp_opt_body, out_opt_body) = exchange(
+                b"OPTIONS * HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: TLS/1.2\r\nContent-Length: 5\r\n\r\nhello",
+                &cfg,
+            )
+            .await;
+            assert!(resp_opt_body.starts_with("HTTP/1.1 400 "));
+            assert!(out_opt_body.is_err());
+
+            // CRYPTO-45: Dynamic `Upgrade: TLS/1.3` negotiation when client requests TLS/1.3.
+            let (mut cli13, mut srv13) = duplex(4096);
+            let c13 = cfg.clone();
+            let h13 = tokio::spawn(async move {
+                serve_connection_with_config(&mut srv13, &c13, |req| {
+                    assert!(req.wants_tls_upgrade);
+                    assert_eq!(req.tls_upgrade_tokens(), vec!["TLS/1.3"]);
+                    Response::status(StatusCode::SWITCHING_PROTOCOLS)
+                })
+                .await
+            });
+            cli13
+                .write_all(
+                    b"OPTIONS * HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: TLS/1.3\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            let out13 = h13.await.unwrap().unwrap();
+            assert!(matches!(out13, ConnectionOutcome::UpgradeTls { .. }));
+            let mut buf13 = vec![0u8; 512];
+            let n13 = cli13.read(&mut buf13).await.unwrap();
+            let txt13 = String::from_utf8_lossy(&buf13[..n13]);
+            assert!(txt13.contains("Upgrade: TLS/1.3\r\n"), "got {txt13:?}");
+
+            // BUG-50: Fragmented exact MAX_HEADER_BLOCK split right before final `\n`
+            // (`buf.len() == MAX_HEADER_BLOCK + 3`) succeeds instead of spurious 431.
+            let prefix = b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nX-Pad: ";
+            let pad_len = MAX_HEADER_BLOCK - prefix.len();
+            let mut exact_hdr = Vec::with_capacity(MAX_HEADER_BLOCK + 4);
+            exact_hdr.extend_from_slice(prefix);
+            exact_hdr.resize(MAX_HEADER_BLOCK, b'a');
+            assert_eq!(pad_len, MAX_HEADER_BLOCK - prefix.len());
+            exact_hdr.extend_from_slice(b"\r\n\r\n");
+
+            let (mut cli_frag, mut srv_frag) = duplex(64 * 1024);
+            let c_frag = cfg.clone();
+            let h_frag = tokio::spawn(async move {
+                serve_connection_with_config(&mut srv_frag, &c_frag, |_| {
+                    Response::status(StatusCode::OK)
+                })
+                .await
+            });
+            // Send MAX_HEADER_BLOCK + 3 bytes (missing only the final `\n`).
+            cli_frag
+                .write_all(&exact_hdr[..MAX_HEADER_BLOCK + 3])
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            cli_frag
+                .write_all(&exact_hdr[MAX_HEADER_BLOCK + 3..])
+                .await
+                .unwrap();
+            cli_frag.shutdown().await.unwrap();
+            let mut resp_frag = Vec::new();
+            cli_frag.read_to_end(&mut resp_frag).await.unwrap();
+            assert_eq!(h_frag.await.unwrap().unwrap(), ConnectionOutcome::Closed);
+            assert!(
+                String::from_utf8_lossy(&resp_frag).starts_with("HTTP/1.1 200 OK\r\n"),
+                "exact MAX_HEADER_BLOCK fragmented at +3 must succeed"
+            );
+        });
     }
 }

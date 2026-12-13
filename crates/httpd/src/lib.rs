@@ -24,9 +24,10 @@ pub use request::{Body, HttpVersion, Method, Request, SpooledBody};
 pub use response::{reason_phrase, Response, StatusCode};
 pub use server::{
     read_body, serve_connection, serve_connection_with_config, serve_connection_with_precheck,
-    validate_host, BodyPolicy, ConnectionOutcome, HostValidator, PrecheckDecision, PrefixedStream,
-    ServeError, ServerConfig, ServerOptions, DEFAULT_BODY_IDLE_TIMEOUT, DEFAULT_BODY_TIMEOUT,
-    DEFAULT_HEADER_TIMEOUT, DEFAULT_KEEP_ALIVE_TIMEOUT, DEFAULT_WRITE_TIMEOUT,
+    tls_upgrade_token, validate_host, BodyPolicy, ConnectionOutcome, HostValidator,
+    PrecheckDecision, PrefixedStream, ServeError, ServerConfig, ServerOptions,
+    DEFAULT_BODY_IDLE_TIMEOUT, DEFAULT_BODY_TIMEOUT, DEFAULT_HEADER_TIMEOUT,
+    DEFAULT_KEEP_ALIVE_TIMEOUT, DEFAULT_WRITE_TIMEOUT, TLS_UPGRADE_1_2, TLS_UPGRADE_1_3,
 };
 
 /// Maximum request line + header block size (32 KiB).

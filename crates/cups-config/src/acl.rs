@@ -92,12 +92,24 @@ pub enum AaaResult {
 
 /// `parse_aaa()` — handle one directive inside a `<Location>`/`<Limit>`/
 /// `<Policy><Limit>` block. Returns `Unknown` for anything it doesn't own.
-#[allow(clippy::too_many_lines)]
 pub fn parse_aaa<D: Diag>(
     loc: &mut Location,
     line: &ConfLine,
     diags: &mut D,
     filename: &str,
+) -> AaaResult {
+    parse_aaa_with_resolver(loc, line, diags, filename, &resolve_host_addrs)
+}
+
+/// Deterministic/no-DNS variant of [`parse_aaa`] accepting an injectable
+/// hostname resolver for `Allow`/`Deny` hostnames (`BUG-62`).
+#[allow(clippy::too_many_lines)]
+pub fn parse_aaa_with_resolver<D: Diag>(
+    loc: &mut Location,
+    line: &ConfLine,
+    diags: &mut D,
+    filename: &str,
+    resolve_host: &dyn Fn(&str) -> Result<Vec<IpAddr>, String>,
 ) -> AaaResult {
     let name = line.name.as_str();
     let value = if let Some(v) = &line.value {
@@ -136,9 +148,9 @@ pub fn parse_aaa<D: Diag>(
             return AaaResult::Error;
         }
     } else if eq(name, "Order") {
-        if value.len() >= 4 && value.as_bytes()[..4].eq_ignore_ascii_case(b"deny") {
+        if eq(value, "deny,allow") {
             loc.order = OrderType::Allow; // deny evaluated first → allow wins
-        } else if value.len() >= 5 && value.as_bytes()[..5].eq_ignore_ascii_case(b"allow") {
+        } else if eq(value, "allow,deny") {
             loc.order = OrderType::Deny; // allow evaluated first → deny wins
         } else {
             diags.log(
@@ -166,7 +178,7 @@ pub fn parse_aaa<D: Diag>(
             return AaaResult::Error;
         }
         for tok in tokens {
-            match HostMask::parse_and_resolve(tok) {
+            match HostMask::parse_and_resolve_with(tok, resolve_host) {
                 Ok(masks) => {
                     if is_allow {
                         loc.allow.extend(masks);
@@ -188,6 +200,7 @@ pub fn parse_aaa<D: Diag>(
         if eq(value, "none") {
             loc.auth_type = AuthType::None;
             loc.auth_level = AuthLevel::Anon;
+            loc.names.clear();
         } else {
             let t = if eq(value, "basic") {
                 Some(AuthType::Basic)
@@ -197,6 +210,8 @@ pub fn parse_aaa<D: Diag>(
                 Some(AuthType::Default)
             } else if eq(value, "negotiate") {
                 Some(AuthType::Negotiate)
+            } else if eq(value, "auto") {
+                Some(AuthType::Auto)
             } else {
                 None
             };
@@ -207,7 +222,7 @@ pub fn parse_aaa<D: Diag>(
                 }
             } else {
                 diags.log(
-                    Severity::Warn,
+                    Severity::Error,
                     l,
                     format!("Unknown authorization type {value} on line {l} of {filename}."),
                 );
@@ -218,27 +233,37 @@ pub fn parse_aaa<D: Diag>(
         if eq(value, "anonymous") {
             loc.auth_type = AuthType::None;
             loc.auth_level = AuthLevel::Anon;
+            loc.names.clear();
             diags.log(
                 Severity::Warn,
                 l,
                 format!("\"AuthClass {value}\" is deprecated; consider removing it from line {l}."),
             );
         } else if eq(value, "user") {
+            if loc.auth_type == AuthType::None {
+                loc.auth_type = AuthType::Default;
+            }
             loc.auth_level = AuthLevel::ValidUser;
             diags.log(Severity::Warn, l, format!(
                 "\"AuthClass {value}\" is deprecated; consider using \"Require valid-user\" on line {l} of {filename}."));
         } else if eq(value, "group") {
+            if loc.auth_type == AuthType::None {
+                loc.auth_type = AuthType::Default;
+            }
             loc.auth_level = AuthLevel::Group;
             diags.log(Severity::Warn, l, format!(
                 "\"AuthClass {value}\" is deprecated; consider using \"Require user @groupname\" on line {l} of {filename}."));
         } else if eq(value, "system") {
+            if loc.auth_type == AuthType::None {
+                loc.auth_type = AuthType::Default;
+            }
             loc.auth_level = AuthLevel::Group;
             loc.add_name("@SYSTEM");
             diags.log(Severity::Warn, l, format!(
                 "\"AuthClass {value}\" is deprecated; consider using \"Require user @SYSTEM\" on line {l} of {filename}."));
         } else {
             diags.log(
-                Severity::Warn,
+                Severity::Error,
                 l,
                 format!("Unknown authorization class {value} on line {l} of {filename}."),
             );
@@ -251,6 +276,16 @@ pub fn parse_aaa<D: Diag>(
                 Severity::Error,
                 l,
                 format!("Missing group name for AuthGroupName on line {l} of {filename}."),
+            );
+            return AaaResult::Error;
+        }
+        if loc.auth_type == AuthType::None {
+            diags.log(
+                Severity::Error,
+                l,
+                format!(
+                    "Cannot combine AuthGroupName with AuthType None on line {l} of {filename}."
+                ),
             );
             return AaaResult::Error;
         }
@@ -287,6 +322,14 @@ pub fn parse_aaa<D: Diag>(
             words.remove(0)
         };
         if eq(kind, "valid-user") {
+            if loc.auth_type == AuthType::None {
+                diags.log(
+                    Severity::Error,
+                    l,
+                    format!("Cannot combine Require with AuthType None on line {l} of {filename}."),
+                );
+                return AaaResult::Error;
+            }
             if matches!(loc.auth_level, AuthLevel::Anon | AuthLevel::ValidUser) {
                 loc.auth_level = AuthLevel::ValidUser;
             }
@@ -296,6 +339,14 @@ pub fn parse_aaa<D: Diag>(
                     Severity::Error,
                     l,
                     format!("Missing username for Require user on line {l} of {filename}."),
+                );
+                return AaaResult::Error;
+            }
+            if loc.auth_type == AuthType::None {
+                diags.log(
+                    Severity::Error,
+                    l,
+                    format!("Cannot combine Require with AuthType None on line {l} of {filename}."),
                 );
                 return AaaResult::Error;
             }
@@ -324,6 +375,14 @@ pub fn parse_aaa<D: Diag>(
                 );
                 return AaaResult::Error;
             }
+            if loc.auth_type == AuthType::None {
+                diags.log(
+                    Severity::Error,
+                    l,
+                    format!("Cannot combine Require with AuthType None on line {l} of {filename}."),
+                );
+                return AaaResult::Error;
+            }
             if matches!(loc.auth_level, AuthLevel::Anon | AuthLevel::ValidUser) {
                 loc.auth_level = AuthLevel::Group;
                 for w in words {
@@ -346,7 +405,7 @@ pub fn parse_aaa<D: Diag>(
             }
         } else {
             diags.log(
-                Severity::Warn,
+                Severity::Error,
                 l,
                 format!("Unknown Require type {kind} on line {l} of {filename}."),
             );
@@ -359,7 +418,7 @@ pub fn parse_aaa<D: Diag>(
             loc.satisfy = Satisfy::Any;
         } else {
             diags.log(
-                Severity::Warn,
+                Severity::Error,
                 l,
                 format!("Unknown Satisfy value {value} on line {l} of {filename}."),
             );
@@ -441,8 +500,8 @@ impl HostMask {
     }
 
     /// Deterministic testable variant of [`Self::parse_and_resolve`] accepting a
-    /// custom hostname resolver.
-    pub(crate) fn parse_and_resolve_with<F>(tok: &str, resolve: F) -> Result<Vec<Self>, String>
+    /// custom hostname resolver (`BUG-62`).
+    pub fn parse_and_resolve_with<F>(tok: &str, resolve: F) -> Result<Vec<Self>, String>
     where
         F: Fn(&str) -> Result<Vec<IpAddr>, String>,
     {
@@ -515,9 +574,16 @@ impl HostMask {
             let name = tok.strip_prefix('*').unwrap_or(tok);
             return Ok(Self::Name(name.to_string()));
         }
-        // IPv6 literals contain ':' (e.g. `::1`, `fe80::/10`, `[::1]/128`) and
-        // IPv4 literals start with an ASCII digit.
-        if first == b'[' || tok.contains(':') || first.is_ascii_digit() {
+        // IPv6 literals use `[...]` or `:`, CIDR/masks use `/`, and numeric-only
+        // tokens (no ASCII letters, e.g. `192.168.1.1`, `10.*`, or invalid `10`)
+        // go to `parse_ip_mask()`. Digit-prefixed RFC 1123 hostnames such as
+        // `3dprinter.corp.local` fall through to `HostMask::Name`.
+        if first == b'['
+            || tok.ends_with(']')
+            || tok.contains(':')
+            || tok.contains('/')
+            || (first.is_ascii_digit() && !tok.bytes().any(|b| b.is_ascii_alphabetic()))
+        {
             return parse_ip_mask(tok);
         }
         Ok(Self::Name(tok.to_string()))
@@ -675,6 +741,28 @@ fn addr_in_interface_subnet(addr: &std::net::IpAddr, iface: &sys::LocalInterface
     }
 }
 
+/// Check whether an IPv4 address matches an IPv6 ACL rule.
+///
+/// Only matches `::/0` (`m6 == [0; 16]`) or rules explicitly targeting the
+/// IPv4-mapped prefix `::ffff:0:0/96` (`m6[..12] == [0xff; 12]` and
+/// `n6[..12] == [0..0, 0xff, 0xff]`). Rejects `::/1..::/80` and all other
+/// IPv6 masks (`CRYPTO-10`).
+fn ipv4_matches_v6_rule(a4: std::net::Ipv4Addr, n6: &[u8; 16], m6: &[u8; 16]) -> bool {
+    if *m6 == [0u8; 16] {
+        return true;
+    }
+    if m6[..12] == [0xff; 12] && n6[..10] == [0u8; 10] && n6[10..12] == [0xff, 0xff] {
+        let a = a4.octets();
+        for i in 0..4 {
+            if (a[i] & m6[12 + i]) != (n6[12 + i] & m6[12 + i]) {
+                return false;
+            }
+        }
+        return true;
+    }
+    false
+}
+
 /// Masked-compare an address against `net`/`mask` bytes, normalizing
 /// IPv4-mapped IPv6 (`::ffff:a.b.c.d`) against IPv4 masks.
 fn ip_match(addr: &std::net::IpAddr, net: &IpNet, mask: &IpNet) -> bool {
@@ -696,6 +784,9 @@ fn ip_match(addr: &std::net::IpAddr, net: &IpNet, mask: &IpNet) -> bool {
             (a & m) == (n & m)
         }
         (std::net::IpAddr::V6(a), IpNet::V6(n), IpNet::V6(m)) => {
+            if let Some(a4) = a.to_ipv4_mapped() {
+                return ipv4_matches_v6_rule(a4, n, m);
+            }
             let a = a.octets();
             for i in 0..16 {
                 if (a[i] & m[i]) != (n[i] & m[i]) {
@@ -705,37 +796,58 @@ fn ip_match(addr: &std::net::IpAddr, net: &IpNet, mask: &IpNet) -> bool {
             true
         }
         (std::net::IpAddr::V4(a4), IpNet::V6(n6), IpNet::V6(m6)) => {
-            // v4-in-v6: cupsd maps to ::ffff:a.b.c.d
-            let a = a4.to_ipv6_mapped().octets();
-            for i in 0..16 {
-                if (a[i] & m6[i]) != (n6[i] & m6[i]) {
-                    return false;
-                }
-            }
-            true
+            ipv4_matches_v6_rule(*a4, n6, m6)
         }
         _ => false,
     }
 }
 
+fn parse_pure_u8(s: &str) -> Option<u8> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse::<u8>().ok()
+}
+
+fn parse_pure_u32(s: &str) -> Option<u32> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse::<u32>().ok()
+}
+
 /// `get_addr_and_mask()` — parse `nnn.*`, `a.b.c.d`, `a.b.c.d/nn`,
 /// `a.b.c.d/m.m.m.m`, `[v6]`, `v6:…/nn` forms, masking host bits in `addr`.
+#[allow(clippy::too_many_lines)]
 fn parse_ip_mask(value: &str) -> Result<HostMask, String> {
     let (addr_part, mask_part) = match value.split_once('/') {
         Some((a, m)) => (a, Some(m)),
         None => (value, None),
     };
 
-    // IPv6 literal in brackets or with colons.
-    if addr_part.starts_with('[') || addr_part.contains(':') {
-        let cleaned = addr_part.trim_start_matches('[').trim_end_matches(']');
+    // IPv6 literal in paired brackets or with colons.
+    if addr_part.starts_with('[') || addr_part.ends_with(']') || addr_part.contains(':') {
+        let cleaned = if addr_part.starts_with('[') || addr_part.ends_with(']') {
+            let Some(inner) = addr_part
+                .strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+            else {
+                return Err(format!("Bad netmask value {value}"));
+            };
+            if inner.contains('[') || inner.contains(']') {
+                return Err(format!("Bad netmask value {value}"));
+            }
+            inner
+        } else {
+            addr_part
+        };
         let v6: std::net::Ipv6Addr = cleaned
             .parse()
             .map_err(|_| format!("Bad netmask value {value}"))?;
         let mask_bytes = match mask_part {
             None => [0xffu8; 16],
             Some(m) => {
-                if let Ok(bits) = m.parse::<u32>() {
+                if let Some(bits) = parse_pure_u32(m) {
                     if bits > 128 {
                         return Err(format!("Bad netmask value {value}"));
                     }
@@ -758,54 +870,60 @@ fn parse_ip_mask(value: &str) -> Result<HostMask, String> {
         });
     }
 
-    // IPv4 forms incl. `nnn.*` wildcards.
-    let mut addr = [0u8; 4];
-    let mut mask = [0xffu8; 4];
-    let mut i = 0;
-    for (idx, piece) in addr_part.split('.').enumerate() {
-        if idx >= 4 {
-            return Err(format!("Bad netmask value {value}"));
-        }
-        if piece == "*" {
-            mask[idx] = 0;
-        } else {
-            addr[idx] = piece
-                .parse::<u8>()
-                .map_err(|_| format!("Bad netmask value {value}"))?;
-        }
-        i = idx + 1;
-    }
-    if i == 0 {
+    // IPv4 forms: `a.b.c.d` (with optional `/mask`) or `nnn.*` / `nnn.nnn.*` /
+    // `nnn.nnn.nnn.*` (final-octet wildcard only; bare integers rejected).
+    let pieces: Vec<&str> = addr_part.split('.').collect();
+    if pieces.len() < 2 || pieces.len() > 4 {
         return Err(format!("Bad netmask value {value}"));
     }
 
-    // cupsd treats `nnn.*` as nnn.0.0.0/255.0.0.0 — i.e. wildcard pieces
-    // zero the mask at that position (already done) and everything
-    // after. Trailing omitted octets (e.g. `10.*`) stay 0/masked too.
-    for m in mask.iter_mut().skip(i) {
-        *m = 0;
+    let mut addr = [0u8; 4];
+    let mut mask = [0xffu8; 4];
+    let has_wildcard = pieces.contains(&"*");
+    if has_wildcard {
+        // `*` may appear ONLY as the final octet, and cannot be combined with `/mask`.
+        if mask_part.is_some()
+            || *pieces.last().unwrap() != "*"
+            || pieces[..pieces.len() - 1].contains(&"*")
+        {
+            return Err(format!("Bad netmask value {value}"));
+        }
+        let fixed = pieces.len() - 1;
+        for (idx, piece) in pieces[..fixed].iter().enumerate() {
+            addr[idx] = parse_pure_u8(piece).ok_or_else(|| format!("Bad netmask value {value}"))?;
+        }
+        for m in mask.iter_mut().skip(fixed) {
+            *m = 0;
+        }
+    } else {
+        if pieces.len() != 4 {
+            return Err(format!("Bad netmask value {value}"));
+        }
+        for (idx, piece) in pieces.iter().enumerate() {
+            addr[idx] = parse_pure_u8(piece).ok_or_else(|| format!("Bad netmask value {value}"))?;
+        }
     }
 
     if let Some(m) = mask_part {
-        let m = m.trim();
-        if let Ok(bits) = m.parse::<u32>() {
+        if let Some(bits) = parse_pure_u32(m) {
             if bits > 32 {
                 return Err(format!("Bad netmask value {value}"));
             }
             mask = prefix_mask_v4(bits);
-        } else if m.starts_with("0x") || m.starts_with("0X") {
-            let raw = u32::from_str_radix(&m[2..], 16)
-                .map_err(|_| format!("Bad netmask value {value}"))?;
+        } else if let Some(hex) = m.strip_prefix("0x").or_else(|| m.strip_prefix("0X")) {
+            if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(format!("Bad netmask value {value}"));
+            }
+            let raw =
+                u32::from_str_radix(hex, 16).map_err(|_| format!("Bad netmask value {value}"))?;
             mask = raw.to_be_bytes();
         } else {
             let parts: Vec<&str> = m.split('.').collect();
             if parts.len() != 4 {
                 return Err(format!("Bad netmask value {value}"));
             }
-            for (i, p) in parts.iter().enumerate() {
-                mask[i] = p
-                    .parse::<u8>()
-                    .map_err(|_| format!("Bad netmask value {value}"))?;
+            for (idx, p) in parts.iter().enumerate() {
+                mask[idx] = parse_pure_u8(p).ok_or_else(|| format!("Bad netmask value {value}"))?;
             }
         }
     }
@@ -1146,6 +1264,7 @@ mod tests {
             ("bearer", AuthType::Bearer),
             ("default", AuthType::Default),
             ("negotiate", AuthType::Negotiate),
+            ("auto", AuthType::Auto),
         ] {
             assert!(matches!(
                 parse_aaa(&mut loc, &line("AuthType", Some(val)), &mut d, "f"),

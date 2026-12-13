@@ -10,9 +10,9 @@ use std::io::{BufRead, Read as _};
 
 use crate::acl::{Location, Severity};
 use crate::config::{
-    apply_default_encryption_to_policy, canonicalize_location_path, default_listeners,
-    default_policy, read_cups_files_conf, read_cupsd_conf, CupsFilesConfig, CupsdConfig,
-    Diagnostic, Diagnostics, Policy,
+    canonicalize_location_path, default_listeners, finalize_default_policy, no_dns_resolver,
+    read_cups_files_conf, read_cupsd_conf_with_resolver, system_resolve_host, CupsFilesConfig,
+    CupsdConfig, Diagnostic, Diagnostics, Policy,
 };
 use crate::lexer::ConfLines;
 use crate::types::{
@@ -627,33 +627,66 @@ pub fn audit_config(cfg: &Config) -> ConfigAuditReport {
         });
     }
 
-    // 7. `Satisfy Any` on Locations or Policy Limits that also require auth
+    // 7. `Satisfy Any` on Locations or Policy Limits (with auth: High; without Require: Warning, CRYPTO-04)
     for loc in &cfg.cupsd.locations {
-        if loc.satisfy == Satisfy::Any && loc.auth_level != AuthLevel::Anon {
-            findings.push(SecurityFinding {
-                severity: AuditSeverity::High,
-                code: "LOCATION_SATISFY_ANY",
-                message: format!(
-                    "<Location {}> uses `Satisfy Any` with authentication required, allowing host ACL matches to bypass auth.",
-                    loc.path
-                ),
-                remediation: "Use `Satisfy All` (the secure default) on authenticated locations.".into(),
-            });
+        if loc.satisfy == Satisfy::Any {
+            let requires_auth = loc.auth_level != AuthLevel::Anon || !loc.names.is_empty();
+            if requires_auth {
+                findings.push(SecurityFinding {
+                    severity: AuditSeverity::High,
+                    code: "LOCATION_SATISFY_ANY",
+                    message: format!(
+                        "<Location {}> uses `Satisfy Any` with authentication required, allowing host ACL matches to bypass auth.",
+                        loc.path
+                    ),
+                    remediation: "Use `Satisfy All` (the secure default) on authenticated locations.".into(),
+                });
+            } else {
+                findings.push(SecurityFinding {
+                    severity: AuditSeverity::Warning,
+                    code: "LOCATION_SATISFY_ANY_NO_REQUIRE",
+                    message: format!(
+                        "<Location {}> uses `Satisfy Any` without an active `Require` rule; remove `Satisfy Any` to avoid host ACL ambiguity.",
+                        loc.path
+                    ),
+                    remediation: "Use `Satisfy All` unless an explicit `Require` rule is configured.".into(),
+                });
+            }
         }
     }
     for pol in &cfg.cupsd.policies {
+        let mut reported_high = false;
+        let mut reported_no_req = false;
         for op in &pol.ops {
-            if op.loc.satisfy == Satisfy::Any && op.loc.auth_level != AuthLevel::Anon {
-                findings.push(SecurityFinding {
-                    severity: AuditSeverity::High,
-                    code: "POLICY_SATISFY_ANY",
-                    message: format!(
-                        "<Policy {}> op 0x{:04x} uses `Satisfy Any` with authentication required, allowing host ACL matches to bypass auth.",
-                        pol.name, op.op
-                    ),
-                    remediation: "Use `Satisfy All` inside `<Policy>` `<Limit>` blocks.".into(),
-                });
-                break; // report once per policy
+            if op.loc.satisfy == Satisfy::Any {
+                let requires_auth =
+                    op.loc.auth_level != AuthLevel::Anon || !op.loc.names.is_empty();
+                if requires_auth && !reported_high {
+                    findings.push(SecurityFinding {
+                        severity: AuditSeverity::High,
+                        code: "POLICY_SATISFY_ANY",
+                        message: format!(
+                            "<Policy {}> op 0x{:04x} uses `Satisfy Any` with authentication required, allowing host ACL matches to bypass auth.",
+                            pol.name, op.op
+                        ),
+                        remediation: "Use `Satisfy All` inside `<Policy>` `<Limit>` blocks.".into(),
+                    });
+                    reported_high = true;
+                } else if !requires_auth && !reported_no_req {
+                    findings.push(SecurityFinding {
+                        severity: AuditSeverity::Warning,
+                        code: "POLICY_SATISFY_ANY_NO_REQUIRE",
+                        message: format!(
+                            "<Policy {}> op 0x{:04x} uses `Satisfy Any` without an active `Require` rule.",
+                            pol.name, op.op
+                        ),
+                        remediation: "Use `Satisfy All` inside `<Policy>` `<Limit>` blocks unless an explicit `Require` rule is configured.".into(),
+                    });
+                    reported_no_req = true;
+                }
+                if reported_high && reported_no_req {
+                    break;
+                }
             }
         }
     }
@@ -666,7 +699,9 @@ pub fn audit_config(cfg: &Config) -> ConfigAuditReport {
         .collect();
     let admin_is_authenticated = active_admin_blocks.len() == 2
         && active_admin_blocks.iter().all(|l| {
-            canonicalize_location_path(&l.path) == "/admin" && l.auth_level != AuthLevel::Anon
+            canonicalize_location_path(&l.path) == "/admin"
+                && l.auth_level != AuthLevel::Anon
+                && l.auth_type != AuthType::None
         });
     if !admin_is_authenticated {
         findings.push(SecurityFinding {
@@ -677,19 +712,45 @@ pub fn audit_config(cfg: &Config) -> ConfigAuditReport {
         });
     }
 
-    // 9. Remote listener without TLS on active `/admin` block(s)
+    // 9. Remote listener without TLS on active `/admin`, `/admin/conf`, or any `@SYSTEM` location (`CRYPTO-26`)
     if has_non_loopback {
-        let admin_plaintext = active_admin_blocks.iter().any(|l| {
-            canonicalize_location_path(&l.path) == "/admin"
-                && !matches!(l.encryption, Encryption::Required | Encryption::Always)
-        });
-        if admin_plaintext {
-            findings.push(SecurityFinding {
-                severity: AuditSeverity::Warning,
-                code: "ADMIN_PLAINTEXT_REMOTE",
-                message: "`<Location /admin>` does not require TLS while listening on a non-loopback address.".into(),
-                remediation: "Add `Encryption Required` inside `<Location /admin>`.".into(),
-            });
+        let mut checked_paths: Vec<String> = vec!["/admin".to_string(), "/admin/conf".to_string()];
+        for loc in &cfg.cupsd.locations {
+            let requires_system = loc.auth_level != AuthLevel::Anon
+                && loc.auth_type != AuthType::None
+                && loc.names.iter().any(|n| n.eq_ignore_ascii_case("@SYSTEM"));
+            if requires_system {
+                let cp = canonicalize_location_path(&loc.path);
+                if !checked_paths.contains(&cp) {
+                    checked_paths.push(cp);
+                }
+            }
+        }
+        let mut reported_plaintext_paths: Vec<String> = Vec::new();
+        for target_path in &checked_paths {
+            for bit in [limit::GET, limit::POST] {
+                if let Some(active) = active_location_for(&cfg.cupsd.locations, target_path, bit) {
+                    let active_canon = canonicalize_location_path(&active.path);
+                    let relevant = active_canon == *target_path
+                        || (target_path == "/admin/conf" && active_canon == "/admin");
+                    if relevant
+                        && !matches!(active.encryption, Encryption::Required | Encryption::Always)
+                        && !reported_plaintext_paths.contains(&active_canon)
+                    {
+                        reported_plaintext_paths.push(active_canon.clone());
+                        findings.push(SecurityFinding {
+                            severity: AuditSeverity::High,
+                            code: "ADMIN_PLAINTEXT_REMOTE",
+                            message: format!(
+                                "`<Location {active_canon}>` does not require TLS while listening on a non-loopback address."
+                            ),
+                            remediation: format!(
+                                "Add `Encryption Required` inside `<Location {active_canon}>`."
+                            ),
+                        });
+                    }
+                }
+            }
         }
     }
 
@@ -703,8 +764,13 @@ pub fn audit_config(cfg: &Config) -> ConfigAuditReport {
         });
     }
 
-    // 11. ServerAlias * (DNS rebinding)
-    if cfg.cupsd.server_aliases.iter().any(|a| a == "*") {
+    // 11. ServerAlias * / *. (DNS rebinding; BUG-56)
+    if cfg
+        .cupsd
+        .server_aliases
+        .iter()
+        .any(|a| a.trim().trim_end_matches('.') == "*")
+    {
         findings.push(SecurityFinding {
             severity: AuditSeverity::High,
             code: "WILDCARD_SERVER_ALIAS",
@@ -715,7 +781,20 @@ pub fn audit_config(cfg: &Config) -> ConfigAuditReport {
         });
     }
 
-    // 12. Weak TLS options
+    // 12. Invalid or weak TLS options (`CRYPTO-27`)
+    if cfg.cupsd.tls_options.min_version > cfg.cupsd.tls_options.max_version
+        || cfg.cupsd.tls_options.max_version < TlsVersion::V1_2
+    {
+        findings.push(SecurityFinding {
+            severity: AuditSeverity::High,
+            code: "INVALID_TLS_OPTIONS",
+            message: format!(
+                "TLS options specify invalid or unsupported version bounds (min_version={:?}, max_version={:?}).",
+                cfg.cupsd.tls_options.min_version, cfg.cupsd.tls_options.max_version
+            ),
+            remediation: "Set `SSLOptions MinTLS1.2 DenyCBC` with a valid maximum TLS version (>= TLS 1.2) in cupsd.conf.".into(),
+        });
+    }
     if cfg.cupsd.tls_options.allow_rc4
         || cfg.cupsd.tls_options.allow_dh
         || cfg.cupsd.tls_options.min_version < TlsVersion::V1_2
@@ -763,7 +842,7 @@ pub fn audit_config(cfg: &Config) -> ConfigAuditReport {
                 .ops
                 .iter()
                 .find(|o| o.op == ipp_codec::ops::op::ANY_OPERATION)
-                .is_some_and(|o| o.loc.auth_level == AuthLevel::Anon && o.loc.names.is_empty());
+                .is_some_and(|o| o.loc.auth_level == AuthLevel::Anon);
             findings.push(SecurityFinding {
                 severity: if anon_fallback {
                     AuditSeverity::High
@@ -834,10 +913,76 @@ pub fn audit_config(cfg: &Config) -> ConfigAuditReport {
 /// classifying every directive and collecting all diagnostics and security findings.
 #[must_use]
 pub fn audit_readers<R1: BufRead, R2: BufRead>(
+    cupsd_reader: R1,
+    cupsd_name: &str,
+    files_reader: Option<(R2, &str)>,
+    server_root: &str,
+) -> (Config, ConfigAuditReport) {
+    let resolve_group_id = |name: &str| {
+        #[cfg(unix)]
+        {
+            sys::gid_of(name)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = name;
+            None
+        }
+    };
+    let resolve_user_id = |name: &str| {
+        #[cfg(unix)]
+        {
+            sys::uid_of(name)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = name;
+            None
+        }
+    };
+    audit_readers_with_resolvers(
+        cupsd_reader,
+        cupsd_name,
+        files_reader,
+        server_root,
+        &system_resolve_host,
+        &resolve_group_id,
+        &resolve_user_id,
+    )
+}
+
+/// Offline/no-DNS variant of [`audit_readers`] that never invokes live DNS or
+/// NSS lookups (`BUG-62`, intended for fuzzing and deterministic tests).
+#[must_use]
+pub fn audit_readers_no_dns<R1: BufRead, R2: BufRead>(
+    cupsd_reader: R1,
+    cupsd_name: &str,
+    files_reader: Option<(R2, &str)>,
+    server_root: &str,
+) -> (Config, ConfigAuditReport) {
+    audit_readers_with_resolvers(
+        cupsd_reader,
+        cupsd_name,
+        files_reader,
+        server_root,
+        &no_dns_resolver,
+        &|_| None,
+        &|_| None,
+    )
+}
+
+/// Parse and audit `cupsd.conf` (and optional `cups-files.conf`) using caller-
+/// supplied hostname, group, and user resolvers (`BUG-62`).
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn audit_readers_with_resolvers<R1: BufRead, R2: BufRead>(
     mut cupsd_reader: R1,
     cupsd_name: &str,
     files_reader: Option<(R2, &str)>,
     server_root: &str,
+    resolve_host: &dyn Fn(&str) -> Result<Vec<std::net::IpAddr>, String>,
+    resolve_group: &dyn Fn(&str) -> Option<u32>,
+    resolve_user: &dyn Fn(&str) -> Option<u32>,
 ) -> (Config, ConfigAuditReport) {
     let mut files_cfg = CupsFilesConfig::defaults();
     let mut cupsd_cfg = CupsdConfig::defaults();
@@ -857,28 +1002,8 @@ pub fn audit_readers<R1: BufRead, R2: BufRead>(
                 server_root,
                 &mut fatal,
                 &mut diags,
-                &|name| {
-                    #[cfg(unix)]
-                    {
-                        sys::gid_of(name)
-                    }
-                    #[cfg(not(unix))]
-                    {
-                        let _ = name;
-                        None
-                    }
-                },
-                &|name| {
-                    #[cfg(unix)]
-                    {
-                        sys::uid_of(name)
-                    }
-                    #[cfg(not(unix))]
-                    {
-                        let _ = name;
-                        None
-                    }
-                },
+                resolve_group,
+                resolve_user,
             ) {
                 ok = false;
             }
@@ -892,21 +1017,20 @@ pub fn audit_readers<R1: BufRead, R2: BufRead>(
     let mut raw_cupsd = Vec::new();
     if cupsd_reader.read_to_end(&mut raw_cupsd).is_ok() {
         directives.extend(classify_cupsd_directives(&raw_cupsd, cupsd_name));
-        if !read_cupsd_conf(&raw_cupsd[..], cupsd_name, &mut cupsd_cfg, &mut diags) {
+        if !read_cupsd_conf_with_resolver(
+            &raw_cupsd[..],
+            cupsd_name,
+            &mut cupsd_cfg,
+            &mut diags,
+            resolve_host,
+        ) {
             ok = false;
         }
     } else {
         ok = false;
     }
 
-    if !cupsd_cfg.policies.iter().any(|p| p.name == "default") {
-        let mut pol = default_policy();
-        apply_default_encryption_to_policy(&mut pol, cupsd_cfg.default_encryption);
-        cupsd_cfg.policies.push(pol);
-    }
-    if cupsd_cfg.default_policy.is_none() {
-        cupsd_cfg.default_policy = Some("default".to_string());
-    }
+    finalize_default_policy(&mut cupsd_cfg, cupsd_name, &mut diags);
     default_listeners(&mut cupsd_cfg);
 
     let cfg = Config {
@@ -1051,15 +1175,16 @@ WebInterface Yes
   Order allow,deny
 </Location>
 ";
-        let files = br"
-SystemGroup root
-FileDevice No
-Sandboxing Strict
-";
+        let sys_grp = if cfg!(target_os = "linux") {
+            "root"
+        } else {
+            "wheel"
+        };
+        let files = format!("SystemGroup {sys_grp}\nFileDevice No\nSandboxing Strict\n");
         let (_cfg, report) = audit_readers(
             &cupsd[..],
             "cupsd.conf",
-            Some((&files[..], "cups-files.conf")),
+            Some((files.as_bytes(), "cups-files.conf")),
             "/etc/cups",
         );
         assert!(report.ok);

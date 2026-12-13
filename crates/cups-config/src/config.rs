@@ -4,16 +4,16 @@
 //! `read_location`/`read_policy`.
 
 use std::io::BufRead;
-use std::net::ToSocketAddrs;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
 
-use crate::acl::{parse_aaa, AaaResult, Diag, Location, Severity};
+use crate::acl::{parse_aaa_with_resolver, AaaResult, Diag, Location, Severity};
 use crate::lexer::{ConfLine, ConfLines};
 use crate::types::{
     limit, AccessLogLevel, AuthLevel, AuthType, BrowseProtocols, Encryption, FatalErrors, HostMask,
     ListenAddr, Listener, LogLevel, LogTimeFormat, OrderType, PeerCred, PrintcapFormat, Sandboxing,
     TlsOptions, TlsVersion,
 };
-use crate::vars::{parse_variable_cupsd, parse_variable_files};
+use crate::vars::{coerce, parse_variable_cupsd, parse_variable_files, Typed, VarType};
 
 /// One configuration diagnostic (what cupsd logs during parse).
 #[derive(Debug, Clone)]
@@ -289,6 +289,8 @@ pub struct CupsFilesConfig {
     pub log_file_group: Option<u32>,
     /// `ServerRoot`.
     pub server_root: Option<String>,
+    /// `true` when `ServerRoot` was explicitly set in `cups-files.conf` (`BUG-115`).
+    pub server_root_explicit: bool,
     /// `ServerBin`.
     pub server_bin: Option<String>,
     /// `ServerKeychain`.
@@ -301,12 +303,16 @@ pub struct CupsFilesConfig {
     pub request_root: Option<String>,
     /// `CacheDir`.
     pub cache_dir: Option<String>,
+    /// `true` when `CacheDir` was explicitly set in `cups-files.conf` (`BUG-115`).
+    pub cache_dir_explicit: bool,
     /// `DataDir`.
     pub data_dir: Option<String>,
     /// `DocumentRoot`.
     pub document_root: Option<String>,
     /// `StateDir`.
     pub state_dir: Option<String>,
+    /// `true` when `StateDir` was explicitly set in `cups-files.conf` (`BUG-115`).
+    pub state_dir_explicit: bool,
     /// `TempDir`.
     pub temp_dir: Option<String>,
     /// `Printcap` path.
@@ -464,14 +470,17 @@ impl CupsFilesConfig {
             log_file_perm: 0o640,
             log_file_group: None,
             server_root: Some("/etc/cups".to_string()),
+            server_root_explicit: false,
             server_bin: Some("/usr/lib/cups".to_string()),
             server_keychain: Some("/etc/cups/ssl".to_string()),
             server_keychain_explicit: false,
             request_root: Some("/var/spool/cups".to_string()),
             cache_dir: Some("/var/cache/cups".to_string()),
+            cache_dir_explicit: false,
             data_dir: Some("/usr/share/cups".to_string()),
             document_root: Some("/usr/share/cups/doc-root".to_string()),
             state_dir: Some("/run/cups".to_string()),
+            state_dir_explicit: false,
             temp_dir: None,
             printcap: Some("/etc/printcap".to_string()),
             printcap_format: PrintcapFormat::Bsd,
@@ -530,7 +539,8 @@ fn cups_version_minor() -> u32 {
 }
 
 /// Environment variables that may not be passed/set (`prohibited_env[]` plus
-/// dynamic-linker, shell, interpreter, and proxy injection variables).
+/// dynamic-linker, glibc, shell, interpreter, Ghostscript/OpenSSL, TLS trust/
+/// downgrade, credential, and proxy injection variables; `CRYPTO-12`).
 pub static PROHIBITED_ENV: &[&str] = &[
     "ALL_PROXY",
     "APPLE_LANGUAGE",
@@ -541,16 +551,19 @@ pub static PROHIBITED_ENV: &[&str] = &[
     "AUTH_UID",
     "AUTH_USERNAME",
     "BASH_ENV",
+    "CDPATH",
     "CHARSET",
     "CLASS",
     "CLASSIFICATION",
     "CONTENT_TYPE",
+    "CUPS_CA_BUNDLE",
     "CUPS_CACHEDIR",
     "CUPS_DATADIR",
     "CUPS_DOCROOT",
     "CUPS_ENCRYPTION",
     "CUPS_FILETYPE",
     "CUPS_FONTPATH",
+    "CUPS_IPP_ALLOW_CLEARTEXT_AUTH",
     "CUPS_MAX_MESSAGE",
     "CUPS_REQUESTROOT",
     "CUPS_SERVER",
@@ -558,10 +571,19 @@ pub static PROHIBITED_ENV: &[&str] = &[
     "CUPS_SERVERROOT",
     "CUPS_STATEDIR",
     "DEVICE_URI",
+    "DYLD_FORCE_FLAT_NAMESPACE",
+    "DYLD_FRAMEWORK_PATH",
+    "DYLD_INSERT_LIBRARIES",
+    "DYLD_LIBRARY_PATH",
     "ENV",
     "FINAL_CONTENT_TYPE",
     "GCONV_PATH",
+    "GETCONF_DIR",
+    "GLIBC_TUNABLES",
+    "GS_LIB",
+    "GS_OPTIONS",
     "HOME",
+    "HOSTALIASES",
     "HTTPS_PROXY",
     "HTTP_PROXY",
     "IFS",
@@ -572,35 +594,84 @@ pub static PROHIBITED_ENV: &[&str] = &[
     "LD_DEBUG",
     "LD_LIBRARY_PATH",
     "LD_PRELOAD",
+    "LOCPATH",
+    "MALLOC_TRACE",
+    "NLSPATH",
     "NODE_OPTIONS",
     "NO_PROXY",
+    "OPENSSL_CONF",
+    "OPENSSL_ENGINES",
+    "OPENSSL_MODULES",
     "PATH",
     "PERL5LIB",
+    "PERL5OPT",
+    "PERLLIB",
     "PPD",
+    "PRESSWORK_MTLS_CA",
+    "PRESSWORK_MTLS_REQUIRE",
     "PRINTER",
     "PRINTER_INFO",
     "PRINTER_LOCATION",
     "PRINTER_STATE_REASONS",
+    "PS4",
+    "PYTHONHOME",
     "PYTHONPATH",
+    "PYTHONSTARTUP",
+    "PYTHONUSERBASE",
+    "RESOLV_HOST_CONF",
+    "RES_OPTIONS",
     "RIP_CACHE",
     "RUBYLIB",
+    "RUBYOPT",
     "SERVER_ADMIN",
+    "SHELLOPTS",
     "SOFTWARE",
     "SSH_AUTH_SOCK",
     "SSLKEYLOGFILE",
+    "SSL_CERT_DIR",
+    "SSL_CERT_FILE",
     "TMPDIR",
     "USER",
+    "YINDLE_MTLS_CA",
+    "YINDLE_MTLS_REQUIRE",
+    "ZDOTDIR",
+];
+
+/// Case-insensitive prefixes blocked by [`is_prohibited_env`] (`CRYPTO-12`).
+const PROHIBITED_ENV_PREFIXES: &[&[u8]] = &[
+    b"LD_",
+    b"DYLD_",
+    b"BASH_FUNC_",
+    b"YINDLE_MTLS_",
+    b"PRESSWORK_MTLS_",
 ];
 
 /// Returns `true` if `name` is a prohibited environment variable that must
 /// never be passed through `PassEnv` or set via `SetEnv` (case-insensitive,
-/// also rejecting any `LD_*` dynamic-linker variable).
+/// also rejecting any `LD_*`, `DYLD_*`, `BASH_FUNC_*`, `YINDLE_MTLS_*`, and
+/// `PRESSWORK_MTLS_*` variables).
 #[must_use]
 pub fn is_prohibited_env(name: &str) -> bool {
-    if name.len() >= 3 && name.as_bytes()[..3].eq_ignore_ascii_case(b"LD_") {
-        return true;
+    let bytes = name.as_bytes();
+    for prefix in PROHIBITED_ENV_PREFIXES {
+        if bytes.len() >= prefix.len() && bytes[..prefix.len()].eq_ignore_ascii_case(prefix) {
+            return true;
+        }
     }
     PROHIBITED_ENV.iter().any(|p| p.eq_ignore_ascii_case(name))
+}
+
+/// Returns `true` if `name` is a strict POSIX environment variable identifier
+/// (`[A-Za-z_][A-Za-z0-9_]*`), rejecting `=`, `\0`, whitespace, control bytes,
+/// leading digits, and non-ASCII characters (`CRYPTO-12`).
+#[must_use]
+pub fn is_valid_env_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
 /// Parse `cups-files.conf` — port of `read_cups_files_conf`.
@@ -679,8 +750,17 @@ pub fn read_cups_files_conf<R: BufRead>(
                 err!(ln, "Unknown FatalErrors kind \"{}\" ignored.", b);
             }
             *fatal = f;
-        } else if name.eq_ignore_ascii_case("FileDevice") && value.is_some() {
-            let v = value.unwrap_or("");
+        } else if name.eq_ignore_ascii_case("FileDevice") {
+            let Some(v) = value else {
+                err!(
+                    ln,
+                    "Missing value for FileDevice on line {} of {}.",
+                    ln,
+                    filename
+                );
+                fatal_if!(FatalErrors::CONFIG);
+                continue;
+            };
             if matches!(v.to_ascii_lowercase().as_str(), "false" | "no" | "off") {
                 cfg.file_device = None;
             } else {
@@ -702,12 +782,44 @@ pub fn read_cups_files_conf<R: BufRead>(
                 };
                 cfg.file_device = Some(pat);
             }
-        } else if name.eq_ignore_ascii_case("Group") && value.is_some() {
-            let v = value.unwrap_or("");
-            if v.as_bytes().first().is_some_and(u8::is_ascii_digit) {
-                cfg.group = v.parse().unwrap_or(cfg.group);
+        } else if name.eq_ignore_ascii_case("Group") {
+            let Some(v) = value else {
+                err!(
+                    ln,
+                    "Missing value for Group on line {} of {}.",
+                    ln,
+                    filename
+                );
+                fatal_if!(FatalErrors::CONFIG);
+                continue;
+            };
+            if !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()) {
+                match v.parse::<u32>() {
+                    Ok(gid) if gid != u32::MAX => cfg.group = gid,
+                    _ => {
+                        err!(
+                            ln,
+                            "Invalid numeric Group \"{}\" on line {} of {}.",
+                            v,
+                            ln,
+                            filename
+                        );
+                        fatal_if!(FatalErrors::CONFIG);
+                    }
+                }
             } else if let Some(gid) = resolve_group(v) {
-                cfg.group = gid;
+                if gid == u32::MAX {
+                    err!(
+                        ln,
+                        "Invalid Group \"{}\" (GID=u32::MAX) on line {} of {}.",
+                        v,
+                        ln,
+                        filename
+                    );
+                    fatal_if!(FatalErrors::CONFIG);
+                } else {
+                    cfg.group = gid;
+                }
             } else {
                 err!(
                     ln,
@@ -718,12 +830,44 @@ pub fn read_cups_files_conf<R: BufRead>(
                 );
                 fatal_if!(FatalErrors::CONFIG);
             }
-        } else if name.eq_ignore_ascii_case("LogFileGroup") && value.is_some() {
-            let v = value.unwrap_or("");
-            if v.as_bytes().first().is_some_and(u8::is_ascii_digit) {
-                cfg.log_file_group = v.parse().ok();
+        } else if name.eq_ignore_ascii_case("LogFileGroup") {
+            let Some(v) = value else {
+                err!(
+                    ln,
+                    "Missing value for LogFileGroup on line {} of {}.",
+                    ln,
+                    filename
+                );
+                fatal_if!(FatalErrors::CONFIG);
+                continue;
+            };
+            if !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()) {
+                match v.parse::<u32>() {
+                    Ok(gid) if gid != u32::MAX => cfg.log_file_group = Some(gid),
+                    _ => {
+                        err!(
+                            ln,
+                            "Invalid numeric LogFileGroup \"{}\" on line {} of {}.",
+                            v,
+                            ln,
+                            filename
+                        );
+                        fatal_if!(FatalErrors::CONFIG);
+                    }
+                }
             } else if let Some(gid) = resolve_group(v) {
-                cfg.log_file_group = Some(gid);
+                if gid == u32::MAX {
+                    err!(
+                        ln,
+                        "Invalid LogFileGroup \"{}\" (GID=u32::MAX) on line {} of {}.",
+                        v,
+                        ln,
+                        filename
+                    );
+                    fatal_if!(FatalErrors::CONFIG);
+                } else {
+                    cfg.log_file_group = Some(gid);
+                }
             } else {
                 err!(
                     ln,
@@ -734,8 +878,17 @@ pub fn read_cups_files_conf<R: BufRead>(
                 );
                 fatal_if!(FatalErrors::CONFIG);
             }
-        } else if name.eq_ignore_ascii_case("OAuthGroup") && value.is_some() {
-            let v = value.unwrap_or("");
+        } else if name.eq_ignore_ascii_case("OAuthGroup") {
+            let Some(v) = value else {
+                err!(
+                    ln,
+                    "Missing value for OAuthGroup on line {} of {}.",
+                    ln,
+                    filename
+                );
+                fatal_if!(FatalErrors::CONFIG);
+                continue;
+            };
             let mut parts = v.splitn(2, char::is_whitespace);
             let gname = parts.next().unwrap_or("");
             let file = parts.next().unwrap_or("").trim_start();
@@ -756,14 +909,23 @@ pub fn read_cups_files_conf<R: BufRead>(
                 );
                 fatal_if!(FatalErrors::CONFIG);
             }
-        } else if name.eq_ignore_ascii_case("PassEnv") && value.is_some() {
-            for var in value
-                .unwrap()
-                .split(|c: char| c.is_whitespace() || c == ',')
-            {
+        } else if name.eq_ignore_ascii_case("PassEnv") {
+            let Some(v) = value else {
+                err!(
+                    ln,
+                    "Missing value for PassEnv on line {} of {}.",
+                    ln,
+                    filename
+                );
+                fatal_if!(FatalErrors::CONFIG);
+                continue;
+            };
+            let mut saw_var = false;
+            for var in v.split(|c: char| c.is_whitespace() || c == ',') {
                 if var.is_empty() {
                     continue;
                 }
+                saw_var = true;
                 if is_prohibited_env(var) {
                     err!(
                         ln,
@@ -773,12 +935,40 @@ pub fn read_cups_files_conf<R: BufRead>(
                         filename
                     );
                     fatal_if!(FatalErrors::CONFIG);
+                } else if !is_valid_env_name(var) {
+                    err!(
+                        ln,
+                        "Invalid environment variable name \"{}\" for PassEnv on line {} of {}.",
+                        var,
+                        ln,
+                        filename
+                    );
+                    fatal_if!(FatalErrors::CONFIG);
                 } else {
                     cfg.pass_env.push(var.to_string());
                 }
             }
-        } else if name.eq_ignore_ascii_case("PeerCred") && value.is_some() {
-            match value.unwrap_or("").to_ascii_lowercase().as_str() {
+            if !saw_var {
+                err!(
+                    ln,
+                    "Missing value for PassEnv on line {} of {}.",
+                    ln,
+                    filename
+                );
+                fatal_if!(FatalErrors::CONFIG);
+            }
+        } else if name.eq_ignore_ascii_case("PeerCred") {
+            let Some(v) = value else {
+                err!(
+                    ln,
+                    "Missing value for PeerCred on line {} of {}.",
+                    ln,
+                    filename
+                );
+                fatal_if!(FatalErrors::CONFIG);
+                continue;
+            };
+            match v.to_ascii_lowercase().as_str() {
                 "off" => cfg.peer_cred = PeerCred::Off,
                 "on" => cfg.peer_cred = PeerCred::On,
                 "root-only" => cfg.peer_cred = PeerCred::RootOnly,
@@ -793,8 +983,18 @@ pub fn read_cups_files_conf<R: BufRead>(
                     fatal_if!(FatalErrors::CONFIG);
                 }
             }
-        } else if name.eq_ignore_ascii_case("PrintcapFormat") && value.is_some() {
-            match value.unwrap_or("").to_ascii_lowercase().as_str() {
+        } else if name.eq_ignore_ascii_case("PrintcapFormat") {
+            let Some(v) = value else {
+                err!(
+                    ln,
+                    "Missing value for PrintcapFormat on line {} of {}.",
+                    ln,
+                    filename
+                );
+                fatal_if!(FatalErrors::CONFIG);
+                continue;
+            };
+            match v.to_ascii_lowercase().as_str() {
                 "bsd" => cfg.printcap_format = PrintcapFormat::Bsd,
                 "plist" => cfg.printcap_format = PrintcapFormat::Plist,
                 "solaris" => cfg.printcap_format = PrintcapFormat::Solaris,
@@ -809,8 +1009,18 @@ pub fn read_cups_files_conf<R: BufRead>(
                     fatal_if!(FatalErrors::CONFIG);
                 }
             }
-        } else if name.eq_ignore_ascii_case("Sandboxing") && value.is_some() {
-            match value.unwrap_or("").to_ascii_lowercase().as_str() {
+        } else if name.eq_ignore_ascii_case("Sandboxing") {
+            let Some(v) = value else {
+                err!(
+                    ln,
+                    "Missing value for Sandboxing on line {} of {}.",
+                    ln,
+                    filename
+                );
+                fatal_if!(FatalErrors::CONFIG);
+                continue;
+            };
+            match v.to_ascii_lowercase().as_str() {
                 "off" => cfg.sandboxing = Sandboxing::Off,
                 "relaxed" => cfg.sandboxing = Sandboxing::Relaxed,
                 "strict" => cfg.sandboxing = Sandboxing::Strict,
@@ -825,8 +1035,17 @@ pub fn read_cups_files_conf<R: BufRead>(
                     fatal_if!(FatalErrors::CONFIG);
                 }
             }
-        } else if name.eq_ignore_ascii_case("SetEnv") && value.is_some() {
-            let v = value.unwrap_or("");
+        } else if name.eq_ignore_ascii_case("SetEnv") {
+            let Some(v) = value else {
+                err!(
+                    ln,
+                    "Missing value for SetEnv directive on line {} of {}.",
+                    ln,
+                    filename
+                );
+                fatal_if!(FatalErrors::CONFIG);
+                continue;
+            };
             let mut parts = v.splitn(2, char::is_whitespace);
             let env_name = parts.next().unwrap_or("");
             let env_val = parts.next().map_or("", str::trim_start);
@@ -837,10 +1056,29 @@ pub fn read_cups_files_conf<R: BufRead>(
                     ln,
                     filename
                 );
+                fatal_if!(FatalErrors::CONFIG);
             } else if is_prohibited_env(env_name) {
                 err!(
                     ln,
-                    "Environment variable \"{}\" cannot be set  on line {} of {}.",
+                    "Environment variable \"{}\" cannot be set on line {} of {}.",
+                    env_name,
+                    ln,
+                    filename
+                );
+                fatal_if!(FatalErrors::CONFIG);
+            } else if !is_valid_env_name(env_name) {
+                err!(
+                    ln,
+                    "Invalid environment variable name \"{}\" for SetEnv on line {} of {}.",
+                    env_name,
+                    ln,
+                    filename
+                );
+                fatal_if!(FatalErrors::CONFIG);
+            } else if env_val.contains('\0') {
+                err!(
+                    ln,
+                    "Environment variable \"{}\" value contains NUL on line {} of {}.",
                     env_name,
                     ln,
                     filename
@@ -850,13 +1088,34 @@ pub fn read_cups_files_conf<R: BufRead>(
                 cfg.set_env
                     .push((env_name.to_string(), env_val.to_string()));
             }
-        } else if name.eq_ignore_ascii_case("SystemGroup") && value.is_some() {
+        } else if name.eq_ignore_ascii_case("SystemGroup") {
+            let Some(v) = value else {
+                err!(
+                    ln,
+                    "Missing value for SystemGroup on line {} of {}.",
+                    ln,
+                    filename
+                );
+                fatal_if!(FatalErrors::CONFIG);
+                continue;
+            };
+            let groups = split_groups(v);
+            if groups.is_empty() {
+                err!(
+                    ln,
+                    "Missing value for SystemGroup on line {} of {}.",
+                    ln,
+                    filename
+                );
+                fatal_if!(FatalErrors::CONFIG);
+                continue;
+            }
             if !saw_system_group {
                 cfg.system_groups.clear();
                 cfg.system_group_names.clear();
                 saw_system_group = true;
             }
-            for gname in split_groups(value.unwrap_or("")) {
+            for gname in groups {
                 if let Some(gid) = resolve_group(&gname) {
                     cfg.system_groups.push(gid);
                     cfg.system_group_names.push(gname);
@@ -882,19 +1141,44 @@ pub fn read_cups_files_conf<R: BufRead>(
                     cfg.system_group_names.push(gname);
                 }
             }
-        } else if name.eq_ignore_ascii_case("User") && value.is_some() {
-            let v = value.unwrap_or("");
-            if v.as_bytes().first().is_some_and(u8::is_ascii_digit) {
-                let uid: u32 = v.parse().unwrap_or(u32::MAX);
-                if uid == 0 {
-                    err!(ln, "Will not use User 0 as specified on line {} of {} for security reasons.  You must use a non-privileged account instead.", ln, filename);
-                    fatal_if!(FatalErrors::CONFIG);
-                } else {
-                    cfg.user = uid;
+        } else if name.eq_ignore_ascii_case("User") {
+            let Some(v) = value else {
+                err!(ln, "Missing value for User on line {} of {}.", ln, filename);
+                fatal_if!(FatalErrors::CONFIG);
+                continue;
+            };
+            if !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()) {
+                match v.parse::<u32>() {
+                    Ok(0) => {
+                        err!(ln, "Will not use User 0 as specified on line {} of {} for security reasons.  You must use a non-privileged account instead.", ln, filename);
+                        fatal_if!(FatalErrors::CONFIG);
+                    }
+                    Ok(uid) if uid != u32::MAX => {
+                        cfg.user = uid;
+                    }
+                    _ => {
+                        err!(
+                            ln,
+                            "Invalid numeric User \"{}\" on line {} of {}.",
+                            v,
+                            ln,
+                            filename
+                        );
+                        fatal_if!(FatalErrors::CONFIG);
+                    }
                 }
             } else if let Some(uid) = resolve_user(v) {
                 if uid == 0 {
                     err!(ln, "Will not use User {} (UID=0) as specified on line {} of {} for security reasons.  You must use a non-privileged account instead.", v, ln, filename);
+                    fatal_if!(FatalErrors::CONFIG);
+                } else if uid == u32::MAX {
+                    err!(
+                        ln,
+                        "Invalid User \"{}\" (UID=u32::MAX) on line {} of {}.",
+                        v,
+                        ln,
+                        filename
+                    );
                     fatal_if!(FatalErrors::CONFIG);
                 } else {
                     cfg.user = uid;
@@ -910,9 +1194,14 @@ pub fn read_cups_files_conf<R: BufRead>(
         } else {
             let mut sink = diags.sink(filename);
             match parse_variable_files(cfg, server_root, name, value, ln, filename, &mut sink) {
-                Ok(_) => {}
+                Ok(true) => {}
+                Ok(false) => {
+                    if fatal.has(FatalErrors::UNKNOWN) {
+                        return false;
+                    }
+                }
                 Err(()) => {
-                    if fatal.has(FatalErrors::CONFIG) || fatal.has(FatalErrors::UNKNOWN) {
+                    if fatal.has(FatalErrors::CONFIG) {
                         return false;
                     }
                 }
@@ -956,13 +1245,75 @@ fn split_groups(value: &str) -> Vec<String> {
     out
 }
 
+/// System DNS hostname resolver used by [`read_cupsd_conf`].
+pub(crate) fn system_resolve_host(host: &str) -> Result<Vec<IpAddr>, String> {
+    let iter = (host, 0u16)
+        .to_socket_addrs()
+        .map_err(|_| format!("Hostname lookup for \"{host}\" failed"))?;
+    let mut out = Vec::new();
+    for sa in iter {
+        let ip = sa.ip();
+        if !out.contains(&ip) {
+            out.push(ip);
+        }
+    }
+    if out.is_empty() {
+        return Err(format!(
+            "Hostname lookup for \"{host}\" returned no addresses"
+        ));
+    }
+    Ok(out)
+}
+
+/// Offline/no-DNS hostname resolver for fuzzing and deterministic tests (`BUG-62`).
+///
+/// Resolves `"localhost"` (case-insensitive) to loopback addresses without
+/// touching system DNS/NSS, and rejects all other hostnames immediately.
+/// Literal IP addresses are parsed directly without invoking the resolver.
+pub fn no_dns_resolver(host: &str) -> Result<Vec<IpAddr>, String> {
+    if host.eq_ignore_ascii_case("localhost") {
+        Ok(vec![
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V6(Ipv6Addr::LOCALHOST),
+        ])
+    } else {
+        Err(format!(
+            "Hostname lookup disabled (no-DNS mode) for \"{host}\""
+        ))
+    }
+}
+
 /// Parse `cupsd.conf` — port of `read_cupsd_conf`.
-#[allow(clippy::too_many_lines)]
 pub fn read_cupsd_conf<R: BufRead>(
     r: R,
     filename: &str,
     cfg: &mut CupsdConfig,
     diags: &mut Diagnostics,
+) -> bool {
+    read_cupsd_conf_with_resolver(r, filename, cfg, diags, &system_resolve_host)
+}
+
+/// Parse `cupsd.conf` without performing any live DNS queries (`BUG-62`).
+///
+/// Intended for fuzzing and offline validation; resolves literal IPs and
+/// `localhost` offline and rejects arbitrary hostnames immediately.
+pub fn read_cupsd_conf_no_dns<R: BufRead>(
+    r: R,
+    filename: &str,
+    cfg: &mut CupsdConfig,
+    diags: &mut Diagnostics,
+) -> bool {
+    read_cupsd_conf_with_resolver(r, filename, cfg, diags, &no_dns_resolver)
+}
+
+/// Parse `cupsd.conf` using a caller-supplied hostname resolver (`BUG-62`).
+#[allow(clippy::too_many_lines)]
+pub fn read_cupsd_conf_with_resolver<R: BufRead>(
+    r: R,
+    filename: &str,
+    cfg: &mut CupsdConfig,
+    diags: &mut Diagnostics,
+    resolve_host: &dyn Fn(&str) -> Result<Vec<IpAddr>, String>,
 ) -> bool {
     /// Directives that belong in cups-files.conf — warn when found here.
     const MOVED: &[&str] = &[
@@ -1046,42 +1397,101 @@ pub fn read_cupsd_conf<R: BufRead>(
         let name = line.name.as_str();
         let ln = line.linenum;
 
-        if name.eq_ignore_ascii_case("<Location") && line.value.is_some() {
-            let path = line.value.clone().unwrap();
-            if !read_location(&mut lines, cfg, &path, ln, filename, diags) {
+        if name.eq_ignore_ascii_case("<Location") || name.eq_ignore_ascii_case("<Location>") {
+            let Some(path) = line.value.clone() else {
+                err!(
+                    ln,
+                    "Missing or malformed <Location> directive on line {} of {}.",
+                    ln,
+                    filename
+                );
+                fatal_cfg!();
+                continue;
+            };
+            if !read_location(&mut lines, cfg, &path, ln, filename, diags, resolve_host) {
                 return false;
             }
-        } else if name.eq_ignore_ascii_case("<Policy") && line.value.is_some() {
-            let pname = line.value.clone().unwrap();
-            if !read_policy(&mut lines, cfg, &pname, ln, filename, diags) {
+        } else if name.eq_ignore_ascii_case("<Policy") || name.eq_ignore_ascii_case("<Policy>") {
+            let Some(pname) = line.value.clone() else {
+                err!(
+                    ln,
+                    "Missing or malformed <Policy> directive on line {} of {}.",
+                    ln,
+                    filename
+                );
+                fatal_cfg!();
+                continue;
+            };
+            if !read_policy(&mut lines, cfg, &pname, ln, filename, diags, resolve_host) {
                 return false;
             }
-        } else if name.eq_ignore_ascii_case("FaxRetryInterval") && line.value.is_some() {
-            cfg.job_retry_interval = line.value.as_deref().unwrap().parse().unwrap_or(0);
+        } else if name.eq_ignore_ascii_case("FaxRetryInterval") {
             warn!(
                 ln,
                 "FaxRetryInterval is deprecated; use JobRetryInterval on line {} of {}.",
                 ln,
                 filename
             );
-        } else if name.eq_ignore_ascii_case("FaxRetryLimit") && line.value.is_some() {
-            cfg.job_retry_limit = line.value.as_deref().unwrap().parse().unwrap_or(0);
+            let mut sink = diags.sink(filename);
+            match coerce(
+                name,
+                VarType::Time,
+                line.value.as_deref(),
+                ln,
+                filename,
+                &mut sink,
+            ) {
+                Ok(Typed::Time(n)) => {
+                    cfg.job_retry_interval = i32::try_from(n).unwrap_or(i32::MAX);
+                }
+                _ => {
+                    fatal_cfg!();
+                }
+            }
+        } else if name.eq_ignore_ascii_case("FaxRetryLimit") {
             warn!(
                 ln,
                 "FaxRetryLimit is deprecated; use JobRetryLimit on line {} of {}.", ln, filename
             );
+            let mut sink = diags.sink(filename);
+            match coerce(
+                name,
+                VarType::Integer,
+                line.value.as_deref(),
+                ln,
+                filename,
+                &mut sink,
+            ) {
+                Ok(Typed::Int(n)) => {
+                    cfg.job_retry_limit = i32::try_from(n).unwrap_or(i32::MAX);
+                }
+                _ => {
+                    fatal_cfg!();
+                }
+            }
         } else if name.eq_ignore_ascii_case("SSLOptions") {
-            parse_ssl_options(&line, &mut cfg.tls_options, filename, diags);
-        } else if (name.eq_ignore_ascii_case("Port")
+            if !parse_ssl_options(&line, &mut cfg.tls_options, fatal, filename, diags) {
+                return false;
+            }
+        } else if name.eq_ignore_ascii_case("Port")
             || name.eq_ignore_ascii_case("Listen")
             || name.eq_ignore_ascii_case("SSLPort")
-            || name.eq_ignore_ascii_case("SSLListen"))
-            && line.value.is_some()
+            || name.eq_ignore_ascii_case("SSLListen")
         {
+            let Some(v) = line.value.as_deref() else {
+                err!(
+                    ln,
+                    "Missing value for {} on line {} of {}.",
+                    name,
+                    ln,
+                    filename
+                );
+                fatal_cfg!();
+                continue;
+            };
             let ssl =
                 name.eq_ignore_ascii_case("SSLPort") || name.eq_ignore_ascii_case("SSLListen");
-            let v = line.value.as_deref().unwrap();
-            if !add_listeners(cfg, v, ssl, ln, filename, diags) {
+            if !add_listeners(cfg, v, ssl, ln, filename, diags, resolve_host) {
                 return false;
             }
         } else if name.eq_ignore_ascii_case("BrowseProtocols")
@@ -1105,8 +1515,17 @@ pub fn read_cupsd_conf<R: BufRead>(
                     cfg.browse_local_protocols = BrowseProtocols(0);
                 }
             }
-        } else if name.eq_ignore_ascii_case("DefaultAuthType") && line.value.is_some() {
-            let v = line.value.as_deref().unwrap();
+        } else if name.eq_ignore_ascii_case("DefaultAuthType") {
+            let Some(v) = line.value.as_deref() else {
+                err!(
+                    ln,
+                    "Missing value for DefaultAuthType directive on line {} of {}.",
+                    ln,
+                    filename
+                );
+                fatal_cfg!();
+                continue;
+            };
             let t = if v.eq_ignore_ascii_case("none") {
                 Some(AuthType::None)
             } else if v.eq_ignore_ascii_case("basic") {
@@ -1123,9 +1542,12 @@ pub fn read_cupsd_conf<R: BufRead>(
             if let Some(t) = t {
                 cfg.default_auth_type = t;
             } else {
-                warn!(
+                err!(
                     ln,
-                    "Unknown default authorization type {} on line {} of {}.", v, ln, filename
+                    "Unknown default authorization type {} on line {} of {}.",
+                    v,
+                    ln,
+                    filename
                 );
                 fatal_cfg!();
             }
@@ -1151,15 +1573,27 @@ pub fn read_cupsd_conf<R: BufRead>(
                     cfg.default_encryption = Encryption::IfRequested;
                 }
                 Some(v) => {
-                    warn!(
+                    err!(
                         ln,
-                        "Unknown default encryption {} on line {} of {}.", v, ln, filename
+                        "Unknown default encryption {} on line {} of {}.",
+                        v,
+                        ln,
+                        filename
                     );
                     fatal_cfg!();
                 }
             }
-        } else if name.eq_ignore_ascii_case("HostNameLookups") && line.value.is_some() {
-            let v = line.value.as_deref().unwrap();
+        } else if name.eq_ignore_ascii_case("HostNameLookups") {
+            let Some(v) = line.value.as_deref() else {
+                err!(
+                    ln,
+                    "Missing value for HostNameLookups on line {} of {}.",
+                    ln,
+                    filename
+                );
+                fatal_cfg!();
+                continue;
+            };
             if matches!(v.to_ascii_lowercase().as_str(), "off" | "no" | "false") {
                 cfg.host_name_lookups = 0;
             } else if matches!(v.to_ascii_lowercase().as_str(), "on" | "yes" | "true") {
@@ -1172,8 +1606,18 @@ pub fn read_cupsd_conf<R: BufRead>(
                     "Unknown HostNameLookups {} on line {} of {}.", v, ln, filename
                 );
             }
-        } else if name.eq_ignore_ascii_case("AccessLogLevel") && line.value.is_some() {
-            match line.value.as_deref().unwrap().to_ascii_lowercase().as_str() {
+        } else if name.eq_ignore_ascii_case("AccessLogLevel") {
+            let Some(v) = line.value.as_deref() else {
+                err!(
+                    ln,
+                    "Missing value for AccessLogLevel on line {} of {}.",
+                    ln,
+                    filename
+                );
+                fatal_cfg!();
+                continue;
+            };
+            match v.to_ascii_lowercase().as_str() {
                 "all" => cfg.access_log_level = AccessLogLevel::All,
                 "actions" => cfg.access_log_level = AccessLogLevel::Actions,
                 "config" => cfg.access_log_level = AccessLogLevel::Config,
@@ -1183,19 +1627,33 @@ pub fn read_cupsd_conf<R: BufRead>(
                     "Unknown AccessLogLevel {} on line {} of {}.", v, ln, filename
                 ),
             }
-        } else if name.eq_ignore_ascii_case("LogLevel") && line.value.is_some() {
-            match LogLevel::parse(line.value.as_deref().unwrap()) {
-                Some(l) => cfg.log_level = l,
-                None => warn!(
+        } else if name.eq_ignore_ascii_case("LogLevel") {
+            let Some(v) = line.value.as_deref() else {
+                err!(
                     ln,
-                    "Unknown LogLevel {} on line {} of {}.",
-                    line.value.as_deref().unwrap(),
+                    "Missing value for LogLevel on line {} of {}.",
                     ln,
                     filename
-                ),
+                );
+                fatal_cfg!();
+                continue;
+            };
+            match LogLevel::parse(v) {
+                Some(l) => cfg.log_level = l,
+                None => warn!(ln, "Unknown LogLevel {} on line {} of {}.", v, ln, filename),
             }
-        } else if name.eq_ignore_ascii_case("LogTimeFormat") && line.value.is_some() {
-            match line.value.as_deref().unwrap().to_ascii_lowercase().as_str() {
+        } else if name.eq_ignore_ascii_case("LogTimeFormat") {
+            let Some(v) = line.value.as_deref() else {
+                err!(
+                    ln,
+                    "Missing value for LogTimeFormat on line {} of {}.",
+                    ln,
+                    filename
+                );
+                fatal_cfg!();
+                continue;
+            };
+            match v.to_ascii_lowercase().as_str() {
                 "standard" => cfg.log_time_format = LogTimeFormat::Standard,
                 "usecs" => cfg.log_time_format = LogTimeFormat::Usecs,
                 v => warn!(
@@ -1203,17 +1661,33 @@ pub fn read_cupsd_conf<R: BufRead>(
                     "Unknown LogTimeFormat {} on line {} of {}.", v, ln, filename
                 ),
             }
-        } else if name.eq_ignore_ascii_case("ReadyPaperSizes") && line.value.is_some() {
+        } else if name.eq_ignore_ascii_case("ReadyPaperSizes") {
+            let Some(v) = line.value.as_deref() else {
+                err!(
+                    ln,
+                    "Missing value for ReadyPaperSizes on line {} of {}.",
+                    ln,
+                    filename
+                );
+                fatal_cfg!();
+                continue;
+            };
             cfg.ready_paper_sizes.extend(
-                line.value
-                    .as_deref()
-                    .unwrap()
-                    .split(',')
+                v.split(',')
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty()),
             );
-        } else if name.eq_ignore_ascii_case("ServerTokens") && line.value.is_some() {
-            let v = line.value.as_deref().unwrap();
+        } else if name.eq_ignore_ascii_case("ServerTokens") {
+            let Some(v) = line.value.as_deref() else {
+                err!(
+                    ln,
+                    "Missing value for ServerTokens on line {} of {}.",
+                    ln,
+                    filename
+                );
+                fatal_cfg!();
+                continue;
+            };
             if v.eq_ignore_ascii_case("ProductOnly") {
                 cfg.server_header = "CUPS IPP".to_string();
             } else if v.eq_ignore_ascii_case("Major") {
@@ -1255,24 +1729,39 @@ pub fn read_cupsd_conf<R: BufRead>(
                     "Unknown ServerTokens {} on line {} of {}.", v, ln, filename
                 );
             }
-        } else if name.eq_ignore_ascii_case("ServerAlias") && line.value.is_some() {
-            for a in line
-                .value
-                .as_deref()
-                .unwrap()
-                .split(|c: char| c.is_whitespace() || c == ',')
-            {
+        } else if name.eq_ignore_ascii_case("ServerAlias") {
+            let Some(v) = line.value.as_deref() else {
+                err!(
+                    ln,
+                    "Missing value for ServerAlias on line {} of {}.",
+                    ln,
+                    filename
+                );
+                fatal_cfg!();
+                continue;
+            };
+            for a in v.split(|c: char| c.is_whitespace() || c == ',') {
                 if !a.is_empty() {
                     add_alias(&mut cfg.server_aliases, a);
                 }
             }
-        } else if name.eq_ignore_ascii_case("FilterNice") && line.value.is_some() {
-            match line.value.as_deref().unwrap().parse::<i64>() {
+        } else if name.eq_ignore_ascii_case("FilterNice") {
+            let Some(v) = line.value.as_deref() else {
+                err!(
+                    ln,
+                    "Missing value for FilterNice on line {} of {}.",
+                    ln,
+                    filename
+                );
+                fatal_cfg!();
+                continue;
+            };
+            match v.parse::<i64>() {
                 Ok(n) if (0..=19).contains(&n) => {
                     cfg.filter_nice = i32::try_from(n).unwrap_or(19);
                 }
                 _ => {
-                    warn!(ln, "The directive FilterNice accepts values 0 to 19.");
+                    err!(ln, "The directive FilterNice accepts values 0 to 19.");
                     fatal_cfg!();
                 }
             }
@@ -1326,7 +1815,38 @@ pub(crate) fn apply_default_encryption_to_policy(pol: &mut Policy, default_enc: 
     }
 }
 
-/// Canonicalize a `<Location>` path for duplicate detection and audit matching.
+/// Validate `DefaultPolicy` existence and synthesize the built-in `"default"`
+/// policy when absent (shared between [`crate::load`] and [`crate::audit_readers`];
+/// `BUG-56`).
+pub(crate) fn finalize_default_policy(
+    cupsd: &mut CupsdConfig,
+    cupsd_filename: &str,
+    diags: &mut Diagnostics,
+) {
+    let dp_ok = cupsd
+        .default_policy
+        .as_deref()
+        .is_some_and(|name| cupsd.policies.iter().any(|p| p.name == name));
+    if !dp_ok {
+        if let Some(name) = &cupsd.default_policy {
+            diags.entries.push(Diagnostic {
+                severity: Severity::Error,
+                file: cupsd_filename.to_string(),
+                line: 0,
+                message: format!("Default policy \"{name}\" not found."),
+            });
+        }
+        if !cupsd.policies.iter().any(|p| p.name == "default") {
+            let mut pol = default_policy();
+            apply_default_encryption_to_policy(&mut pol, cupsd.default_encryption);
+            cupsd.policies.push(pol);
+        }
+        cupsd.default_policy = Some("default".to_string());
+    }
+}
+
+/// Canonicalize a `<Location>` path for duplicate detection and audit matching,
+/// resolving `.` and `..` dot-segments lexically (`BUG-56`).
 pub(crate) fn canonicalize_location_path(path: &str) -> String {
     let without_query = path.split_once(['?', '#']).map_or(path, |(p, _)| p);
     if !without_query.starts_with('/') {
@@ -1335,6 +1855,10 @@ pub(crate) fn canonicalize_location_path(path: &str) -> String {
     let mut parts: Vec<&str> = Vec::new();
     for seg in without_query.split('/') {
         if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            parts.pop();
             continue;
         }
         parts.push(seg);
@@ -1355,15 +1879,19 @@ fn add_alias(aliases: &mut Vec<String>, name: &str) {
     }
 }
 
-/// Parse `SSLOptions` values (port of the inline block in conf.c).
+/// Parse `SSLOptions` values (port of the inline block in conf.c) and validate
+/// protocol version bounds (`CRYPTO-27`).
+///
+/// Returns `false` if an invalid version range triggers `FatalErrors::CONFIG`.
 fn parse_ssl_options(
     line: &ConfLine,
     opts: &mut TlsOptions,
+    fatal: FatalErrors,
     filename: &str,
     diags: &mut Diagnostics,
-) {
+) -> bool {
     let Some(v) = line.value.as_deref() else {
-        return;
+        return true;
     };
     let deny_floor = |deny_tls10: bool| {
         if deny_tls10 {
@@ -1401,10 +1929,54 @@ fn parse_ssl_options(
             }),
         }
     }
+    let mut bad_bounds = false;
+    if opts.max_version < TlsVersion::V1_2 {
+        diags.entries.push(Diagnostic {
+            severity: Severity::Error,
+            file: filename.to_string(),
+            line: line.linenum,
+            message: format!(
+                "Invalid SSLOptions on line {} of {filename}: maximum TLS version ({:?}) cannot be below TLS 1.2.",
+                line.linenum, opts.max_version
+            ),
+        });
+        bad_bounds = true;
+    }
+    if opts.min_version > opts.max_version {
+        diags.entries.push(Diagnostic {
+            severity: Severity::Error,
+            file: filename.to_string(),
+            line: line.linenum,
+            message: format!(
+                "Invalid SSLOptions on line {} of {filename}: minimum TLS version ({:?}) exceeds maximum TLS version ({:?}).",
+                line.linenum, opts.min_version, opts.max_version
+            ),
+        });
+        bad_bounds = true;
+    }
+    !(bad_bounds && fatal.has(FatalErrors::CONFIG))
+}
+
+/// True if two TCP listener addresses cover any overlapping interface on the same
+/// port (exact match, same-family wildcard vs specific, or dual-stack `[::]` vs IPv4;
+/// `CRYPTO-06`).
+fn tcp_addrs_overlap(a: SocketAddr, b: SocketAddr) -> bool {
+    if a.port() != b.port() {
+        return false;
+    }
+    if a.ip() == b.ip() {
+        return true;
+    }
+    match (a.ip(), b.ip()) {
+        (IpAddr::V4(ip_a), IpAddr::V4(ip_b)) => ip_a.is_unspecified() || ip_b.is_unspecified(),
+        (IpAddr::V6(ip_a), IpAddr::V6(ip_b)) => ip_a.is_unspecified() || ip_b.is_unspecified(),
+        (IpAddr::V6(ip6), IpAddr::V4(_)) | (IpAddr::V4(_), IpAddr::V6(ip6)) => ip6.is_unspecified(),
+    }
 }
 
 /// `get_address()` + listener dedup/append — port of the Listen/Port block.
 /// Returns `false` when a fatal listener configuration error occurs.
+#[allow(clippy::too_many_lines)]
 fn add_listeners(
     cfg: &mut CupsdConfig,
     value: &str,
@@ -1412,6 +1984,7 @@ fn add_listeners(
     ln: usize,
     filename: &str,
     diags: &mut Diagnostics,
+    resolve_host: &dyn Fn(&str) -> Result<Vec<IpAddr>, String>,
 ) -> bool {
     let fatal = cfg.fatal_errors;
 
@@ -1431,12 +2004,14 @@ fn add_listeners(
         let path = value;
         if path.len() > 100 {
             diags.entries.push(Diagnostic {
-                severity: Severity::Info,
+                severity: Severity::Error,
                 file: filename.to_string(),
                 line: ln,
-                message: format!("Ignoring Listen address {value} at line {ln} - too long."),
+                message: format!(
+                    "Listen address \"{value}\" on line {ln} of {filename} is too long (exceeds 100 bytes)."
+                ),
             });
-            return true;
+            return !fatal.has(FatalErrors::CONFIG);
         }
         let addr = ListenAddr::Unix(std::path::PathBuf::from(path));
         if cfg.listeners.iter().any(|l| l.addr == addr) {
@@ -1453,16 +2028,40 @@ fn add_listeners(
     }
 
     // host:port / [v6]:port / host / port / *
-    let (host, port) = split_host_port(value, 631);
+    let (host, port) = match split_host_port(value, 631) {
+        Ok(hp) => hp,
+        Err(msg) => {
+            diags.entries.push(Diagnostic {
+                severity: Severity::Error,
+                file: filename.to_string(),
+                line: ln,
+                message: format!("{msg} on line {ln} of {filename}."),
+            });
+            return !fatal.has(FatalErrors::CONFIG);
+        }
+    };
     let host = host.as_deref();
-    let addrs: Vec<std::net::SocketAddr> = match host {
+    let addrs: Vec<SocketAddr> = match host {
         None | Some("*") => vec![
-            std::net::SocketAddr::from(([0, 0, 0, 0], port)),
-            std::net::SocketAddr::from(([0u16; 8], port)),
+            SocketAddr::from(([0, 0, 0, 0], port)),
+            SocketAddr::from(([0u16; 8], port)),
         ],
         Some(h) => {
-            if let Ok(it) = (h, port).to_socket_addrs() {
-                it.collect()
+            if let Ok(ip) = h.parse::<IpAddr>() {
+                vec![SocketAddr::new(ip, port)]
+            } else if let Ok(ips) = resolve_host(h) {
+                if ips.is_empty() {
+                    diags.entries.push(Diagnostic {
+                        severity: Severity::Error,
+                        file: filename.to_string(),
+                        line: ln,
+                        message: format!("Hostname lookup for \"{h}\" returned no addresses."),
+                    });
+                    return !fatal.has(FatalErrors::LISTEN);
+                }
+                ips.into_iter()
+                    .map(|ip| SocketAddr::new(ip, port))
+                    .collect()
             } else {
                 diags.entries.push(Diagnostic {
                     severity: Severity::Error,
@@ -1477,30 +2076,39 @@ fn add_listeners(
 
     for a in addrs {
         let addr = ListenAddr::Tcp(a);
-        if let Some(existing) = cfg.listeners.iter_mut().find(|l| l.addr == addr) {
-            if existing.ssl == ssl {
-                diags.entries.push(Diagnostic {
-                    severity: Severity::Warn,
-                    file: filename.to_string(),
-                    line: ln,
-                    message: format!("Duplicate listen address \"{value}\" ignored."),
-                });
-            } else {
-                // Fail closed even when FatalErrors::CONFIG is disabled: never
-                // silently serve cleartext on an address configured with SSL.
-                existing.ssl = true;
-                diags.entries.push(Diagnostic {
-                    severity: Severity::Error,
-                    file: filename.to_string(),
-                    line: ln,
-                    message: format!(
-                        "Conflicting TLS and plaintext listener configuration for \"{value}\" on line {ln} of {filename}."
-                    ),
-                });
-                if fatal.has(FatalErrors::CONFIG) {
-                    return false;
+        // Check exact or wildcard-vs-specific TLS conflicts first (`CRYPTO-06`).
+        let mut had_ssl_conflict = false;
+        for existing in &mut cfg.listeners {
+            if let ListenAddr::Tcp(existing_sa) = existing.addr {
+                if tcp_addrs_overlap(existing_sa, a) && existing.ssl != ssl {
+                    // Fail closed even when FatalErrors::CONFIG is disabled: never
+                    // silently serve cleartext on an address covered by SSLListen.
+                    existing.ssl = true;
+                    had_ssl_conflict = true;
                 }
             }
+        }
+        if had_ssl_conflict {
+            diags.entries.push(Diagnostic {
+                severity: Severity::Error,
+                file: filename.to_string(),
+                line: ln,
+                message: format!(
+                    "Conflicting TLS and plaintext listener configuration for \"{value}\" on line {ln} of {filename}."
+                ),
+            });
+            if fatal.has(FatalErrors::CONFIG) {
+                return false;
+            }
+            continue;
+        }
+        if cfg.listeners.iter().any(|l| l.addr == addr) {
+            diags.entries.push(Diagnostic {
+                severity: Severity::Warn,
+                file: filename.to_string(),
+                line: ln,
+                message: format!("Duplicate listen address \"{value}\" ignored."),
+            });
             continue;
         }
         cfg.listeners.push(Listener {
@@ -1516,36 +2124,74 @@ fn add_listeners(
     true
 }
 
-/// Split `host:port`/`[v6]:port`/bare forms (port of `get_address`).
-fn split_host_port(value: &str, defport: u16) -> (Option<String>, u16) {
-    if let Some(rb) = value.rfind(']') {
-        // [v6] or [v6]:port
-        if value.starts_with('[') {
-            let inner = &value[1..rb];
-            let port = value[rb + 1..]
-                .strip_prefix(':')
-                .and_then(|p| p.parse().ok())
-                .unwrap_or(defport);
-            return (Some(inner.to_string()), port);
+fn parse_listen_port(port_str: &str, raw: &str) -> Result<u16, String> {
+    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!(
+            "Invalid port \"{port_str}\" in listen address \"{raw}\""
+        ));
+    }
+    port_str
+        .parse::<u16>()
+        .map_err(|_| format!("Port \"{port_str}\" out of range in listen address \"{raw}\""))
+}
+
+/// Split `host:port`/`[v6]:port`/bare forms (port of `get_address`), rejecting
+/// overflowing or non-numeric ports and trailing garbage (`BUG-54`).
+fn split_host_port(value: &str, defport: u16) -> Result<(Option<String>, u16), String> {
+    if value.is_empty() || value.bytes().any(|b| b.is_ascii_whitespace()) {
+        return Err(format!("Invalid listen address \"{value}\""));
+    }
+    if value.starts_with('[') || value.contains(']') {
+        if !value.starts_with('[') {
+            return Err(format!("Malformed bracketed listen address \"{value}\""));
         }
+        let Some(rb) = value.find(']') else {
+            return Err(format!("Unclosed bracket in listen address \"{value}\""));
+        };
+        let inner = &value[1..rb];
+        if inner.parse::<Ipv6Addr>().is_err() {
+            return Err(format!("Invalid IPv6 listen address \"{value}\""));
+        }
+        let rest = &value[rb + 1..];
+        if rest.is_empty() {
+            return Ok((Some(inner.to_string()), defport));
+        }
+        let Some(port_str) = rest.strip_prefix(':') else {
+            return Err(format!(
+                "Invalid trailing characters in listen address \"{value}\""
+            ));
+        };
+        let port = parse_listen_port(port_str, value)?;
+        return Ok((Some(inner.to_string()), port));
     }
     if let Some(i) = value.rfind(':') {
-        // host:port (single colon) or multi-colon v6 without port
         let after = &value[i + 1..];
         if value[..i].contains(':') {
-            // bare v6 address
-            return (Some(value.to_string()), defport);
+            // Bare IPv6 address without port.
+            if value.parse::<Ipv6Addr>().is_err() {
+                return Err(format!("Invalid IPv6 listen address \"{value}\""));
+            }
+            return Ok((Some(value.to_string()), defport));
         }
-        if let Ok(p) = after.parse() {
-            return (Some(value[..i].to_string()), p);
+        let port = parse_listen_port(after, value)?;
+        let host_part = &value[..i];
+        if host_part.is_empty() {
+            return Ok((None, port));
         }
-        // port as service name — unsupported; treat as host only
-        return (Some(value.to_string()), defport);
+        return Ok((Some(host_part.to_string()), port));
     }
-    if value.bytes().all(|b| b.is_ascii_digit()) && !value.is_empty() {
-        return (None, value.parse().unwrap_or(defport));
+    if value.bytes().all(|b| b.is_ascii_digit()) {
+        let port = parse_listen_port(value, value)?;
+        return Ok((None, port));
     }
-    (Some(value.to_string()), defport)
+    Ok((Some(value.to_string()), defport))
+}
+
+/// Active target state inside [`read_location`] (`BUG-53`).
+enum LocationLimitState {
+    Parent,
+    Child(usize),
+    Discarded(Location),
 }
 
 /// `read_location()` — parse `<Location path>…</Location>` incl.
@@ -1558,6 +2204,7 @@ fn read_location<R: BufRead>(
     start_ln: usize,
     filename: &str,
     diags: &mut Diagnostics,
+    resolve_host: &dyn Fn(&str) -> Result<Vec<IpAddr>, String>,
 ) -> bool {
     let fatal = cfg.fatal_errors;
 
@@ -1583,11 +2230,8 @@ fn read_location<R: BufRead>(
     parent.encryption = cfg.default_encryption;
     cfg.locations.push(parent.clone());
 
-    // `cur_idx` = index of the currently-edited location (`None` when inside an
-    // invalid `<Limit>` block under `FatalErrors::NONE` so directives do not
-    // corrupt the parent location).
-    let mut cur_idx: Option<usize> = Some(parent_idx);
-    let mut discarded_loc: Option<Location> = None;
+    let mut limit_state = LocationLimitState::Parent;
+    let mut nested_depth: usize = 0;
 
     for line in lines.by_ref() {
         let line = match line {
@@ -1606,8 +2250,37 @@ fn read_location<R: BufRead>(
         let ln = line.linenum;
 
         if name.eq_ignore_ascii_case("</Location>") {
+            if !matches!(limit_state, LocationLimitState::Parent) {
+                diags.entries.push(Diagnostic {
+                    severity: Severity::Error,
+                    file: filename.to_string(),
+                    line: ln,
+                    message: format!(
+                        "Missing </Limit> before </Location> on line {ln} of {filename}."
+                    ),
+                });
+                return !fatal.has(FatalErrors::CONFIG);
+            }
             return true;
-        } else if name.eq_ignore_ascii_case("<Limit") || name.eq_ignore_ascii_case("<LimitExcept") {
+        } else if name.eq_ignore_ascii_case("<Limit")
+            || name.eq_ignore_ascii_case("<Limit>")
+            || name.eq_ignore_ascii_case("<LimitExcept")
+            || name.eq_ignore_ascii_case("<LimitExcept>")
+        {
+            if !matches!(limit_state, LocationLimitState::Parent) {
+                diags.entries.push(Diagnostic {
+                    severity: Severity::Error,
+                    file: filename.to_string(),
+                    line: ln,
+                    message: format!("Nested {name} is not allowed on line {ln} of {filename}."),
+                });
+                if fatal.has(FatalErrors::CONFIG) {
+                    return false;
+                }
+                nested_depth += 1;
+                continue;
+            }
+
             let Some(v) = line.value.as_deref() else {
                 diags.entries.push(Diagnostic {
                     severity: Severity::Error,
@@ -1618,6 +2291,9 @@ fn read_location<R: BufRead>(
                 if fatal.has(FatalErrors::CONFIG) {
                     return false;
                 }
+                // Enter discarded state under FatalErrors::NONE so inner directives
+                // never corrupt the parent `<Location>` ACL (`BUG-53`).
+                limit_state = LocationLimitState::Discarded(cfg.locations[parent_idx].clone());
                 continue;
             };
 
@@ -1671,22 +2347,43 @@ fn read_location<R: BufRead>(
                 return false;
             }
             if child.limit == 0 {
-                cur_idx = None;
-                discarded_loc = Some(child);
+                // No valid method tokens (e.g. `<LimitExcept BOGUS>`): discard
+                // without inverting into ALL or mutating parent.
+                limit_state = LocationLimitState::Discarded(child);
                 continue;
             }
             if name.eq_ignore_ascii_case("<LimitExcept") {
                 child.limit ^= limit::ALL;
             }
+            if child.limit == 0 {
+                // `<LimitExcept ALL>` excludes every method; do not push a dead
+                // `limit == 0` entry (`BUG-53`).
+                limit_state = LocationLimitState::Discarded(child);
+                continue;
+            }
             cfg.locations[parent_idx].limit &= !child.limit;
             cfg.locations.push(child);
-            cur_idx = Some(cfg.locations.len() - 1);
-            discarded_loc = None;
+            limit_state = LocationLimitState::Child(cfg.locations.len() - 1);
         } else if name.eq_ignore_ascii_case("</Limit>")
             || name.eq_ignore_ascii_case("</LimitExcept>")
         {
-            cur_idx = Some(parent_idx);
-            discarded_loc = None;
+            if matches!(limit_state, LocationLimitState::Parent) {
+                diags.entries.push(Diagnostic {
+                    severity: Severity::Error,
+                    file: filename.to_string(),
+                    line: ln,
+                    message: format!(
+                        "Unexpected {name} outside <Limit> on line {ln} of {filename}."
+                    ),
+                });
+                if fatal.has(FatalErrors::CONFIG) {
+                    return false;
+                }
+            } else if nested_depth > 0 {
+                nested_depth -= 1;
+            } else {
+                limit_state = LocationLimitState::Parent;
+            }
         } else if line.value.is_none() {
             diags.entries.push(Diagnostic {
                 severity: Severity::Error,
@@ -1699,11 +2396,12 @@ fn read_location<R: BufRead>(
             }
         } else {
             let mut sink = diags.sink(filename);
-            let target = match cur_idx {
-                Some(idx) => &mut cfg.locations[idx],
-                None => discarded_loc.as_mut().unwrap(),
+            let target = match &mut limit_state {
+                LocationLimitState::Parent => &mut cfg.locations[parent_idx],
+                LocationLimitState::Child(idx) => &mut cfg.locations[*idx],
+                LocationLimitState::Discarded(loc) => loc,
             };
-            match parse_aaa(target, &line, &mut sink, filename) {
+            match parse_aaa_with_resolver(target, &line, &mut sink, filename, resolve_host) {
                 AaaResult::Ok => {}
                 AaaResult::Unknown => {
                     sink.log(
@@ -1745,6 +2443,7 @@ fn read_policy<R: BufRead>(
     start_ln: usize,
     filename: &str,
     diags: &mut Diagnostics,
+    resolve_host: &dyn Fn(&str) -> Result<Vec<IpAddr>, String>,
 ) -> bool {
     let fatal = cfg.fatal_errors;
 
@@ -1790,16 +2489,29 @@ fn read_policy<R: BufRead>(
         if lname.eq_ignore_ascii_case("</Policy>") {
             if cur_loc.is_some() {
                 diags.entries.push(Diagnostic {
-                    severity: Severity::Warn,
+                    severity: Severity::Error,
                     file: filename.to_string(),
                     line: ln,
                     message: format!(
                         "Missing </Limit> before </Policy> on line {ln} of {filename}."
                     ),
                 });
+                return !fatal.has(FatalErrors::CONFIG);
             }
             return true;
-        } else if lname.eq_ignore_ascii_case("<Limit") && cur_loc.is_none() {
+        } else if lname.eq_ignore_ascii_case("<Limit") || lname.eq_ignore_ascii_case("<Limit>") {
+            if cur_loc.is_some() {
+                diags.entries.push(Diagnostic {
+                    severity: Severity::Error,
+                    file: filename.to_string(),
+                    line: ln,
+                    message: format!("Nested <Limit is not allowed on line {ln} of {filename}."),
+                });
+                if fatal.has(FatalErrors::CONFIG) {
+                    return false;
+                }
+                continue;
+            }
             let Some(v) = line.value.as_deref() else {
                 diags.entries.push(Diagnostic {
                     severity: Severity::Error,
@@ -1944,7 +2656,7 @@ fn read_policy<R: BufRead>(
             }
         } else if let Some(loc) = cur_loc.as_mut() {
             let mut sink = diags.sink(filename);
-            match parse_aaa(loc, &line, &mut sink, filename) {
+            match parse_aaa_with_resolver(loc, &line, &mut sink, filename, resolve_host) {
                 AaaResult::Ok => {}
                 AaaResult::Unknown => {
                     sink.log(
@@ -2162,13 +2874,16 @@ mod tests {
         assert!(!is_prohibited_env("ab\u{00e9}"));
         assert!(is_prohibited_env("LD_PRELOAD"));
         assert!(is_prohibited_env("ld_custom"));
+        assert!(is_prohibited_env("DYLD_INSERT_LIBRARIES"));
+        assert!(is_prohibited_env("BASH_FUNC_evil%%"));
+        assert!(!is_valid_env_name("ab\u{00e9}"));
+        assert!(!is_valid_env_name("PATH=foo"));
+        assert!(is_valid_env_name("SAFE_VAR_1"));
 
         let conf = "PassEnv ab\u{00e9}\nSetEnv ab\u{00e9} 1\n";
-        let (files, _, _) = crate::parse_cups_files_conf(conf.as_bytes(), "fuzz", "/tmp");
-        assert!(files.pass_env.iter().any(|v| v == "ab\u{00e9}"));
-        assert!(files
-            .set_env
-            .iter()
-            .any(|(k, v)| k == "ab\u{00e9}" && v == "1"));
+        let (files, _, diags) = crate::parse_cups_files_conf(conf.as_bytes(), "fuzz", "/tmp");
+        assert!(diags.has_errors());
+        assert_eq!(files.pass_env, Vec::<String>::new());
+        assert_eq!(files.set_env, Vec::<(String, String)>::new());
     }
 }

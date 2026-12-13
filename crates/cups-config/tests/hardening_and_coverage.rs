@@ -640,11 +640,20 @@ fn load_and_paths_resolution_and_lexer_utf8() {
         Some("default")
     );
 
-    // Present cups-files.conf + valid cupsd.conf
-    std::fs::write(&paths.cups_files_conf, b"SystemGroup root\nFileDevice No\n").unwrap();
+    // Present cups-files.conf + valid cupsd.conf (use GID 0 group name for the current OS).
+    let root_grp = if cfg!(target_os = "linux") {
+        "root"
+    } else {
+        "wheel"
+    };
+    std::fs::write(
+        &paths.cups_files_conf,
+        format!("SystemGroup {root_grp}\nFileDevice No\n"),
+    )
+    .unwrap();
     let res2 = load(&paths);
     assert!(res2.ok);
-    assert_eq!(res2.config.files.system_group_names, vec!["root"]);
+    assert_eq!(res2.config.files.system_group_names, vec![root_grp]);
     assert_eq!(res2.config.files.system_groups, vec![0]);
 
     // Fatal error inside cups-files.conf and cupsd.conf
@@ -701,13 +710,21 @@ fn ssl_options_deny_tls10_preserves_stronger_minimum() {
     assert_eq!(c3.tls_options.min_version, TlsVersion::V1_1);
     assert!(c3.tls_options.deny_tls10);
 
-    // None resets deny_tls10 before applying subsequent tokens
+    // None resets deny_tls10 and min_version back to TlsOptions::default() (V1_2, CRYPTO-26);
+    // DenyTLS1.0 preserves the stronger V1_2 default, and raises AllowSSL3 to V1_1.
     let (c4, _) = parse_cupsd_conf(
         b"SSLOptions MinTLS1.3 None DenyTLS1.0\n".as_slice(),
         "cupsd.conf",
     );
-    assert_eq!(c4.tls_options.min_version, TlsVersion::V1_1);
+    assert_eq!(c4.tls_options.min_version, TlsVersion::V1_2);
     assert!(c4.tls_options.deny_tls10);
+
+    let (c5, _) = parse_cupsd_conf(
+        b"SSLOptions MinTLS1.3 None AllowSSL3 DenyTLS1.0\n".as_slice(),
+        "cupsd.conf",
+    );
+    assert_eq!(c5.tls_options.min_version, TlsVersion::V1_1);
+    assert!(c5.tls_options.deny_tls10);
 }
 
 #[test]
@@ -864,11 +881,23 @@ fn az01_and_po03_shipped_configs_and_mutating_op_audit() {
         ("data/cupsd.conf.default", &cupsd_default),
         ("etc/cupsd.conf.example", &cupsd_example),
     ] {
-        let (cfg, report) = audit_readers(
+        // Use deterministic resolvers so the shipped Linux FHS templates (`User lp` / `Group lp`)
+        // validate identically on Linux, macOS, and minimal containers without touching live DNS.
+        let (cfg, report) = audit_readers_with_resolvers(
             raw.as_slice(),
             label,
             Some((files_default.as_slice(), "data/cups-files.conf.default")),
             "/etc/cups",
+            &no_dns_resolver,
+            &|g| match g {
+                "lp" => Some(7),
+                "lpadmin" => Some(115),
+                _ => None,
+            },
+            &|u| match u {
+                "lp" => Some(7),
+                _ => None,
+            },
         );
         assert!(report.ok, "{label} must pass audit: {}", report.summary());
         assert!(
@@ -889,6 +918,24 @@ fn az01_and_po03_shipped_configs_and_mutating_op_audit() {
             "{label} had uncovered mutating ops: {}",
             report.summary()
         );
+        // CRYPTO-26: Shipped templates must enforce TLS 1.2+ DenyCBC and Encryption Required
+        // on both `/admin` and `/admin/conf`, with zero WEAK_TLS_OPTIONS findings.
+        assert_eq!(cfg.cupsd.tls_options.min_version, TlsVersion::V1_2);
+        assert!(cfg.cupsd.tls_options.deny_cbc);
+        assert!(!report.findings.iter().any(|f| f.code == "WEAK_TLS_OPTIONS"));
+        for admin_path in ["/admin", "/admin/conf"] {
+            let loc = cfg
+                .cupsd
+                .locations
+                .iter()
+                .find(|l| l.path == admin_path)
+                .unwrap_or_else(|| panic!("{label} missing <Location {admin_path}>"));
+            assert_eq!(
+                loc.encryption,
+                Encryption::Required,
+                "{label} <Location {admin_path}> must set Encryption Required"
+            );
+        }
 
         let pol = cfg
             .cupsd
@@ -1593,4 +1640,714 @@ fn sched02_sched08_auth05_and_audit_hardening() {
     let (override_zero, d_zero) = parse_cupsd_conf(b"MaxClientsPerHost 0\n".as_slice(), "x");
     assert!(!d_zero.has_errors());
     assert_eq!(override_zero.max_clients_per_host, 0);
+}
+
+#[test]
+fn crypto10_ipv6_mask_never_matches_ipv4_unless_mapped_prefix_or_zero() {
+    let v4_pub: IpAddr = "203.0.113.5".parse().unwrap();
+    let v4_lo: IpAddr = "127.0.0.1".parse().unwrap();
+    let v4_mapped_pub: IpAddr = "::ffff:203.0.113.5".parse().unwrap();
+    let v6_in_64: IpAddr = "::1234".parse().unwrap();
+
+    for rule in [
+        "::/1",
+        "::/48",
+        "::/64",
+        "::/80",
+        "::/95",
+        "::/96",
+        "2001:db8::/32",
+    ] {
+        let mask = HostMask::parse_one(rule).unwrap();
+        assert!(
+            !mask.matches(&v4_pub),
+            "{rule} must not match IPv4 {v4_pub}"
+        );
+        assert!(!mask.matches(&v4_lo), "{rule} must not match IPv4 {v4_lo}");
+        assert!(
+            !mask.matches(&v4_mapped_pub),
+            "{rule} must not match IPv4-mapped {v4_mapped_pub}"
+        );
+    }
+    let m64 = HostMask::parse_one("::/64").unwrap();
+    assert!(m64.matches(&v6_in_64));
+
+    let mapped_96 = HostMask::parse_one("::ffff:0:0/96").unwrap();
+    assert!(mapped_96.matches(&v4_pub));
+    assert!(mapped_96.matches(&v4_mapped_pub));
+    assert!(!mapped_96.matches(&v6_in_64));
+
+    let mapped_104 = HostMask::parse_one("::ffff:10.0.0.0/104").unwrap();
+    assert!(mapped_104.matches(&"10.1.2.3".parse().unwrap()));
+    assert!(mapped_104.matches(&"::ffff:10.1.2.3".parse().unwrap()));
+    assert!(!mapped_104.matches(&v4_pub));
+
+    let v6_zero = HostMask::parse_one("::/0").unwrap();
+    assert!(v6_zero.matches(&v4_pub));
+    assert!(v6_zero.matches(&v6_in_64));
+}
+
+#[test]
+fn crypto11_invalid_security_directives_emit_error_severity() {
+    for conf in [
+        "DefaultAuthType Basci\n",
+        "DefaultEncryption Requird\n",
+        "FilterNice 99\n",
+        "<Location /admin>\nAuthType Basci\n</Location>\n",
+        "<Location /admin>\nAuthClass BogusClass\n</Location>\n",
+        "<Location /admin>\nRequire users @SYSTEM\n</Location>\n",
+        "<Location /admin>\nSatisfy Maybe\n</Location>\n",
+    ] {
+        // Under FatalErrors::NONE, every single one MUST emit Severity::Error (CFG-01 fail-closed).
+        let mut cfg = CupsdConfig::defaults();
+        cfg.fatal_errors = FatalErrors::NONE;
+        let mut diags = Diagnostics::default();
+        assert!(read_cupsd_conf_no_dns(
+            conf.as_bytes(),
+            "cupsd.conf",
+            &mut cfg,
+            &mut diags
+        ));
+        assert!(
+            diags.has_errors(),
+            "expected Severity::Error for {conf:?}, got: {:?}",
+            diags.entries
+        );
+
+        // Under default FatalErrors::CONFIG, parsing must abort returning false.
+        let mut cfg_f = CupsdConfig::defaults();
+        let mut diags_f = Diagnostics::default();
+        assert!(
+            !read_cupsd_conf_no_dns(conf.as_bytes(), "cupsd.conf", &mut cfg_f, &mut diags_f),
+            "expected fatal abort for {conf:?}"
+        );
+        assert!(diags_f.has_errors());
+    }
+}
+
+#[test]
+fn crypto12_expanded_prohibited_env_and_name_validation_and_empty_setenv_fatal() {
+    for var in [
+        "DYLD_INSERT_LIBRARIES",
+        "DYLD_LIBRARY_PATH",
+        "DYLD_FRAMEWORK_PATH",
+        "DYLD_FORCE_FLAT_NAMESPACE",
+        "dyld_custom_var",
+        "BASH_FUNC_foo%%",
+        "bash_func_bar%%",
+        "GLIBC_TUNABLES",
+        "MALLOC_TRACE",
+        "GETCONF_DIR",
+        "HOSTALIASES",
+        "LOCPATH",
+        "NLSPATH",
+        "RES_OPTIONS",
+        "RESOLV_HOST_CONF",
+        "PYTHONSTARTUP",
+        "PYTHONHOME",
+        "PYTHONUSERBASE",
+        "PERL5OPT",
+        "PERLLIB",
+        "RUBYOPT",
+        "SHELLOPTS",
+        "PS4",
+        "CDPATH",
+        "ZDOTDIR",
+        "OPENSSL_CONF",
+        "OPENSSL_ENGINES",
+        "OPENSSL_MODULES",
+        "GS_OPTIONS",
+        "GS_LIB",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "CUPS_CA_BUNDLE",
+        "CUPS_IPP_ALLOW_CLEARTEXT_AUTH",
+        "YINDLE_MTLS_CA",
+        "YINDLE_MTLS_REQUIRE",
+        "YINDLE_MTLS_EXTRA",
+        "PRESSWORK_MTLS_CA",
+        "PRESSWORK_MTLS_REQUIRE",
+    ] {
+        assert!(is_prohibited_env(var), "{var} must be prohibited");
+    }
+
+    // Invalid env names (`=`, `\0`, leading digit, punctuation) rejected in PassEnv and SetEnv.
+    for bad_line in [
+        "PassEnv PATH=foo\n",
+        "PassEnv 1BAD\n",
+        "PassEnv FOO\0BAR\n",
+        "PassEnv BAD-NAME\n",
+        "SetEnv PATH=foo bar\n",
+        "SetEnv 1BAD val\n",
+        "SetEnv FOO\0BAR val\n",
+        "SetEnv SAFE_OK bad\0val\n",
+        "SetEnv NO_VAL\n",
+        "PassEnv\n",
+        "SetEnv\n",
+    ] {
+        let mut cfg = CupsFilesConfig::defaults();
+        let mut fatal = FatalErrors::CONFIG;
+        let mut diags = Diagnostics::default();
+        assert!(
+            !read_cups_files_conf(
+                bad_line.as_bytes(),
+                "cups-files.conf",
+                &mut cfg,
+                "/etc/cups",
+                &mut fatal,
+                &mut diags,
+                &|_| None,
+                &|_| None,
+            ),
+            "expected fatal error for {bad_line:?}"
+        );
+        assert!(diags.has_errors());
+        assert_eq!(cfg.pass_env, Vec::<String>::new());
+        assert_eq!(cfg.set_env, Vec::<(String, String)>::new());
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn crypto26_crypto27_crypto04_crypto06_audit_and_tls_bounds_and_listener_conflicts() {
+    // CRYPTO-26: Default TlsOptions min_version is V1_2 (no false-positive WEAK_TLS_OPTIONS).
+    assert_eq!(TlsOptions::default().min_version, TlsVersion::V1_2);
+
+    // CRYPTO-26: Plaintext `/admin/conf` and `@SYSTEM` location on non-loopback are High findings.
+    let conf_admin_conf = br"
+Listen 0.0.0.0:631
+SSLOptions MinTLS1.2 DenyCBC
+<Location /admin>
+  AuthType Default
+  Require user @SYSTEM
+  Encryption Required
+  Order allow,deny
+</Location>
+<Location /admin/conf>
+  AuthType Default
+  Require user @SYSTEM
+  Order allow,deny
+</Location>
+<Location /ops>
+  AuthType Default
+  Require user @SYSTEM
+  Order allow,deny
+</Location>
+";
+    let (cfg_ac, d_ac) = parse_cupsd_conf_no_dns(conf_admin_conf.as_slice(), "cupsd.conf");
+    assert!(!d_ac.has_errors());
+    let rep_ac = audit_config(&Config {
+        cupsd: cfg_ac,
+        files: CupsFilesConfig::defaults(),
+    });
+    let admin_pt: Vec<_> = rep_ac
+        .findings
+        .iter()
+        .filter(|f| f.code == "ADMIN_PLAINTEXT_REMOTE")
+        .collect();
+    assert_eq!(
+        admin_pt.len(),
+        2,
+        "expected findings for /admin/conf and /ops: {admin_pt:?}"
+    );
+    assert!(admin_pt.iter().all(|f| f.severity == AuditSeverity::High));
+    assert!(admin_pt.iter().any(|f| f.message.contains("/admin/conf")));
+    assert!(admin_pt.iter().any(|f| f.message.contains("/ops")));
+
+    // CRYPTO-27: Invalid SSLOptions bounds fail parse under FatalErrors::CONFIG and audit at High.
+    for bad_tls in [
+        "SSLOptions MaxTLS1.1\n",
+        "SSLOptions MinTLS1.0 MaxTLS1.1\n",
+        "SSLOptions MinTLS1.3 MaxTLS1.2\n",
+        "SSLOptions MinTLS1.3\nSSLOptions MaxTLS1.2\n",
+    ] {
+        let mut cfg = CupsdConfig::defaults();
+        let mut diags = Diagnostics::default();
+        assert!(
+            !read_cupsd_conf_no_dns(bad_tls.as_bytes(), "cupsd.conf", &mut cfg, &mut diags),
+            "expected fatal error for {bad_tls:?}"
+        );
+        assert!(diags.has_errors());
+
+        let mut cfg_nf = CupsdConfig::defaults();
+        cfg_nf.fatal_errors = FatalErrors::NONE;
+        let mut d_nf = Diagnostics::default();
+        assert!(read_cupsd_conf_no_dns(
+            bad_tls.as_bytes(),
+            "cupsd.conf",
+            &mut cfg_nf,
+            &mut d_nf
+        ));
+        assert!(d_nf.has_errors());
+        let rep = audit_config(&Config {
+            cupsd: cfg_nf,
+            files: CupsFilesConfig::defaults(),
+        });
+        assert!(
+            rep.findings
+                .iter()
+                .any(|f| f.code == "INVALID_TLS_OPTIONS" && f.severity == AuditSeverity::High),
+            "expected High INVALID_TLS_OPTIONS for {bad_tls:?}, got: {:?}",
+            rep.findings
+        );
+    }
+
+    // CRYPTO-04: Satisfy Any without Require emits Warning in both Location and Policy.
+    let conf_sat = br"
+<Location /host-only>
+  Order allow,deny
+  Allow from 127.0.0.1
+  Satisfy Any
+</Location>
+<Policy p>
+  <Limit Print-Job>
+    Order allow,deny
+    Allow from 127.0.0.1
+    Satisfy Any
+  </Limit>
+</Policy>
+";
+    let (cfg_sat, d_sat) = parse_cupsd_conf_no_dns(conf_sat.as_slice(), "cupsd.conf");
+    assert!(!d_sat.has_errors());
+    let rep_sat = audit_config(&Config {
+        cupsd: cfg_sat,
+        files: CupsFilesConfig::defaults(),
+    });
+    assert!(rep_sat.findings.iter().any(|f| {
+        f.code == "LOCATION_SATISFY_ANY_NO_REQUIRE" && f.severity == AuditSeverity::Warning
+    }));
+    assert!(rep_sat.findings.iter().any(|f| {
+        f.code == "POLICY_SATISFY_ANY_NO_REQUIRE" && f.severity == AuditSeverity::Warning
+    }));
+
+    // CRYPTO-06: Wildcard-vs-specific SSL listener conflicts detected in both directions.
+    for conflict in [
+        "Port 631\nSSLListen 127.0.0.1:631\n",
+        "Listen 0.0.0.0:631\nSSLListen 127.0.0.1:631\n",
+        "Listen [::]:631\nSSLListen 127.0.0.1:631\n",
+        "SSLListen 127.0.0.1:631\nPort 631\n",
+        "SSLListen 127.0.0.1:631\nListen 0.0.0.0:631\n",
+        "SSLPort 631\nListen 127.0.0.1:631\n",
+    ] {
+        let mut cfg = CupsdConfig::defaults();
+        let mut diags = Diagnostics::default();
+        assert!(
+            !read_cupsd_conf_no_dns(conflict.as_bytes(), "cupsd.conf", &mut cfg, &mut diags),
+            "expected conflict failure for {conflict:?}"
+        );
+        assert!(diags.has_errors());
+
+        let mut cfg_nf = CupsdConfig::defaults();
+        cfg_nf.fatal_errors = FatalErrors::NONE;
+        let mut d_nf = Diagnostics::default();
+        assert!(read_cupsd_conf_no_dns(
+            conflict.as_bytes(),
+            "cupsd.conf",
+            &mut cfg_nf,
+            &mut d_nf
+        ));
+        assert!(d_nf.has_errors());
+        assert!(
+            cfg_nf.listeners.iter().all(|l| l.ssl),
+            "non-fatal conflict must fail closed to ssl=true for {conflict:?}: {:?}",
+            cfg_nf.listeners
+        );
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn bug06_bug07_bug09_user_group_unclosed_policy_limit_and_missing_values() {
+    // BUG-06: Invalid numeric / u32::MAX rejected; digit-prefixed usernames resolve via NSS.
+    for bad in [
+        "User 1000foo\n",
+        "User 4294967295\n",
+        "User 999999999999\n",
+        "Group 100bad\n",
+        "Group 4294967295\n",
+        "LogFileGroup 200bad\n",
+        "LogFileGroup 4294967295\n",
+    ] {
+        let mut cfg = CupsFilesConfig::defaults();
+        cfg.log_file_group = Some(42);
+        let mut fatal = FatalErrors::CONFIG;
+        let mut diags = Diagnostics::default();
+        assert!(
+            !read_cups_files_conf(
+                bad.as_bytes(),
+                "cups-files.conf",
+                &mut cfg,
+                "/etc/cups",
+                &mut fatal,
+                &mut diags,
+                &|_| None,
+                &|_| None,
+            ),
+            "expected failure for {bad:?}"
+        );
+        assert!(diags.has_errors());
+        assert_ne!(cfg.user, u32::MAX);
+        assert_eq!(cfg.log_file_group, Some(42));
+    }
+
+    let mut cfg_dig = CupsFilesConfig::defaults();
+    let mut fat_dig = FatalErrors::CONFIG;
+    let mut d_dig = Diagnostics::default();
+    assert!(read_cups_files_conf(
+        b"User 3dprint\nGroup 3dgrp\nLogFileGroup 3dlog\n".as_slice(),
+        "cups-files.conf",
+        &mut cfg_dig,
+        "/etc/cups",
+        &mut fat_dig,
+        &mut d_dig,
+        &|g| match g {
+            "3dgrp" => Some(501),
+            "3dlog" => Some(502),
+            _ => None,
+        },
+        &|u| if u == "3dprint" { Some(1001) } else { None },
+    ));
+    assert!(!d_dig.has_errors());
+    assert_eq!(cfg_dig.user, 1001);
+    assert_eq!(cfg_dig.group, 501);
+    assert_eq!(cfg_dig.log_file_group, Some(502));
+
+    // BUG-07: Unclosed `<Limit>` before `</Policy>` emits Severity::Error and fails under CONFIG.
+    let unclosed_pol = br"
+<Policy default>
+  <Limit CUPS-Add-Modify-Printer>
+    Require user @SYSTEM
+</Policy>
+";
+    let mut cfg_p = CupsdConfig::defaults();
+    let mut d_p = Diagnostics::default();
+    assert!(!read_cupsd_conf_no_dns(
+        unclosed_pol.as_slice(),
+        "cupsd.conf",
+        &mut cfg_p,
+        &mut d_p
+    ));
+    assert!(d_p.has_errors());
+
+    // BUG-09: `FatalErrors unknown` aborts on unknown directive in `cups-files.conf`;
+    // missing required directive values abort under `FatalErrors::CONFIG`.
+    let mut cfg_u = CupsFilesConfig::defaults();
+    let mut fat_u = FatalErrors::CONFIG;
+    let mut d_u = Diagnostics::default();
+    assert!(!read_cups_files_conf(
+        b"FatalErrors unknown\nBogusDirective 1\n".as_slice(),
+        "cups-files.conf",
+        &mut cfg_u,
+        "/etc/cups",
+        &mut fat_u,
+        &mut d_u,
+        &|_| None,
+        &|_| None,
+    ));
+    assert!(d_u.has_errors());
+
+    for missing_files in [
+        "FileDevice\n",
+        "Group\n",
+        "LogFileGroup\n",
+        "OAuthGroup\n",
+        "PeerCred\n",
+        "PrintcapFormat\n",
+        "Sandboxing\n",
+        "SystemGroup\n",
+        "User\n",
+    ] {
+        let mut c = CupsFilesConfig::defaults();
+        let mut f = FatalErrors::CONFIG;
+        let mut d = Diagnostics::default();
+        assert!(
+            !read_cups_files_conf(
+                missing_files.as_bytes(),
+                "cups-files.conf",
+                &mut c,
+                "/etc/cups",
+                &mut f,
+                &mut d,
+                &|_| None,
+                &|_| None,
+            ),
+            "expected fatal missing value for {missing_files:?}"
+        );
+        assert!(d.has_errors());
+    }
+
+    for missing_cupsd in [
+        "<Location /admin\n  Require user @SYSTEM\n</Location>\n",
+        "<Policy default\n</Policy>\n",
+        "Listen\n",
+        "Port\n",
+        "DefaultAuthType\n",
+        "FilterNice\n",
+        "LogLevel\n",
+        "ServerAlias\n",
+        "FaxRetryInterval\n",
+        "FaxRetryLimit\n",
+    ] {
+        let mut c = CupsdConfig::defaults();
+        let mut d = Diagnostics::default();
+        assert!(
+            !read_cupsd_conf_no_dns(missing_cupsd.as_bytes(), "cupsd.conf", &mut c, &mut d),
+            "expected fatal missing value for {missing_cupsd:?}"
+        );
+        assert!(d.has_errors());
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn bug51_bug52_bug53_bug54_bug55_bug56_bug62_bug90_bug115_regressions() {
+    // BUG-51: AuthType None clears names, rejects AuthType None + Require, and audit catches both.
+    let (cfg_cleared, d_cl) = parse_cupsd_conf_no_dns(
+        b"<Location /admin>\nRequire user @SYSTEM\nAuthType None\n</Location>\n".as_slice(),
+        "cupsd.conf",
+    );
+    assert!(!d_cl.has_errors());
+    assert_eq!(cfg_cleared.locations[0].auth_type, AuthType::None);
+    assert_eq!(cfg_cleared.locations[0].auth_level, AuthLevel::Anon);
+    assert_eq!(cfg_cleared.locations[0].names, Vec::<String>::new());
+
+    let mut cfg_conflict = CupsdConfig::defaults();
+    let mut d_conflict = Diagnostics::default();
+    assert!(!read_cupsd_conf_no_dns(
+        b"<Location /admin>\nAuthType None\nRequire user @SYSTEM\n</Location>\n".as_slice(),
+        "cupsd.conf",
+        &mut cfg_conflict,
+        &mut d_conflict
+    ));
+    assert!(d_conflict.has_errors());
+
+    // Programmatic AuthType::None + AuthLevel::User is caught by audit_config as MISSING_ADMIN_LOCATION_AUTH.
+    let mut prog_cfg = Config {
+        cupsd: CupsdConfig::defaults(),
+        files: CupsFilesConfig::defaults(),
+    };
+    let mut broken_admin = Location::new("/admin");
+    broken_admin.auth_type = AuthType::None;
+    broken_admin.auth_level = AuthLevel::User;
+    broken_admin.names.push("@SYSTEM".into());
+    prog_cfg.cupsd.locations.push(broken_admin);
+    // Also programmatic <Limit All> with AuthLevel::Anon + stale names still yields High for uncovered ops.
+    let mut stale_pol = default_policy();
+    stale_pol
+        .ops
+        .retain(|o| o.op != u32::from(ipp_codec::ops::op::SET_PRINTER_ATTRIBUTES));
+    if let Some(any_op) = stale_pol
+        .ops
+        .iter_mut()
+        .find(|o| o.op == ipp_codec::ops::op::ANY_OPERATION)
+    {
+        any_op.loc.auth_level = AuthLevel::Anon;
+        any_op.loc.names.push("@STALE".into());
+    }
+    prog_cfg.cupsd.policies = vec![stale_pol];
+    let rep_51 = audit_config(&prog_cfg);
+    assert!(rep_51
+        .findings
+        .iter()
+        .any(|f| f.code == "MISSING_ADMIN_LOCATION_AUTH"));
+    assert!(rep_51
+        .findings
+        .iter()
+        .any(|f| f.code == "POLICY_UNCOVERED_MUTATING_OPS" && f.severity == AuditSeverity::High));
+
+    // BUG-52: Order strictness, digit-prefixed hostnames, wildcard & bracket/sign checks.
+    for bad_order in ["Order allow\n", "Order deny\n", "Order allow,deny extra\n"] {
+        let conf = format!("<Location />\n{bad_order}</Location>\n");
+        let mut c = CupsdConfig::defaults();
+        let mut d = Diagnostics::default();
+        assert!(!read_cupsd_conf_no_dns(
+            conf.as_bytes(),
+            "f",
+            &mut c,
+            &mut d
+        ));
+        assert!(d.has_errors());
+    }
+    assert_eq!(
+        HostMask::parse_one("3dprinter.corp.local").unwrap(),
+        HostMask::Name("3dprinter.corp.local".to_string())
+    );
+    for bad_mask in [
+        "10.*.1.1",
+        "10.*.*",
+        "10",
+        "10.1",
+        "10.*/8",
+        "[::1",
+        "::1]",
+        "[[::1]]",
+        "10.0.0.0/+24",
+        "[::1]/+64",
+        "10.0.0.0/0x+ff",
+        "10.0.0.0/255.+255.0.0",
+    ] {
+        assert!(
+            HostMask::parse_one(bad_mask).is_err(),
+            "{bad_mask:?} must be rejected"
+        );
+    }
+
+    // BUG-53: Valueless <Limit> doesn't corrupt parent under FatalErrors::NONE; <LimitExcept ALL>
+    // doesn't emit dead limit==0 entry; nested/unclosed <Limit> errors.
+    let conf_53 = br"
+<Location /admin>
+  Require user @SYSTEM
+  <Limit>
+    AuthType None
+  </Limit>
+  <LimitExcept ALL>
+    Order deny,allow
+  </LimitExcept>
+</Location>
+";
+    let mut cfg_53 = CupsdConfig::defaults();
+    cfg_53.fatal_errors = FatalErrors::NONE;
+    let mut d_53 = Diagnostics::default();
+    assert!(read_cupsd_conf_no_dns(
+        conf_53.as_slice(),
+        "cupsd.conf",
+        &mut cfg_53,
+        &mut d_53
+    ));
+    assert!(d_53.has_errors());
+    assert_eq!(cfg_53.locations.len(), 1);
+    assert_eq!(cfg_53.locations[0].auth_level, AuthLevel::User);
+    assert_eq!(cfg_53.locations[0].names, vec!["@SYSTEM"]);
+    assert!(cfg_53.locations.iter().all(|l| l.limit != 0));
+
+    for bad_limit in [
+        "<Location /a>\n<Limit POST>\n<Limit GET>\n</Limit>\n</Limit>\n</Location>\n",
+        "<Location /a>\n<Limit POST>\nRequire user @SYSTEM\n</Location>\n",
+    ] {
+        let mut c = CupsdConfig::defaults();
+        let mut d = Diagnostics::default();
+        assert!(!read_cupsd_conf_no_dns(
+            bad_limit.as_bytes(),
+            "f",
+            &mut c,
+            &mut d
+        ));
+        assert!(d.has_errors());
+    }
+
+    // BUG-54: split_host_port rejects bad/overflowing ports & trailing garbage; overlong Unix socket is fatal error.
+    for bad_listen in [
+        "Port 99999\n",
+        "SSLPort 99999\n",
+        "Listen [::1]:bad\n",
+        "Listen [::1]garbage\n",
+        "Listen [::1]:99999\n",
+        "Listen 127.0.0.1:+631\n",
+        "Listen /aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n",
+    ] {
+        let mut c = CupsdConfig::defaults();
+        let mut d = Diagnostics::default();
+        assert!(
+            !read_cupsd_conf_no_dns(bad_listen.as_bytes(), "f", &mut c, &mut d),
+            "expected fatal error for {bad_listen:?}"
+        );
+        assert!(d.has_errors());
+        assert_eq!(c.listeners, Vec::<Listener>::new());
+    }
+
+    // BUG-55: Full unit suffix validation, checked u64 precision for Size, pure radix digits, FaxRetry*.
+    for bad_var in [
+        "Timeout 5months\n",
+        "Timeout 10ms\n",
+        "MaxRequestSize 5km\n",
+        "MaxRequestSize 9223372036854775808\n",
+        "MaxClients 0x+10\n",
+        "MaxClients 0+7\n",
+        "FaxRetryInterval -10\n",
+        "FaxRetryInterval abc\n",
+        "FaxRetryLimit -1\n",
+    ] {
+        let mut c = CupsdConfig::defaults();
+        let mut d = Diagnostics::default();
+        assert!(
+            !read_cupsd_conf_no_dns(bad_var.as_bytes(), "f", &mut c, &mut d),
+            "expected fatal error for {bad_var:?}"
+        );
+        assert!(d.has_errors());
+    }
+    let (c_prec, d_prec) = parse_cupsd_conf_no_dns(
+        b"MaxRequestSize 9007199254740993\nMaxLogSize 9223372036854775807\nFaxRetryInterval 5m\nFaxRetryLimit 7\n"
+            .as_slice(),
+        "cupsd.conf",
+    );
+    assert!(!d_prec.has_errors());
+    assert_eq!(c_prec.max_request_size, 9_007_199_254_740_993);
+    assert_eq!(c_prec.max_log_size, i64::MAX as u64);
+    assert_eq!(c_prec.job_retry_interval, 300);
+    assert_eq!(c_prec.job_retry_limit, 7);
+
+    // BUG-56: audit_readers validates DefaultPolicy, canonicalize resolves `..`, ServerAlias *. flagged.
+    let (_cfg_56, rep_56) = audit_readers_no_dns(
+        b"DefaultPolicy nonexistent\nServerAlias *.\n".as_slice(),
+        "cupsd.conf",
+        None::<(&[u8], &str)>,
+        "/etc/cups",
+    );
+    assert!(!rep_56.ok);
+    assert!(rep_56.has_errors());
+    assert!(rep_56
+        .diagnostics
+        .iter()
+        .any(|d| d.severity == Severity::Error && d.message.contains("Default policy")));
+    assert!(rep_56
+        .findings
+        .iter()
+        .any(|f| f.code == "WILDCARD_SERVER_ALIAS" && f.severity == AuditSeverity::High));
+
+    let mut dup_dotdot_cfg = CupsdConfig::defaults();
+    let mut dup_dotdot_d = Diagnostics::default();
+    assert!(!read_cupsd_conf_no_dns(
+        b"<Location /admin>\nOrder allow,deny\n</Location>\n<Location /x/../admin>\nOrder deny,allow\n</Location>\n"
+            .as_slice(),
+        "cupsd.conf",
+        &mut dup_dotdot_cfg,
+        &mut dup_dotdot_d
+    ));
+    assert!(dup_dotdot_d
+        .entries
+        .iter()
+        .any(|d| d.severity == Severity::Error && d.message.contains("Duplicate <Location")));
+
+    // BUG-62: No-DNS entry points never hang on unresolvable hostnames while still parsing localhost/IPs.
+    let (c_nodns, d_nodns) = parse_cupsd_conf_no_dns(
+        b"Listen localhost:631\nListen 127.0.0.1:632\nListen foo.bar.invalid:631\n".as_slice(),
+        "fuzz",
+    );
+    assert!(d_nodns.has_errors());
+    assert!(c_nodns.listeners.len() >= 2);
+
+    // BUG-90: Lexer trims raw lines BEFORE unescaping `\n`/`\r`.
+    let lexed: Vec<ConfLine> = conf_lines(b"Info \\nhello\\n  # comment\nNote \\r\\n\n".as_slice())
+        .map(|r| r.unwrap())
+        .collect();
+    assert_eq!(lexed.len(), 2);
+    assert_eq!(lexed[0].name, "Info");
+    assert_eq!(lexed[0].value.as_deref(), Some("\nhello\n"));
+    assert_eq!(lexed[1].name, "Note");
+    assert_eq!(lexed[1].value.as_deref(), Some("\r\n"));
+
+    // BUG-115: Explicit path flags distinguish explicit defaults from unset defaults.
+    let def_files = CupsFilesConfig::defaults();
+    assert!(!def_files.server_root_explicit);
+    assert!(!def_files.state_dir_explicit);
+    assert!(!def_files.cache_dir_explicit);
+    let (exp_files, _, d_exp) = parse_cups_files_conf(
+        b"ServerRoot /etc/cups\nStateDir /run/cups\nCacheDir /var/cache/cups\n".as_slice(),
+        "cups-files.conf",
+        "/etc/cups",
+    );
+    assert!(!d_exp.has_errors());
+    assert!(exp_files.server_root_explicit);
+    assert!(exp_files.state_dir_explicit);
+    assert!(exp_files.cache_dir_explicit);
 }
