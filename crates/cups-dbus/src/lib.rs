@@ -2146,4 +2146,187 @@ mod tests {
         drop(notifier);
         let _ = std::fs::remove_file(&sock);
     }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn coverage_wire_sasl_inbound_reconnect_and_disconnected_emit() {
+        use std::os::unix::net::UnixStream;
+
+        struct ScriptedReader {
+            step: usize,
+            fail_hard: bool,
+        }
+        impl Read for ScriptedReader {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.step += 1;
+                if self.fail_hard {
+                    return Err(io::Error::new(io::ErrorKind::BrokenPipe, "broken"));
+                }
+                if self.step == 1 {
+                    Err(io::Error::new(io::ErrorKind::Interrupted, "eintr"))
+                } else {
+                    let msg = b"OK 1234\r\n";
+                    buf[..msg.len()].copy_from_slice(msg);
+                    Ok(msg.len())
+                }
+            }
+        }
+
+        // 1. Percent-escaped unix socket path in parse_bus_address (valid and invalid %ZZ).
+        assert_eq!(
+            parse_bus_address("unix:path=/run/dbus/my%20bus%2F1"),
+            Some(PathBuf::from("/run/dbus/my bus/1"))
+        );
+        assert_eq!(
+            parse_bus_address("unix:path=/run/dbus/bad%ZZpath"),
+            Some(PathBuf::from("/run/dbus/bad%ZZpath"))
+        );
+
+        // 2. decode_header_fields trailing alignment padding (fr.pos >= fields_len break).
+        // Build a minimal LE signal whose header fields array ends with trailing padding bytes
+        // included in fields_len.
+        let mut hdr = Vec::new();
+        hdr.extend_from_slice(&[b'l', wire::MessageType::Signal as u8, 0, 1]);
+        hdr.extend_from_slice(&0u32.to_le_bytes()); // body_len
+        hdr.extend_from_slice(&1u32.to_le_bytes()); // serial
+                                                    // FIELD_SIGNATURE (code 8, sig "g\0", empty val "\0") + 2 trailing pad bytes = 8 bytes
+        let fields: [u8; 8] = [8, 1, b'g', 0, 0, 0, 0, 0];
+        hdr.extend_from_slice(&(u32::try_from(fields.len()).unwrap()).to_le_bytes());
+        hdr.extend_from_slice(&fields);
+        let decoded_pad = wire::decode_message(&hdr).expect("trailing field padding");
+        assert_eq!(decoded_pad.signature.as_deref(), Some(""));
+
+        // 3. read_sasl_line: EOF, EINTR retry, and non-EINTR I/O error.
+        let mut eof_r = BufReader::new(io::Cursor::new(Vec::<u8>::new()));
+        assert_eq!(
+            read_sasl_line(&mut eof_r).unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+
+        let mut eintr_r = BufReader::new(ScriptedReader {
+            step: 0,
+            fail_hard: false,
+        });
+        assert_eq!(read_sasl_line(&mut eintr_r).unwrap(), "OK 1234\r\n");
+        let mut err_r = BufReader::new(ScriptedReader {
+            step: 0,
+            fail_hard: true,
+        });
+        assert_eq!(
+            read_sasl_line(&mut err_r).unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+
+        // 4. process_inbound_frames: big-endian frame, partial frame, invalid endian, oversized cap.
+        let (a, _b) = UnixStream::pair().unwrap();
+        let mut bus = BusConn {
+            stream: a,
+            unique_name: ":1.1".into(),
+            next_serial: 2,
+            inbound_buf: Vec::new(),
+        };
+
+        // Big-endian complete empty signal frame (no Ping reply needed).
+        let mut be_msg = vec![b'B', wire::MessageType::Signal as u8, 0, 1];
+        be_msg.extend_from_slice(&0u32.to_be_bytes()); // body_len
+        be_msg.extend_from_slice(&7u32.to_be_bytes()); // serial
+        be_msg.extend_from_slice(&0u32.to_be_bytes()); // fields_len
+        bus.inbound_buf.extend_from_slice(&be_msg);
+        process_inbound_frames(&mut bus).expect("big-endian frame");
+        assert_eq!(bus.inbound_buf, Vec::<u8>::new());
+
+        // Partial frame (16-byte header claiming body_len=100, but 0 body bytes buffered) -> breaks cleanly.
+        let mut partial = vec![b'l', wire::MessageType::Signal as u8, 0, 1];
+        partial.extend_from_slice(&100u32.to_le_bytes());
+        partial.extend_from_slice(&8u32.to_le_bytes());
+        partial.extend_from_slice(&0u32.to_le_bytes());
+        bus.inbound_buf = partial;
+        process_inbound_frames(&mut bus).expect("partial frame waits");
+        assert_eq!(bus.inbound_buf.len(), 16);
+
+        // Oversized body_len > 1 MiB rejected.
+        let mut oversized = vec![b'l', wire::MessageType::Signal as u8, 0, 1];
+        oversized.extend_from_slice(&(2u32 * 1024 * 1024).to_le_bytes());
+        oversized.extend_from_slice(&9u32.to_le_bytes());
+        oversized.extend_from_slice(&0u32.to_le_bytes());
+        bus.inbound_buf = oversized;
+        assert_eq!(
+            process_inbound_frames(&mut bus).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        // Invalid endian byte rejected.
+        bus.inbound_buf = vec![b'X'; 16];
+        assert_eq!(
+            process_inbound_frames(&mut bus).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        // 5. drain_inbound buffer limit exceeded (> MAX_INBOUND_BUF_BYTES).
+        let (c_read, mut c_write) = UnixStream::pair().unwrap();
+        let mut bus_big = BusConn {
+            stream: c_read,
+            unique_name: ":1.2".into(),
+            next_serial: 2,
+            inbound_buf: vec![0u8; MAX_INBOUND_BUF_BYTES],
+        };
+        c_write.write_all(b"1234").unwrap();
+        assert_eq!(
+            drain_inbound(&mut bus_big).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        // 6. Notifier::emit when worker receiver disconnected returns Ok(false).
+        let (tx_dead, rx_dead) = mpsc::sync_channel(1);
+        drop(rx_dead);
+        let dead_notifier = Notifier {
+            tx: Mutex::new(Some(tx_dead)),
+            state: Arc::new(SharedState::new(true, Some(":1.9".into()))),
+            worker: Mutex::new(None),
+        };
+        assert!(!dead_notifier
+            .emit_server(ServerEventKind::Audit, "dead")
+            .unwrap());
+
+        // 7. Worker reconnect failure backoff when socket disappears after disconnect,
+        //    plus state.closing short-circuit in try_reconnect.
+        let sock = unique_sock("cov-reconnect-fail");
+        let _ = std::fs::remove_file(&sock);
+        let listener = UnixListener::bind(&sock).unwrap();
+        let sock_srv = sock.clone();
+        let srv = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut nul = [0u8; 1];
+            conn.read_exact(&mut nul).unwrap();
+            let mut r = BufReader::new(conn.try_clone().unwrap());
+            let mut line = String::new();
+            r.read_line(&mut line).unwrap();
+            conn.write_all(b"OK 7777\r\n").unwrap();
+            conn.flush().unwrap();
+            line.clear();
+            r.read_line(&mut line).unwrap();
+            let hello = wire::read_message(&mut r).unwrap();
+            let reply = wire::marshal_method_return_string(hello.serial, 1, ":1.77");
+            conn.write_all(&reply).unwrap();
+            conn.flush().unwrap();
+            // Drop connection AND unlink socket so reconnect attempts fail!
+            drop(r);
+            drop(conn);
+            drop(listener);
+            let _ = std::fs::remove_file(&sock_srv);
+        });
+        let n = Notifier::connect_path_with_options(&sock, 8, Duration::from_millis(10)).unwrap();
+        srv.join().unwrap();
+        // Wait briefly for worker to observe EOF and fail reconnect once.
+        std::thread::sleep(Duration::from_millis(90));
+        assert!(!n.is_connected());
+        // Emitting while disconnected exercises the disconnected drop branch and failed reconnect.
+        let _ = n.emit_server(ServerEventKind::Audit, "offline");
+        std::thread::sleep(Duration::from_millis(40));
+        assert!(n.dropped_count() >= 1);
+        // Set closing=true briefly before drop so timeout-triggered try_reconnect hits closing check.
+        n.state.closing.store(true, Ordering::Release);
+        std::thread::sleep(Duration::from_millis(60));
+        drop(n);
+    }
 }

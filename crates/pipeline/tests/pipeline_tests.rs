@@ -12,20 +12,21 @@ use cups_config::{Config, CupsFilesConfig, CupsdConfig, Sandboxing};
 use mime_db::Conv;
 use pipeline::{
     apply_current_process_sandbox, apply_sandbox_with_ops, backend_for_uri, build_cups_exec_args,
-    build_landlock_rules, current_euid_egid, format_job_options,
+    build_landlock_rules, current_euid_egid, exec_verified_executable, format_job_options,
     has_custom_cups_exec_profile_overrides, is_allowed_backend_device_path, is_clean_abs_rule_path,
     is_network_backend_scheme, is_prohibited_pipeline_env, is_valid_env_name, kill_pid,
     kill_process_group, open_trusted_executable, parse_kv_pairs, parse_page_event,
     parse_ppd_filters, parse_proc_status_ids, parse_state_changes, parse_status_line,
     render_cups_exec_profile, resolve_backend_device_paths, resolve_trusted_executable,
     resolve_trusted_executable_with_upg, sandbox_profile_name, sandbox_profile_name_for_stage,
-    sanitize_env_value, sanitize_extra_env, try_backend_for_uri, validate_program_name,
-    validate_stage_privilege_drop, validate_uri_scheme, verify_directory_chain,
-    verify_executable_metadata, verify_executable_metadata_with_upg, BackChannel, BackendExit,
-    FilterExit, JobDocument, JobSpec, KillSignal, LandlockContext, LogSeverity, OsSandboxOps,
-    OsSignalSender, PageEvent, PipelineExit, PpdFilter, SandboxConfig, SandboxOps, SecurityPolicy,
-    SideChannel, SideChannelCommand, SideChannelMessage, SideChannelStatus, SignalSender,
-    SpawnOptions, StatBuf, StateChange, StatusEvent, CUPS_BC_FD, CUPS_SC_FD,
+    sanitize_env_value, sanitize_extra_env, spawn_stderr_reader_bounded, try_backend_for_uri,
+    validate_program_name, validate_stage_privilege_drop, validate_uri_scheme,
+    verify_directory_chain, verify_executable_metadata, verify_executable_metadata_with_upg,
+    verify_executable_path, verify_executable_path_with_upg, BackChannel, BackendExit, FilterExit,
+    JobDocument, JobSpec, KillSignal, LandlockContext, LogSeverity, OsSandboxOps, OsSignalSender,
+    PageEvent, PipelineExit, PpdFilter, SandboxConfig, SandboxOps, SecurityPolicy, SideChannel,
+    SideChannelCommand, SideChannelMessage, SideChannelStatus, SignalSender, SpawnOptions, StatBuf,
+    StateChange, StatusEvent, StatusMessage, CUPS_BC_FD, CUPS_SC_FD,
     DEFAULT_STATUS_CHANNEL_CAPACITY,
 };
 use sys::{LandlockRule, LandlockStatus, NetworkPolicy, Rlimits, SeccompStatus};
@@ -2371,4 +2372,336 @@ fn bug_15_16_17_91_118_bounded_status_deadlock_eintr_kill_and_ppd() {
     assert_eq!(ex1, ex2);
     assert_eq!(fg.group_calls, prev_group);
     assert_eq!(fg.pid_calls.len(), prev_pids);
+    // Calling wait_all after kill_job returns the cached exit cleanly.
+    assert_eq!(p_kill.wait_all().expect("wait after kill"), ex1);
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn coverage_exit_status_sandbox_security_and_pipeline_paths() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::ExitStatus;
+
+    struct ErrReader;
+    impl io::Read for ErrReader {
+        fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+            Err(io::Error::new(io::ErrorKind::BrokenPipe, "broken"))
+        }
+    }
+
+    // 1. exit.rs: stopped ExitStatus -> BackendExit::Failed, plus kill_job on already-exited pipeline.
+    assert_eq!(
+        BackendExit::from_exit_status(ExitStatus::from_raw(0x137f)),
+        BackendExit::Failed
+    );
+
+    let td = TestDir::new("cov-pipeline-paths");
+    install_mock_cups_exec(td.path());
+    let filter_dir = td.path().join("filter");
+    let backend_dir = td.path().join("backend");
+    let spool = td.path().join("spool");
+    fs::write(&spool, b"data").expect("write spool");
+
+    write_script(&filter_dir, "fast_f", "#!/bin/sh\ncat \"$6\"\n");
+    write_script(&backend_dir, "file", "#!/bin/sh\ncat >/dev/null\n");
+    write_script(&filter_dir, "sleep_f", "#!/bin/sh\nexec sleep 30\n");
+    write_script(
+        &backend_dir,
+        "badexec",
+        "#!/nonexistent/yindle-interp-404\n",
+    );
+
+    let spec = base_spec(td.path(), spool.clone(), "file", "file:///dev/null");
+    let fast_chain = vec![Conv {
+        src: "text/plain".into(),
+        dst: "application/vnd.cups-raw".into(),
+        cost: 10,
+        program: "fast_f".into(),
+    }];
+
+    // Let fast filter+backend finish before calling kill_job -> hits !any_alive & already-exited poll_children.
+    let mut done_pipe = spec.spawn(&fast_chain).expect("spawn fast");
+    assert_eq!(done_pipe.dropped_status_count(), 0);
+    std::thread::sleep(Duration::from_millis(80));
+    let done_exit = done_pipe
+        .kill_job(Duration::from_millis(50))
+        .expect("kill already exited");
+    assert!(done_exit.is_ok());
+
+    // 2. status.rs: non-EINTR error in StatBuf::read_all, disconnected bounded reader (debug & high-prio),
+    //    and full bounded channel shedding high-prio STATE and non-debug INFO events.
+    assert!(StatBuf::default().read_all(ErrReader, |_, _| {}).is_err());
+
+    let (tx_disc1, rx_disc1) = mpsc::sync_channel(1);
+    drop(rx_disc1);
+    let dropped1 = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let h1 = spawn_stderr_reader_bounded(
+        io::Cursor::new(b"DEBUG: one\nDEBUG: two\n".to_vec()),
+        "f".into(),
+        false,
+        tx_disc1,
+        std::sync::Arc::clone(&dropped1),
+    );
+    h1.join().unwrap();
+
+    let (tx_disc2, rx_disc2) = mpsc::sync_channel(1);
+    drop(rx_disc2);
+    let dropped2 = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let h2 = spawn_stderr_reader_bounded(
+        io::Cursor::new(b"STATE: +busy\nINFO: next\n".to_vec()),
+        "b".into(),
+        true,
+        tx_disc2,
+        std::sync::Arc::clone(&dropped2),
+    );
+    h2.join().unwrap();
+
+    let (tx_full, _rx_full) = mpsc::sync_channel(1);
+    tx_full
+        .try_send(StatusMessage {
+            stage: "seed".into(),
+            is_backend: false,
+            event: StatusEvent::Log {
+                severity: LogSeverity::Info,
+                message: "full".into(),
+            },
+            raw: "INFO: full".into(),
+        })
+        .unwrap();
+    let dropped3 = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let h3 = spawn_stderr_reader_bounded(
+        io::Cursor::new(b"STATE: +toner-low\nINFO: dropped\n".to_vec()),
+        "b".into(),
+        true,
+        tx_full,
+        std::sync::Arc::clone(&dropped3),
+    );
+    h3.join().unwrap();
+    assert_eq!(dropped3.load(std::sync::atomic::Ordering::Relaxed), 2);
+
+    // 3. sandbox.rs: device path edge cases, from_cups_config uid/gid branches, render_cups_exec_profile errors.
+    assert!(!is_allowed_backend_device_path(Path::new("dev/lp0")));
+    assert!(!is_allowed_backend_device_path(Path::new(
+        "/dev/../dev/lp0"
+    )));
+    assert!(!is_allowed_backend_device_path(Path::new(
+        OsStr::from_bytes(b"/dev/lp\xff")
+    )));
+    assert!(is_allowed_backend_device_path(Path::new("/dev/usblp0")));
+    assert!(is_allowed_backend_device_path(Path::new("/dev/parport/0")));
+    assert_eq!(
+        resolve_backend_device_paths("serial:/dev/ttyS0\n"),
+        Vec::<PathBuf>::new()
+    );
+    assert_eq!(
+        resolve_backend_device_paths("no-colon"),
+        Vec::<PathBuf>::new()
+    );
+    assert_eq!(
+        resolve_backend_device_paths("serial:/dev/ttyACM0"),
+        vec![PathBuf::from("/dev/ttyACM0")]
+    );
+    assert_eq!(
+        resolve_backend_device_paths("serial:/dev/ttyAMA0"),
+        vec![PathBuf::from("/dev/ttyAMA0")]
+    );
+    assert_eq!(
+        resolve_backend_device_paths("usb:/dev/usblp0"),
+        vec![PathBuf::from("/dev/usblp0")]
+    );
+    assert_eq!(
+        resolve_backend_device_paths("parallel:///dev/parport/0"),
+        vec![PathBuf::from("/dev/parport/0")]
+    );
+    assert_eq!(
+        resolve_backend_device_paths("usb:relative"),
+        Vec::<PathBuf>::new()
+    );
+
+    let (cur_u, _) = current_euid_egid();
+    let mut cfg = Config {
+        cupsd: CupsdConfig::defaults(),
+        files: CupsFilesConfig::defaults(),
+    };
+    cfg.files.user = 0;
+    cfg.files.group = 0;
+    assert_eq!(SandboxConfig::from_cups_config(&cfg).gid, None);
+    if cur_u != 0 {
+        cfg.files.user = cur_u;
+        cfg.files.group = 0;
+        assert!(SandboxConfig::from_cups_config(&cfg).gid.is_some());
+    }
+
+    let no_rl_cfg = SandboxConfig {
+        rlimits: None,
+        ..SandboxConfig::default()
+    };
+    let no_rl_prof =
+        render_cups_exec_profile(Sandboxing::Strict, false, false, &no_rl_cfg).unwrap();
+    assert!(!no_rl_prof.contains("rlimit-"));
+
+    let mut bad_ro = SandboxConfig::default();
+    bad_ro.extra_read_paths.push(PathBuf::from("relative/path"));
+    assert!(render_cups_exec_profile(Sandboxing::Strict, false, false, &bad_ro).is_err());
+    let mut bad_ro_utf8 = SandboxConfig::default();
+    bad_ro_utf8
+        .extra_read_paths
+        .push(PathBuf::from(OsStr::from_bytes(b"/opt/\xff")));
+    assert!(render_cups_exec_profile(Sandboxing::Strict, false, false, &bad_ro_utf8).is_err());
+
+    let mut unclean_write_cfg = SandboxConfig::default();
+    unclean_write_cfg
+        .extra_write_paths
+        .push(PathBuf::from("/tmp/../etc"));
+    assert!(
+        render_cups_exec_profile(Sandboxing::Strict, false, false, &unclean_write_cfg).is_err()
+    );
+    let mut non_utf8_write_cfg = SandboxConfig::default();
+    non_utf8_write_cfg
+        .extra_write_paths
+        .push(PathBuf::from(OsStr::from_bytes(b"/var/tmp/\xff")));
+    assert!(
+        render_cups_exec_profile(Sandboxing::Strict, false, false, &non_utf8_write_cfg).is_err()
+    );
+
+    // 4. security.rs: Default, exec_verified_executable error path, verify_executable_path(_with_upg),
+    //    reject_symlinks=false, verify_directory_chain errors, strict UPG ignored on /bin/sh, prefix denylist.
+    let def_pol = SecurityPolicy::default();
+    let canon_fdir = fs::canonicalize(&filter_dir).unwrap();
+    let fast_bin = filter_dir.join("fast_f");
+    assert!(verify_executable_path(&fast_bin, std::slice::from_ref(&canon_fdir), &def_pol).is_ok());
+    assert!(verify_executable_path_with_upg(
+        &fast_bin,
+        std::slice::from_ref(&canon_fdir),
+        &def_pol,
+        None
+    )
+    .is_ok());
+    let mut allow_sym = def_pol.clone();
+    allow_sym.reject_symlinks = false;
+    assert!(
+        verify_executable_path(&fast_bin, std::slice::from_ref(&canon_fdir), &allow_sym).is_ok()
+    );
+
+    let pinned_fast = open_trusted_executable(&filter_dir, "fast_f", &def_pol).unwrap();
+    assert!(exec_verified_executable(&pinned_fast, "bad\0argv0", &[], &HashMap::new()).is_err());
+
+    assert!(verify_directory_chain(&fast_bin, &def_pol, None).is_err());
+    if cur_u != 0 {
+        assert!(verify_directory_chain(&filter_dir, &SecurityPolicy::strict(), None).is_err());
+    }
+    let mut foreign_pol = def_pol.clone();
+    foreign_pol.allowed_uids = vec![999_998];
+    assert!(verify_directory_chain(&filter_dir, &foreign_pol, None).is_err());
+    if Path::new("/bin/sh").is_file() {
+        let roots = vec![PathBuf::from("/bin"), PathBuf::from("/usr/bin")];
+        let _ = verify_executable_path_with_upg(
+            Path::new("/bin/sh"),
+            &roots,
+            &SecurityPolicy::strict(),
+            Some((0, 0)),
+        );
+    }
+    assert!(is_prohibited_pipeline_env("YINDLE_MTLS_CUSTOM"));
+    assert!(is_prohibited_pipeline_env("PRESSWORK_MTLS_CUSTOM"));
+    assert!(is_prohibited_pipeline_env("YINDLE_REQUIRE_CUSTOM"));
+
+    // 5. lib.rs: resolve_active_filters, status_sync_tx, FilterRun drop while live + dropped_status_count,
+    //    Relaxed without cups-exec, bad cups_exec_path, bad shebang backend spawn failure (PartialSpawnGuard),
+    //    unclean extra_read_paths build_stage_command failure, missing backend/filter errors.
+    assert_eq!(
+        spec.resolve_active_filters(&fast_chain, &def_pol)
+            .unwrap()
+            .len(),
+        1
+    );
+    let bad_chain = vec![Conv {
+        src: "text/plain".into(),
+        dst: "application/vnd.cups-raw".into(),
+        cost: 10,
+        program: "missing_filter".into(),
+    }];
+    assert!(spec.resolve_active_filters(&bad_chain, &def_pol).is_err());
+    assert!(spec.spawn(&bad_chain).is_err());
+    assert!(spec
+        .spawn_filters_only(&bad_chain, &SpawnOptions::default(), Stdio::null())
+        .is_err());
+
+    let missing_backend_spec = base_spec(td.path(), spool.clone(), "missing", "missing://host");
+    assert!(missing_backend_spec.spawn(&[]).is_err());
+
+    let (sync_tx, sync_rx) = mpsc::sync_channel(64);
+    let sync_opts = SpawnOptions {
+        status_sync_tx: Some(sync_tx),
+        ..SpawnOptions::default()
+    };
+    let sp = spec
+        .spawn_with_options(&fast_chain, &sync_opts)
+        .expect("spawn with status_sync_tx");
+    assert!(sp.wait_all().unwrap().is_ok());
+    drop(sync_rx);
+
+    // FilterRun: dropped_status_count and dropping a live sleeping FilterRun early.
+    let sleep_chain = vec![Conv {
+        src: "text/plain".into(),
+        dst: "application/vnd.cups-raw".into(),
+        cost: 10,
+        program: "sleep_f".into(),
+    }];
+    {
+        let fr = spec
+            .spawn_filters_only(&sleep_chain, &SpawnOptions::default(), Stdio::null())
+            .expect("spawn live FilterRun");
+        assert_eq!(fr.dropped_status_count(), 0);
+        drop(fr);
+    }
+
+    // Bad shebang backend fails bc.spawn() -> exercises error formatting + PartialSpawnGuard cleanup.
+    let badexec_spec = base_spec(td.path(), spool.clone(), "badexec", "badexec://host");
+    let mut off_opts = SpawnOptions::default();
+    off_opts.sandbox.mode = Sandboxing::Off;
+    assert!(badexec_spec
+        .spawn_with_options(&sleep_chain, &off_opts)
+        .is_err());
+
+    // Unclean extra_read_paths triggers build_stage_command Err on filter and backend stages.
+    let mut bad_prof_opts = SpawnOptions::default();
+    bad_prof_opts
+        .sandbox
+        .extra_read_paths
+        .push(PathBuf::from("rel/bad"));
+    assert!(spec
+        .spawn_with_options(&fast_chain, &bad_prof_opts)
+        .is_err());
+    assert!(spec.spawn_with_options(&[], &bad_prof_opts).is_err());
+
+    // Bad explicit cups_exec_path fails resolve_cups_exec_for_mode.
+    let mut bad_exec_opts = SpawnOptions::default();
+    bad_exec_opts.sandbox.cups_exec_path = Some(td.path().join("daemon/nonexistent-exec"));
+    assert!(spec.spawn_with_options(&[], &bad_exec_opts).is_err());
+
+    // Sandboxing::Relaxed without cups-exec returns Ok(None) and spawns cleanly.
+    let td_no_exec = TestDir::new("cov-relaxed-no-exec");
+    let bdir2 = td_no_exec.path().join("backend");
+    let spool2 = td_no_exec.path().join("spool");
+    fs::write(&spool2, b"ok").unwrap();
+    write_script(&bdir2, "file", "#!/bin/sh\ncat >/dev/null\n");
+    let spec2 = base_spec(td_no_exec.path(), spool2, "file", "file:///dev/null");
+    let mut relaxed_opts = SpawnOptions::default();
+    relaxed_opts.sandbox.mode = Sandboxing::Relaxed;
+    let rp = spec2.spawn_with_options(&[], &relaxed_opts).unwrap();
+    assert!(rp.wait_all().unwrap().is_ok());
+
+    // 6. Exercise OsSandboxOps thread-scoped methods on a dedicated disposable thread
+    //    so PR_SET_NO_NEW_PRIVS / Landlock / seccomp never affect the test runner thread.
+    std::thread::spawn(|| {
+        let mut ops = OsSandboxOps;
+        let _ = ops.set_no_new_privs();
+        let _ = ops.apply_landlock_with_net(&[], NetworkPolicy::AllowAll);
+        let _ = ops.apply_network_seccomp();
+    })
+    .join()
+    .expect("disposable sandbox thread");
 }

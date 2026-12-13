@@ -659,3 +659,31 @@ fn join_server_root(server_root: &str, v: String) -> String {
         format!("{server_root}/{v}")
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_scaled_u64_and_apply_unknown_edges() {
+        assert_eq!(parse_scaled_u64("", 1, 100), Err(ScaleErr::Syntax));
+        assert_eq!(parse_scaled_u64("12a", 1, 100), Err(ScaleErr::Syntax));
+        assert_eq!(parse_scaled_u64(".5", 10, 100), Err(ScaleErr::Syntax));
+        assert_eq!(parse_scaled_u64("1.", 10, 100), Err(ScaleErr::Syntax));
+        assert_eq!(parse_scaled_u64("1.2.3", 10, 100), Err(ScaleErr::Syntax));
+        assert_eq!(parse_scaled_u64("1.5", 1024, 10_000), Ok(1536));
+        assert_eq!(
+            parse_scaled_u64("1.123456789012345", 1_000_000, 10_000_000),
+            Ok(1_123_456)
+        );
+        assert_eq!(
+            parse_scaled_u64("999999999999999.5", 1024, i32::MAX as u64),
+            Err(ScaleErr::Overflow)
+        );
+
+        let mut c = CupsdConfig::defaults();
+        apply_cupsd(&mut c, "unknown_key", Typed::Int(1));
+        let mut f = CupsFilesConfig::defaults();
+        apply_files(&mut f, "/etc/cups", "unknown_key", Typed::Str("x".into()));
+    }
+}

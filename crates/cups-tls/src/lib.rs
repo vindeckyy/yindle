@@ -4559,4 +4559,245 @@ mod tests {
         let _ = std::fs::remove_dir_all(&loose);
         let _ = std::fs::remove_dir_all(&exp_dir);
     }
+
+    #[cfg(unix)]
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn coverage_inspect_renewal_helpers_and_mtls_edge_paths() {
+        use std::os::unix::fs::symlink;
+
+        // 1. inspect() on non-directory file, 0o777 dir, symlinked crt/key, oversized crt/key,
+        //    empty/corrupt crt, mismatched key, bad/symlinked client-ca.pem, valid/bad client-crl.pem.
+        let base = temp_dir("cov-inspect");
+        create_secure_dir(&base);
+
+        let not_a_dir = base.join("plainfile");
+        std::fs::write(&not_a_dir, b"x").unwrap();
+        let rep_file = inspect(&not_a_dir);
+        assert!(!rep_file.dir_exists);
+        assert_ne!(rep_file.errors, Vec::<String>::new());
+
+        // World-writable dir (0o777) + symlinked server.crt + missing server.key.
+        let d1 = base.join("d1");
+        create_secure_dir(&d1);
+        std::fs::set_permissions(&d1, std::fs::Permissions::from_mode(0o777)).unwrap();
+        symlink(&not_a_dir, d1.join("server.crt")).unwrap();
+        let rep_d1 = inspect(&d1);
+        assert!(rep_d1.cert_present && !rep_d1.key_present);
+        assert!(rep_d1.errors.len() >= 3);
+
+        // Missing server.crt + symlinked server.key.
+        let d2 = base.join("d2");
+        create_secure_dir(&d2);
+        symlink(&not_a_dir, d2.join("server.key")).unwrap();
+        let rep_d2 = inspect(&d2);
+        assert!(!rep_d2.cert_present && rep_d2.key_present);
+        assert_ne!(rep_d2.errors, Vec::<String>::new());
+
+        // Oversized server.crt (> 1 MiB) and oversized server.key (> 64 KiB).
+        let d3 = base.join("d3");
+        create_secure_dir(&d3);
+        std::fs::write(
+            d3.join("server.crt"),
+            vec![b'A'; usize::try_from(MAX_CERT_OR_CA_PEM_BYTES + 16).unwrap()],
+        )
+        .unwrap();
+        let big_key = d3.join("server.key");
+        std::fs::write(
+            &big_key,
+            vec![b'K'; usize::try_from(MAX_KEY_PEM_BYTES + 16).unwrap()],
+        )
+        .unwrap();
+        std::fs::set_permissions(&big_key, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let rep_d3 = inspect(&d3);
+        assert!(rep_d3.errors.iter().any(|e| e.contains("exceeds maximum")));
+
+        // Empty server.crt, corrupt PEM server.crt, and mismatched valid cert+key.
+        let d4 = base.join("d4");
+        create_secure_dir(&d4);
+        let (crt1, _key1) = gen_self_signed("one.local");
+        let (_crt2, key2) = gen_self_signed("two.local");
+        std::fs::write(d4.join("server.crt"), b"").unwrap();
+        write_key_file(&d4.join("server.key"), &key2);
+        assert!(inspect(&d4)
+            .errors
+            .iter()
+            .any(|e| e.contains("certificate chain is empty")));
+
+        std::fs::write(
+            d4.join("server.crt"),
+            b"-----BEGIN CERTIFICATE-----\n!!!\n-----END CERTIFICATE-----\n",
+        )
+        .unwrap();
+        assert!(inspect(&d4)
+            .errors
+            .iter()
+            .any(|e| e.contains("invalid cert PEM")));
+
+        std::fs::write(d4.join("server.crt"), &crt1).unwrap();
+        let rep_mis = inspect(&d4);
+        assert!(!rep_mis.identity_valid);
+        assert_ne!(rep_mis.errors, Vec::<String>::new());
+
+        // client-ca.pem: invalid PEM and symlink; client-crl.pem: valid and invalid PEM.
+        std::fs::write(d4.join("client-ca.pem"), b"not-a-ca").unwrap();
+        std::fs::write(d4.join("client-crl.pem"), b"not-a-crl").unwrap();
+        let rep_bad_mtls = inspect(&d4);
+        assert!(matches!(rep_bad_mtls.client_ca, Some(Err(_))));
+        assert!(matches!(rep_bad_mtls.client_crl, Some(Err(_))));
+
+        std::fs::remove_file(d4.join("client-ca.pem")).unwrap();
+        symlink(&not_a_dir, d4.join("client-ca.pem")).unwrap();
+        let mut ca_params = rcgen::CertificateParams::new(vec!["CRL CA".into()]).unwrap();
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let ca_kp = rcgen::KeyPair::generate().unwrap();
+        let ca_cert = ca_params.self_signed(&ca_kp).unwrap();
+        let ca_issuer = rcgen::Issuer::new(ca_params, ca_kp);
+        let crl_pem = rcgen::CertificateRevocationListParams {
+            this_update: rcgen::date_time_ymd(2024, 1, 1),
+            next_update: rcgen::date_time_ymd(2035, 1, 1),
+            crl_number: rcgen::SerialNumber::from(1u64),
+            issuing_distribution_point: None,
+            revoked_certs: vec![],
+            key_identifier_method: rcgen::KeyIdMethod::Sha256,
+        }
+        .signed_by(&ca_issuer)
+        .unwrap()
+        .pem()
+        .unwrap();
+        std::fs::write(d4.join("client-crl.pem"), &crl_pem).unwrap();
+        let rep_crl_ok = inspect(&d4);
+        assert!(matches!(rep_crl_ok.client_ca, Some(Err(_))));
+        assert_eq!(rep_crl_ok.client_crl, Some(Ok(1)));
+
+        // 2. handle_readonly_incomplete with lone server.crt, mutate_in_dir(false),
+        //    cert_looks_admin_provisioned_in_dir, and detect_renewable_self_signed edge cases.
+        let d5 = base.join("d5");
+        create_secure_dir(&d5);
+        std::fs::write(d5.join("server.crt"), &crt1).unwrap();
+        assert!(load_or_create_with_options(&d5, "localhost", false).is_err());
+
+        let df5 = open_dir_nofollow(&d5).unwrap();
+        let crt_meta = std::fs::symlink_metadata(d5.join("server.crt")).unwrap();
+        assert!(handle_partial_cert_in_locked_dir(
+            &df5,
+            &d5,
+            "localhost",
+            &[],
+            false,
+            SystemTime::now(),
+            &crt_meta
+        )
+        .is_err());
+        assert!(detect_renewable_self_signed(&df5, &d5, SystemTime::now()).is_none());
+
+        std::fs::write(d5.join("server.crt"), b"").unwrap();
+        assert!(!cert_looks_admin_provisioned_in_dir(&df5, &d5));
+        std::fs::write(
+            d5.join("server.crt"),
+            b"-----BEGIN CERTIFICATE-----\n!!!\n-----END CERTIFICATE-----\n",
+        )
+        .unwrap();
+        assert!(!cert_looks_admin_provisioned_in_dir(&df5, &d5));
+        std::fs::write(
+            d5.join("server.crt"),
+            b"-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n",
+        )
+        .unwrap();
+        assert!(!cert_looks_admin_provisioned_in_dir(&df5, &d5));
+        std::fs::remove_file(d5.join("server.crt")).unwrap();
+        assert!(!cert_looks_admin_provisioned_in_dir(&df5, &d5));
+        assert!(detect_renewable_self_signed(&df5, &d5, SystemTime::now()).is_none());
+
+        // mutate_in_dir with create_self_signed=false on expired pair returns Err.
+        let (exp_crt, exp_key) =
+            gen_self_signed_with_dates("localhost", (2020, 1, 1), (2021, 1, 1));
+        std::fs::write(d5.join("server.crt"), &exp_crt).unwrap();
+        write_key_file(&d5.join("server.key"), &exp_key);
+        assert!(mutate_in_dir(&df5, &d5, "localhost", &[], false, SystemTime::now()).is_err());
+
+        // 3. Helper edge paths: strip_ipv6_brackets, is_valid_dns_san, empty SAN rejection,
+        //    install_renewed_pair_with_ops failing on crt rename, verify_dir_path_matches_fd,
+        //    select_protocol_versions max < V1_2, ClientCrl::Pem, trim_ascii_end, to_io.
+        assert_eq!(strip_ipv6_brackets("[::1]"), "::1");
+        assert!(!is_valid_dns_san(""));
+        assert!(!is_valid_dns_san("*.example.com"));
+        let d6 = base.join("d6");
+        create_secure_dir(&d6);
+        assert_eq!(
+            load_or_create(&d6, "*.wildcard.invalid")
+                .err()
+                .unwrap()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+
+        std::fs::write(d6.join("server.crt"), &crt1).unwrap();
+        let err_ren = install_renewed_pair_with_ops(
+            &d6.join("nonexistent.tmp"),
+            &d6.join("key.tmp"),
+            &d6.join("server.crt"),
+            &d6.join("server.key"),
+            &d6.join("server.crt.bak"),
+            |_, _| Ok(()),
+        )
+        .unwrap_err();
+        assert_eq!(err_ren.kind(), io::ErrorKind::NotFound);
+        assert!(!d6.join("server.crt.bak").exists());
+
+        let d_swap = base.join("swap");
+        create_secure_dir(&d_swap);
+        let swap_fd = open_dir_nofollow(&d_swap).unwrap();
+        std::fs::remove_dir(&d_swap).unwrap();
+        assert_eq!(
+            verify_dir_path_matches_fd(&swap_fd, &d_swap)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::NotFound
+        );
+        create_secure_dir(&d_swap);
+        assert_eq!(
+            verify_dir_path_matches_fd(&swap_fd, &d_swap)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+
+        assert!(select_protocol_versions(TlsVersion::V1_0, TlsVersion::V1_1).is_err());
+        assert_eq!(trim_ascii_end(b"abc  \t"), b"abc");
+        assert!(to_io("err").to_string().contains("err"));
+
+        // ClientCrl::Pem with OptionalCaPem, plus invalid CA errors on Optional/RequiredCaFile & OptionalCaPem.
+        let srv_id = ServerIdentity::from_pem(crt1.as_bytes(), key2.as_bytes()).ok();
+        let _ = srv_id;
+        let ok_id = load_or_create(&base.join("srv_mtls"), "localhost").unwrap();
+        let opt_pem_cfg = TlsConfig {
+            client_auth: ClientAuth::OptionalCaPem(ca_cert.pem().into_bytes()),
+            ..Default::default()
+        }
+        .with_client_crl_pem(crl_pem.as_bytes());
+        assert!(ok_id.build_server_config(&opt_pem_cfg).is_ok());
+
+        let bad_ca_file = base.join("bad-ca.pem");
+        std::fs::write(&bad_ca_file, b"not-pem").unwrap();
+        for bad_auth in [
+            ClientAuth::OptionalCaFile(bad_ca_file.clone()),
+            ClientAuth::RequiredCaFile(bad_ca_file),
+            ClientAuth::OptionalCaPem(b"not-pem".to_vec()),
+        ] {
+            let bad_cfg = TlsConfig {
+                client_auth: bad_auth,
+                ..Default::default()
+            };
+            assert!(ok_id.build_server_config(&bad_cfg).is_err());
+        }
+
+        // Ignored PEM entry detection (BEGIN header without matching END before next BEGIN).
+        let extra_ca_hdr = format!("-----BEGIN CERTIFICATE-----\n{}", ca_cert.pem());
+        assert!(parse_client_ca_roots_at(extra_ca_hdr.as_bytes(), SystemTime::now()).is_err());
+        let extra_crl_hdr = format!("-----BEGIN X509 CRL-----\n{crl_pem}");
+        assert!(parse_client_crls(extra_crl_hdr.as_bytes()).is_err());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

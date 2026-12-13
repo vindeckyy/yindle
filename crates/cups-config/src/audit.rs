@@ -1200,6 +1200,7 @@ WebInterface Yes
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn audit_detects_all_security_findings_and_directive_classifications() {
         let cupsd = br"
 Port 631
@@ -1289,6 +1290,65 @@ BogusFilesDirective 1
         assert!(codes2.contains(&"ROOT_WORKER_USER"));
         assert!(codes2.contains(&"MISSING_ADMIN_LOCATION_AUTH"));
         assert!(codes2.contains(&"REMOTE_WEB_INTERFACE"));
+
+        // Also cover remaining audit_config findings in unit crate:
+        // LOCATION_SATISFY_ANY_NO_REQUIRE, POLICY_SATISFY_ANY_NO_REQUIRE + break,
+        // custom @SYSTEM remote plaintext, INVALID_TLS_OPTIONS, POLICY_UNCOVERED_MUTATING_OPS
+        // with anon_fallback, WORLD_ACCESSIBLE_FILE_PERM, INERT_HOSTNAME_ACL, and has_warnings diag branch.
+        let mut loc_no_req = Location::new("/open");
+        loc_no_req.satisfy = Satisfy::Any;
+        let mut loc_sys = Location::new("/printers/ops");
+        loc_sys.auth_type = AuthType::Default;
+        loc_sys.auth_level = AuthLevel::User;
+        loc_sys.names.push("@SYSTEM".into());
+        loc_sys.encryption = Encryption::IfRequested;
+        loc_sys
+            .deny
+            .push(HostMask::parse_one("evil.example.com").unwrap());
+        cfg.cupsd.locations = vec![loc_no_req, loc_sys];
+        cfg.cupsd.tls_options.min_version = TlsVersion::V1_3;
+        cfg.cupsd.tls_options.max_version = TlsVersion::V1_1;
+        cfg.files.config_file_perm = 0o644;
+        if let Some(pol) = cfg.cupsd.policies.first_mut() {
+            let mut anon_any = Location::new("default");
+            anon_any.satisfy = Satisfy::Any;
+            pol.ops.push(crate::config::PolicyOp {
+                op: u32::from(ipp_codec::ops::op::VALIDATE_JOB),
+                loc: anon_any.clone(),
+            });
+            pol.ops.push(crate::config::PolicyOp {
+                op: ipp_codec::ops::op::ANY_OPERATION,
+                loc: anon_any,
+            });
+        }
+        let rep3 = audit_config(&cfg);
+        let codes3: Vec<&str> = rep3.findings.iter().map(|f| f.code).collect();
+        for expected in [
+            "LOCATION_SATISFY_ANY_NO_REQUIRE",
+            "POLICY_SATISFY_ANY_NO_REQUIRE",
+            "ADMIN_PLAINTEXT_REMOTE",
+            "INVALID_TLS_OPTIONS",
+            "POLICY_UNCOVERED_MUTATING_OPS",
+            "WORLD_ACCESSIBLE_FILE_PERM",
+            "INERT_HOSTNAME_ACL",
+        ] {
+            assert!(
+                codes3.contains(&expected),
+                "expected finding {expected}, got {codes3:?}"
+            );
+        }
+        let warn_only = ConfigAuditReport {
+            directives: Vec::new(),
+            findings: Vec::new(),
+            diagnostics: vec![Diagnostic {
+                severity: Severity::Warn,
+                file: "f".into(),
+                line: 1,
+                message: "warn".into(),
+            }],
+            ok: true,
+        };
+        assert!(warn_only.has_warnings());
     }
 
     #[test]

@@ -1972,5 +1972,197 @@ mod tests {
         assert!(parse_control_filename("d00001").is_none());
         assert_eq!(parse_control_filename("c00001"), Some(1));
         assert_eq!(parse_control_filename("c100000"), Some(100_000));
+        assert!(parse_data_filename("d-001").is_none());
+        assert!(parse_data_filename("d00001-").is_none());
+        assert!(parse_data_filename("dabc-001").is_none());
+        assert!(parse_data_filename("d00001-abc").is_none());
+        assert!(parse_data_filename("d00000-001").is_none());
+        assert_eq!(parse_data_filename("d00042-001"), Some(42));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn coverage_attrs_loading_cache_wrap_and_value_edge_cases() {
+        let dir = temp_dir("cov-edge");
+        let cache_dir = temp_dir("cov-edge-cache");
+        let cache_path = cache_dir.join("job.cache");
+
+        // 1. ensure_attrs_loaded: already loaded, merging in-memory overrides, NotFound, and non-NotFound error.
+        let mut j = Job::new(1, "p1", "alice");
+        j.attrs.push(Attribute::new(
+            "custom-disk",
+            tags::TEXT,
+            vec![Value::Text(Text::from("from-disk"))],
+        ));
+        j.attrs.push(Attribute::new(
+            "shared-attr",
+            tags::TEXT,
+            vec![Value::Text(Text::from("disk-ver"))],
+        ));
+        j.save(&dir).unwrap();
+        // Already loaded -> early Ok(())
+        j.ensure_attrs_loaded(&dir).unwrap();
+
+        // Simulate cache-hydrated job with in-memory attr overriding shared-attr.
+        j.attrs_loaded = false;
+        j.attrs = vec![Attribute::new(
+            "shared-attr",
+            tags::TEXT,
+            vec![Value::Text(Text::from("mem-ver"))],
+        )];
+        // Save while attrs_loaded == false merges disk attrs and preserves in-memory overrides.
+        j.save(&dir).unwrap();
+        let after_save = Job::load(&Job::control_path(&dir, 1)).unwrap();
+        assert!(after_save.attrs.iter().any(|a| a.name == "custom-disk"));
+        assert_eq!(
+            after_save
+                .attrs
+                .iter()
+                .find(|a| a.name == "shared-attr")
+                .and_then(|a| a.values.first()),
+            Some(&Value::Text(Text::from("mem-ver")))
+        );
+
+        // Now test Jobs::ensure_attrs_loaded (hit and miss) + merge in ensure_attrs_loaded.
+        let mut table = Jobs::default();
+        let mut hydrated = Job::new(1, "p1", "alice");
+        hydrated.attrs_loaded = false;
+        hydrated.attrs = vec![Attribute::new(
+            "shared-attr",
+            tags::TEXT,
+            vec![Value::Text(Text::from("mem-ver-2"))],
+        )];
+        table.by_id.insert(1, hydrated);
+        table.ensure_attrs_loaded(&dir, 1).unwrap();
+        table.ensure_attrs_loaded(&dir, 9999).unwrap(); // missing id is Ok(())
+        let merged = table.get(1).unwrap();
+        assert!(merged.attrs_loaded);
+        assert!(merged.attrs.iter().any(|a| a.name == "custom-disk"));
+
+        // NotFound control file sets attrs_loaded = true cleanly.
+        let mut missing_c = Job::new(2, "p1", "bob");
+        missing_c.attrs_loaded = false;
+        missing_c.ensure_attrs_loaded(&dir).unwrap();
+        assert!(missing_c.attrs_loaded);
+
+        // Corrupt control file returns non-NotFound error from ensure_attrs_loaded.
+        fs::write(Job::control_path(&dir, 3), b"corrupt-ipp").unwrap();
+        let mut corrupt_c = Job::new(3, "p1", "bob");
+        corrupt_c.attrs_loaded = false;
+        assert!(corrupt_c.ensure_attrs_loaded(&dir).is_err());
+
+        // Removing a non-existent job id is a no-op.
+        table.remove(&dir, 9999).unwrap();
+
+        // 2. Job::load fallback to filename id when job-id attr absent, error when neither present,
+        //    non-integer job-priority, malformed job-options, integer document-size, bad doc-num.
+        let mut msg = IppMessage::new(ipp_codec::ops::op::PRINT_JOB);
+        let g = msg.group_mut(tags::JOB);
+        g.attributes.push(Attribute::new(
+            "job-priority",
+            tags::TEXT,
+            vec![Value::Text(Text::from("not-an-int"))],
+        ));
+        g.attributes.push(Attribute::new(
+            "job-options",
+            tags::TEXT,
+            vec![
+                Value::Text(Text::from("no_equals_entry")),
+                Value::Text(Text::from("k=v")),
+            ],
+        ));
+        g.attributes.push(Attribute::new(
+            "job-document-files",
+            tags::MIMETYPE,
+            vec![Value::MimeMediaType(Text::from("text/plain"))],
+        ));
+        g.attributes.push(Attribute::new(
+            "job-document-numbers",
+            tags::TEXT,
+            vec![Value::Text(Text::from("bad-num"))],
+        ));
+        g.attributes.push(Attribute::new(
+            "job-document-sizes",
+            tags::INTEGER,
+            vec![Value::Integer(4096)],
+        ));
+        let encoded = ipp_codec::encode(&msg).unwrap();
+        let by_name = Job::control_path(&dir, 15);
+        fs::write(&by_name, &encoded).unwrap();
+        let loaded_by_name = Job::load(&by_name).unwrap();
+        assert_eq!(loaded_by_name.id, 15);
+        assert_eq!(loaded_by_name.priority, 50); // defaulted because Text is not Integer/Enum
+        assert_eq!(
+            loaded_by_name.options.get("k").map(String::as_str),
+            Some("v")
+        );
+        assert_eq!(loaded_by_name.files.len(), 1);
+        assert_eq!(loaded_by_name.files[0].num, 1);
+        assert_eq!(loaded_by_name.files[0].size, 4096);
+
+        // Neither job-id attr nor c<id> filename -> InvalidData error.
+        let non_c_path = dir.join("arbitrary.ctrl");
+        fs::write(&non_c_path, &encoded).unwrap();
+        assert!(Job::load(&non_c_path).is_err());
+
+        // 3. value_to_string across UriScheme, Charset, NaturalLanguage, and non-string Value.
+        assert_eq!(
+            value_to_string(&Value::UriScheme(Text::from("ipp"))),
+            Some("ipp".to_string())
+        );
+        assert_eq!(
+            value_to_string(&Value::Charset(Text::from("utf-8"))),
+            Some("utf-8".to_string())
+        );
+        assert_eq!(
+            value_to_string(&Value::NaturalLanguage(Text::from("en-us"))),
+            Some("en-us".to_string())
+        );
+        assert_eq!(value_to_string(&Value::Boolean(true)), None);
+
+        // 4. decode_cache with unknown directive, i32::MAX without NextJobId, and i32::MAX with occupied NextJobId.
+        let cache_max_no_next = "<Job 2147483647>\nState 3\nUnknownFutureKey foo\n</Job>\n";
+        let decoded_max = Jobs::decode_cache(
+            io::Cursor::new(cache_max_no_next.as_bytes()),
+            CrashRecoveryPolicy::Requeue,
+        )
+        .unwrap();
+        assert_eq!(decoded_max.next_id(), 1);
+
+        let cache_max_occupied =
+            "NextJobId 1\n<Job 1>\nState 3\n</Job>\n<Job 2147483647>\nState 3\n</Job>\n";
+        let decoded_max2 = Jobs::decode_cache(
+            io::Cursor::new(cache_max_occupied.as_bytes()),
+            CrashRecoveryPolicy::Requeue,
+        )
+        .unwrap();
+        assert_eq!(decoded_max2.next_id(), 1);
+
+        // 5. load_with_cache recovering a Processing job whose c<id> control file is missing on disk.
+        let cache_only_root = temp_dir("cov-cache-only");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let mut cache_jobs = Jobs::default();
+        let mut proc_job = Job::new(55, "p1", "alice");
+        proc_job.state = JobState::Processing;
+        cache_jobs.by_id.insert(55, proc_job);
+        cache_jobs.save_cache(&cache_path).unwrap();
+        let recovered =
+            Jobs::load_with_cache(&cache_only_root, &cache_path, CrashRecoveryPolicy::Requeue);
+        assert_eq!(recovered.get(55).unwrap().state, JobState::Pending);
+        assert!(Job::control_path(&cache_only_root, 55).exists());
+
+        // 6. Non-UTF-8 filename in spool dir skipped cleanly by load_all (Unix).
+        #[cfg(unix)]
+        {
+            use std::ffi::OsStr;
+            use std::os::unix::ffi::OsStrExt;
+            let bad_name = OsStr::from_bytes(b"c\xff\xfe");
+            let _ = fs::write(cache_only_root.join(bad_name), b"x");
+            let _ = Jobs::load_all(&cache_only_root);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&cache_dir);
+        let _ = fs::remove_dir_all(&cache_only_root);
     }
 }

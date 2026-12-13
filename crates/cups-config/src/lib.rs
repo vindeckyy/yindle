@@ -673,4 +673,32 @@ mod tests {
         ));
         assert!(d.has_errors());
     }
+
+    #[test]
+    fn unit_wrappers_keychain_and_no_dns_coverage() {
+        let def = CupsFilesConfig::defaults();
+        assert_eq!(
+            def.effective_server_keychain(Path::new("/etc/cups")),
+            Path::new("/etc/cups/ssl")
+        );
+        assert!(no_dns_resolver("localhost").is_ok());
+        assert!(no_dns_resolver("remote.invalid").is_err());
+
+        let (cfg, diags) = parse_cupsd_conf_no_dns(b"Listen localhost:631\n".as_slice(), "f");
+        assert!(!diags.has_errors());
+        assert_ne!(cfg.listeners, Vec::<Listener>::new());
+
+        let (cfg2, diags2) = parse_cupsd_conf(b"LogLevel warn\n".as_slice(), "f");
+        assert!(!diags2.has_errors());
+        assert_eq!(cfg2.log_level, LogLevel::Warn);
+
+        let (_acfg, arep) = audit_readers_no_dns(
+            b"LogLevel warn\n".as_slice(),
+            "cupsd.conf",
+            None::<(&[u8], &str)>,
+            "/etc/cups",
+        );
+        assert!(arep.ok);
+        let _ = HostMask::parse_list("from 127.0.0.1 all").collect::<Vec<_>>();
+    }
 }

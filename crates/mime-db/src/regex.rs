@@ -693,4 +693,52 @@ mod tests {
         // Escaped braces match literally.
         assert!(regex_match("^a\\{4\\}$", "a{4}"));
     }
+
+    #[test]
+    fn coverage_bounds_posix_skip_and_state_limits() {
+        // apply_bound special arms: {0,1}, {1,1}, {0,}, {1,}, and count_ast_nodes on Star/Plus/Quest.
+        assert!(regex_match("^a{0,1}$", ""));
+        assert!(regex_match("^a{0,1}$", "a"));
+        assert!(!regex_match("^a{0,1}$", "aa"));
+        assert!(regex_match("^a{1,1}$", "a"));
+        assert!(!regex_match("^a{1,1}$", ""));
+        assert!(regex_match("^a{0,}$", ""));
+        assert!(regex_match("^a{0,}$", "aaa"));
+        assert!(regex_match("^a{1,}$", "a"));
+        assert!(!regex_match("^a{1,}$", ""));
+        assert!(regex_match("^(a*){2}$", "aaa"));
+        assert!(regex_match("^(a+){2}$", "aa"));
+        assert!(regex_match("^(a?){2}$", "a"));
+
+        // Malformed bound delimiter and bare leading quantifiers / braces.
+        assert!(!regex_match("a{2x}", "aa"));
+        assert!(!regex_match("{2}", "{2}"));
+        assert!(regex_match("*ok", "ok"));
+        assert!(regex_match("+ok", "ok"));
+        assert!(regex_match("?ok", "ok"));
+
+        // Non-POSIX bracket sequences starting with `[:` fall back cleanly to literal class chars.
+        assert!(regex_match("^[[:123]]$", "1]"));
+        assert!(regex_match("^[[:foo]$", "f"));
+        assert!(regex_match("^[[:ascii:][:cntrl:][:graph:]]+$", "A\x01!"));
+
+        // Exceed MAX_AST_NODES in parse_atom (> 4096).
+        let huge_nodes = "a".repeat(MAX_AST_NODES + 5);
+        assert!(!regex_match(&huge_nodes, "a"));
+
+        // Exact MAX_STATES boundary after compile (3 prefix insts + 2045 chars == 2048).
+        let exact_limit = "a".repeat(MAX_STATES - 3);
+        assert!(!regex_match(&exact_limit, &exact_limit));
+
+        // Compile state-limit failures inside Alt final branch, Star, Plus, and Quest.
+        let over = "a".repeat(MAX_STATES);
+        assert!(!regex_match(&format!("x|{over}"), "x"));
+        assert!(!regex_match(&format!("({over})*"), "a"));
+        assert!(!regex_match(&format!("({over})+"), "a"));
+        assert!(!regex_match(&format!("({over})?"), "a"));
+
+        // Direct run_nfa early exit when active state set becomes empty.
+        let anchored = vec![Inst::Char('a'), Inst::Match];
+        assert!(!run_nfa(&anchored, "bb"));
+    }
 }

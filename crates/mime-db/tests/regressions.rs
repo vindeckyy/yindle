@@ -716,3 +716,61 @@ a/mid2  a/end  1          f_cheaper2
     assert_eq!(best[0].program, "f_cheaper1");
     assert_eq!(best[1].program, "f_cheaper2");
 }
+
+#[test]
+fn coverage_parser_commas_neg_hex_long_lines_dijkstra_and_load_err() {
+    // 1. load_dirs propagates non-NotFound errors (e.g., regular file instead of directory).
+    let root = temp_dir("not-a-dir");
+    let file_path = root.join("regular_file");
+    fs::write(&file_path, b"x").unwrap();
+    assert!(MimeDb::load_dirs(&[file_path]).is_err());
+    let _ = fs::remove_dir_all(&root);
+
+    // 2. Comma joiners, unknown rule func, missing slash, empty num, negative hex & bad negative hex,
+    //    malformed operand followed by comma, and priority followed by comma.
+    let rules = "\
+notamimetype foo
+/missing_super foo
+missing_type/ foo
+test/commas string(0,\"AA\"), string(0,\"BB\")
+test/bad_comma char(0,-1), string(0,\"CC\")
+test/prio_comma priority(120), string(0,\"DD\")
+test/unknown_fn bogus(0,1)
+test/empty_num char(,1)
+test/neg_hex string(-0x03,\"XYZ\")
+test/bad_neg_hex string(-0xZZ,\"NO\")
+";
+    let mut db = MimeDb::default();
+    db.load_types_reader(Cursor::new(rules)).unwrap();
+    assert_eq!(db.detect("x", b"BB").unwrap().name(), "test/commas");
+    assert_eq!(db.detect("x", b"CC").unwrap().name(), "test/bad_comma");
+    assert_eq!(db.detect("x", b"DD").unwrap().name(), "test/prio_comma");
+    assert_eq!(db.get("test/prio_comma").unwrap().priority, 120);
+    assert_eq!(db.detect("x", b"preXYZ").unwrap().name(), "test/neg_hex");
+    assert!(db.detect("x", b"NO").is_none());
+
+    // 3. Continuation exceeding MAX_LOGICAL_LINE (64 KiB) with multi-byte UTF-8 exercises
+    //    truncate_utf8 and capped continuation buffer without panic.
+    let chunk = "é".repeat(20_000); // 40,000 bytes
+    let long_cont = format!("test/long string(0,\"LONG\") {chunk}\\\n{chunk}\\\n{chunk}\n");
+    let mut long_db = MimeDb::default();
+    long_db
+        .load_types_reader(Cursor::new(long_cont.as_bytes()))
+        .unwrap();
+    assert_eq!(long_db.detect("x", b"LONG").unwrap().name(), "test/long");
+
+    // 4. Dijkstra stale heap entry popped before goal (`(cost, wpen) > (*d, *dw)` continue branch).
+    let convs = "\
+a/start a/mid   50  expensive_direct
+a/start a/short 5   cheap1
+a/short a/mid   10  cheap2
+a/mid   a/end   100 finish
+";
+    let mut cdb = MimeDb::default();
+    cdb.load_convs_reader(Cursor::new(convs)).unwrap();
+    let chain = cdb.filter_chain("a/start", "a/end", 0).unwrap();
+    assert_eq!(chain.len(), 3);
+    assert_eq!(chain[0].program, "cheap1");
+    assert_eq!(chain[1].program, "cheap2");
+    assert_eq!(chain[2].program, "finish");
+}
