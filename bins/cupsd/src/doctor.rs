@@ -1281,4 +1281,131 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn doctor_covers_symlink_dir_mime_err_exec_errors_and_mtls_ca_crl() {
+        let base = tmp_dir("extra_branches");
+
+        // 1. Symlinked directory -> Fail.
+        let real_dir = base.join("real_dir");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        let sym_dir = base.join("sym_dir");
+        std::os::unix::fs::symlink(&real_dir, &sym_dir).unwrap();
+        let dir_chk = check_directory("dir.sym", &sym_dir, true, false);
+        assert_eq!(dir_chk.status, CheckStatus::Fail);
+        assert!(dir_chk.message.contains("symlink"), "{}", dir_chk.message);
+
+        // 2. MIME load error (mime.types is a directory -> EISDIR even as root) -> Fail.
+        let mime_data = base.join("mime_err");
+        std::fs::create_dir_all(mime_data.join("mime").join("mime.types")).unwrap();
+        let mime_chk = check_mime_db(&mime_data, &base);
+        assert_eq!(mime_chk.status, CheckStatus::Fail);
+        assert!(mime_chk.message.contains("Failed to load MIME DB"));
+
+        // 3. check_binaries: symlink backend, world-writable cups-exec, and ENOTDIR on daemon/cups-exec.
+        let bin = base.join("bin");
+        for d in ["backend", "filter", "cgi-bin", "daemon"] {
+            std::fs::create_dir_all(bin.join(d)).unwrap();
+        }
+        let target = base.join("target_exec");
+        std::fs::write(&target, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::os::unix::fs::symlink(&target, bin.join("backend").join("symbe")).unwrap();
+        let ce = bin.join("daemon").join("cups-exec");
+        std::fs::write(&ce, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&ce, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let bin_fail = check_binaries(&bin);
+        assert_eq!(bin_fail.status, CheckStatus::Fail);
+        assert!(bin_fail.message.contains("symlink backend"));
+        assert!(bin_fail.message.contains("cups-exec"));
+
+        // Replace `daemon` directory with a regular file so `daemon/cups-exec` yields ENOTDIR.
+        std::fs::remove_dir_all(bin.join("daemon")).unwrap();
+        std::fs::write(bin.join("daemon"), b"not-a-dir").unwrap();
+        std::fs::remove_file(bin.join("backend").join("symbe")).unwrap();
+        let enotdir_fail = check_binaries(&bin);
+        assert_eq!(enotdir_fail.status, CheckStatus::Fail);
+        assert!(enotdir_fail.message.contains("cups-exec"));
+
+        // 4. mTLS client-ca.pem + client-crl.pem validation paths in check_tls_at.
+        let ssl = base.join("ssl");
+        std::fs::create_dir_all(&ssl).unwrap();
+        std::fs::set_permissions(&ssl, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let _ = cups_tls::load_or_create(&ssl, "localhost").unwrap();
+
+        let now = SystemTime::now();
+        let now_secs = now.duration_since(UNIX_EPOCH).unwrap().as_secs();
+        let epoch = rcgen::date_time_ymd(1970, 1, 1);
+
+        let mut ca_params = rcgen::CertificateParams::new(vec!["yindle-ca".into()]).unwrap();
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        ca_params.key_usages = vec![
+            rcgen::KeyUsagePurpose::KeyCertSign,
+            rcgen::KeyUsagePurpose::CrlSign,
+        ];
+        ca_params.not_before = epoch + Duration::from_secs(now_secs.saturating_sub(86_400));
+        ca_params.not_after = epoch + Duration::from_secs(now_secs + 60 * 86_400);
+        let ca_kp = rcgen::KeyPair::generate().unwrap();
+        let ca_cert = ca_params.self_signed(&ca_kp).unwrap();
+        std::fs::write(ssl.join("client-ca.pem"), ca_cert.pem()).unwrap();
+
+        let crl_params = rcgen::CertificateRevocationListParams {
+            this_update: epoch + Duration::from_secs(now_secs.saturating_sub(3600)),
+            next_update: epoch + Duration::from_secs(now_secs + 30 * 86_400),
+            crl_number: rcgen::SerialNumber::from(1u64),
+            issuing_distribution_point: None,
+            revoked_certs: vec![],
+            key_identifier_method: rcgen::KeyIdMethod::Sha256,
+        };
+        let issuer = rcgen::Issuer::new(ca_params, ca_kp);
+        let crl = crl_params.signed_by(&issuer).unwrap();
+        std::fs::write(ssl.join("client-crl.pem"), crl.pem().unwrap()).unwrap();
+
+        let mut cfg = Config {
+            cupsd: cups_config::CupsdConfig::defaults(),
+            files: cups_config::CupsFilesConfig::defaults(),
+        };
+        cfg.files.server_keychain = Some(ssl.to_string_lossy().into_owned());
+
+        // Valid CA + valid CRL -> Pass.
+        let pass_mtls = check_tls_at(&cfg, &base, now);
+        assert_eq!(pass_mtls.status, CheckStatus::Pass, "{pass_mtls:?}");
+
+        // Evaluated after CA expiry (but before server cert expiry) -> Fail on invalid mTLS CA.
+        let after_ca_expiry = now + Duration::from_secs(90 * 86_400);
+        let exp_ca = check_tls_at(&cfg, &base, after_ca_expiry);
+        assert_eq!(exp_ca.status, CheckStatus::Fail, "{exp_ca:?}");
+        assert!(exp_ca.message.contains("invalid mTLS CA"), "{exp_ca:?}");
+
+        // Corrupt client-ca.pem -> Fail via insp.client_ca error.
+        std::fs::write(ssl.join("client-ca.pem"), b"not-a-valid-ca").unwrap();
+        let bad_ca = check_tls_at(&cfg, &base, now);
+        assert_eq!(bad_ca.status, CheckStatus::Fail, "{bad_ca:?}");
+        assert!(bad_ca.message.contains("client-ca.pem"), "{bad_ca:?}");
+
+        // 5. config_needs_tls branches (default_encryption, location, policy).
+        let mut tls_cfg = Config {
+            cupsd: cups_config::CupsdConfig::defaults(),
+            files: cups_config::CupsFilesConfig::defaults(),
+        };
+        tls_cfg.cupsd.listeners.clear();
+        tls_cfg.cupsd.locations.clear();
+        tls_cfg.cupsd.policies.clear();
+        tls_cfg.cupsd.default_encryption = Encryption::IfRequested;
+        assert!(!config_needs_tls(&tls_cfg));
+        let mut pol = cups_config::default_policy();
+        pol.ops[0].loc.encryption = Encryption::Required;
+        tls_cfg.cupsd.policies.push(pol);
+        assert!(config_needs_tls(&tls_cfg));
+        tls_cfg.cupsd.policies.clear();
+        let mut loc = cups_config::Location::new("/admin");
+        loc.encryption = Encryption::Always;
+        tls_cfg.cupsd.locations.push(loc);
+        assert!(config_needs_tls(&tls_cfg));
+        tls_cfg.cupsd.locations.clear();
+        tls_cfg.cupsd.default_encryption = Encryption::Always;
+        assert!(config_needs_tls(&tls_cfg));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

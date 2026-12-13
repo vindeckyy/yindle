@@ -1361,4 +1361,144 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    #[allow(clippy::too_many_lines)]
+    #[tokio::test]
+    async fn web_static_edge_cases_visibility_and_private_values_branches() {
+        let root = tmp_dir("web_edges");
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(root.join("sub").join("ok.txt"), b"hi").unwrap();
+
+        // CurDir segment, empty resolved path (`/.`), ParentDir, and oversized sparse file (> MAX_STATIC_FILE_BYTES).
+        assert_eq!(
+            static_get_async("/sub/./ok.txt", &root).await.status,
+            StatusCode::OK
+        );
+        assert_eq!(
+            static_get_async("/.", &root).await.status,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            static_get_async("/sub/../../etc/passwd", &root)
+                .await
+                .status,
+            StatusCode::FORBIDDEN
+        );
+        let huge = root.join("huge.bin");
+        let f = std::fs::File::create(&huge).unwrap();
+        f.set_len(MAX_STATIC_FILE_BYTES + 1).unwrap();
+        drop(f);
+        assert_eq!(
+            static_get_async("/huge.bin", &root).await.status,
+            StatusCode::TOO_LARGE
+        );
+        let canon_root = std::fs::canonicalize(&root).unwrap();
+        assert_eq!(
+            read_static_file_nofol(&canon_root.join("absent.bin")),
+            Err(StatusCode::NOT_FOUND)
+        );
+        let sym_bad = canon_root.join("sym_bad.txt");
+        std::os::unix::fs::symlink(canon_root.join("sub").join("ok.txt"), &sym_bad).unwrap();
+        assert_eq!(read_static_file_nofol(&sym_bad), Err(StatusCode::FORBIDDEN));
+        assert_eq!(escape_html("it's <ok>"), "it&#x27;s &lt;ok&gt;");
+
+        // `printer_visible_to_web_caller` anonymous & group ACL paths + deleted printer in `can_view_job_in_web_ui`.
+        let mut cfg = Config {
+            cupsd: cups_config::CupsdConfig::defaults(),
+            files: cups_config::CupsFilesConfig::defaults(),
+        };
+        cfg.cupsd.policies.push(cups_config::default_policy());
+        let anon_subj = Subject {
+            user: None,
+            groups: &[],
+            system_groups: &cfg.files.system_group_names,
+            addr: "127.0.0.1".parse().unwrap(),
+            host: "localhost",
+            encrypted: false,
+        };
+        let anon_ctx = WebRequestContext {
+            is_local: true,
+            subject: &anon_subj,
+            auth_scheme: AuthScheme::None,
+        };
+        let mut p_deny = Printer::new("pdeny", "file:///dev/null");
+        p_deny.deny_users = true;
+        p_deny.users = vec!["mallory".into()];
+        assert!(!printer_visible_to_web_caller(&cfg, &p_deny, &anon_ctx));
+
+        let mut p_all = Printer::new("pall", "file:///dev/null");
+        p_all.users = vec!["@ALL".into()];
+        assert!(printer_visible_to_web_caller(&cfg, &p_all, &anon_ctx));
+
+        let eng_groups = vec!["eng".to_string()];
+        let alice_subj = Subject {
+            user: Some("alice"),
+            groups: &eng_groups,
+            system_groups: &cfg.files.system_group_names,
+            addr: "127.0.0.1".parse().unwrap(),
+            host: "localhost",
+            encrypted: false,
+        };
+        let alice_ctx = WebRequestContext {
+            is_local: true,
+            subject: &alice_subj,
+            auth_scheme: AuthScheme::Basic,
+        };
+        assert!(printer_visible_to_web_caller(&cfg, &p_all, &alice_ctx));
+        let mut p_grp = Printer::new("pgrp", "file:///dev/null");
+        p_grp.users = vec!["@eng".into()];
+        assert!(printer_visible_to_web_caller(&cfg, &p_grp, &alice_ctx));
+
+        // Job whose destination printer is absent falls back to `default_policy`.
+        let reg = Registry::default();
+        let orphan_job = job::Job::new(1, "deleted-printer", "alice");
+        let _ = can_view_job_in_web_ui(&cfg, &reg, &orphan_job, "default", &alice_ctx);
+
+        // `should_redact_web_job_attr`: empty `job_access` / `job_values`, `valid-user`, and `default` values.
+        let mut pol = cups_config::default_policy();
+        pol.name = "web-edge".into();
+        pol.job_access.clear();
+        pol.job_values.clear();
+        cfg.cupsd.policies.push(pol);
+        assert!(should_redact_web_job_attr(
+            &cfg,
+            "web-edge",
+            "alice",
+            "job-name",
+            None,
+            &[]
+        ));
+        assert!(!should_redact_web_job_attr(
+            &cfg,
+            "web-edge",
+            "alice",
+            "job-priority",
+            None,
+            &[]
+        ));
+
+        let mut pol2 = cups_config::default_policy();
+        pol2.name = "web-valid-user".into();
+        pol2.job_access = vec!["valid-user".into()];
+        pol2.job_values = vec!["default".into()];
+        cfg.cupsd.policies.push(pol2);
+        assert!(!should_redact_web_job_attr(
+            &cfg,
+            "web-valid-user",
+            "alice",
+            "job-name",
+            Some("bob"),
+            &[]
+        ));
+        assert!(should_redact_web_job_attr(
+            &cfg,
+            "web-valid-user",
+            "alice",
+            "job-name",
+            None,
+            &[]
+        ));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
