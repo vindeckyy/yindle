@@ -8,12 +8,17 @@
 
 use backend_common::{self as bc, NetworkUri, SsrfPolicy};
 use std::fs::File;
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::path::Path;
 use std::time::Duration;
 
 const MAX_CTRL_FIELD_LEN: usize = 255;
 const MAX_HOST_LEN: usize = 31;
 const STREAM_BUF_SIZE: usize = 16 * 1024;
+/// Default maximum size (1 GiB) when spooling stdin or a non-regular file to
+/// an unlinked temporary file so LPD can emit the RFC 1179 byte count without
+/// buffering unbounded data in RAM (`BUG-99`).
+const DEFAULT_MAX_SPOOL_BYTES: u64 = 1024 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SendOrder {
@@ -93,7 +98,8 @@ fn is_valid_queue(q: &str) -> bool {
 
 /// Parse `lpd://[user@]host[:port]/queue[?format=l|f|o&order=control,data|data,control]`.
 fn parse_uri(uri: &str) -> Option<Target> {
-    if !uri.starts_with("lpd://") && !uri.starts_with("LPD://") {
+    let (scheme, _) = uri.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("lpd") {
         return None;
     }
     let parsed = NetworkUri::parse(uri, 515)?;
@@ -126,10 +132,10 @@ fn parse_uri(uri: &str) -> Option<Target> {
     }
 
     Some(Target {
-        host: parsed.host,
+        host: parsed.host.clone(),
         port: parsed.port,
         queue,
-        user_override: parsed.username,
+        user_override: parsed.username.clone(),
         format_code,
         order,
     })
@@ -190,6 +196,7 @@ fn read_ack(s: &mut impl Read) -> io::Result<()> {
 
 enum DataPayload {
     File(File, u64),
+    #[cfg(test)]
     Buffer(Vec<u8>),
 }
 
@@ -197,19 +204,27 @@ impl DataPayload {
     fn len(&self) -> u64 {
         match self {
             Self::File(_, n) => *n,
+            #[cfg(test)]
             Self::Buffer(v) => v.len() as u64,
         }
     }
 
     fn write_to(&mut self, w: &mut impl Write) -> io::Result<()> {
         match self {
+            #[cfg(test)]
             Self::Buffer(v) => w.write_all(v),
             Self::File(f, expected) => {
                 let mut rem = *expected;
                 let mut buf = [0u8; STREAM_BUF_SIZE];
                 while rem > 0 {
                     let want = usize::try_from(rem.min(buf.len() as u64)).unwrap_or(buf.len());
-                    let n = f.read(&mut buf[..want])?;
+                    let n = loop {
+                        match f.read(&mut buf[..want]) {
+                            Ok(n) => break n,
+                            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                            Err(e) => return Err(e),
+                        }
+                    };
                     if n == 0 {
                         return Err(io::Error::new(
                             io::ErrorKind::UnexpectedEof,
@@ -225,18 +240,105 @@ impl DataPayload {
     }
 }
 
+/// Create a `0600` CSPRNG-named temporary file in `dir` and immediately unlink
+/// its directory entry while keeping the open descriptor alive (so it can never
+/// leak on crash or signal).
+#[cfg(unix)]
+fn create_unlinked_spool_file(dir: &Path) -> io::Result<File> {
+    use std::os::unix::fs::PermissionsExt;
+    let canon_dir = std::fs::canonicalize(dir)?;
+    let dir_fd = sys::open_dir_nofollow(&canon_dir)?;
+    for _ in 0..32 {
+        let mut rnd = [0u8; 16];
+        sys::fill_random(&mut rnd)?;
+        let mut name = String::with_capacity(42);
+        name.push_str(".yindle-lpd-");
+        for b in rnd {
+            use std::fmt::Write as _;
+            let _ = write!(name, "{b:02x}");
+        }
+        match sys::openat_nofollow(
+            &dir_fd,
+            &name,
+            libc::O_RDWR | libc::O_CREAT | libc::O_EXCL,
+            0o600,
+        ) {
+            Ok(file) => {
+                let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+                let _ = std::fs::remove_file(canon_dir.join(&name));
+                return Ok(file);
+            }
+            Err(e) if e.raw_os_error() == Some(libc::EEXIST) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "failed to create unique LPD spool file",
+    ))
+}
+
+/// Spool `reader` into an immediately-unlinked `0600` temp file under `dir`
+/// capped at `max_bytes`, retrying `EINTR`, then seek back to offset 0 (`BUG-99`).
+fn spool_reader_to_temp(
+    reader: &mut impl Read,
+    dir: &Path,
+    max_bytes: u64,
+) -> io::Result<DataPayload> {
+    #[cfg(unix)]
+    let mut tmp = create_unlinked_spool_file(dir)?;
+    #[cfg(not(unix))]
+    let mut tmp = {
+        let p = dir.join(format!("yindle-lpd-{}", std::process::id()));
+        let f = File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&p)?;
+        let _ = std::fs::remove_file(&p);
+        f
+    };
+
+    let mut total = 0u64;
+    let mut buf = [0u8; STREAM_BUF_SIZE];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                let next = total.checked_add(n as u64).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "document length overflow")
+                })?;
+                if next > max_bytes {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("document exceeds LPD spool size limit ({max_bytes} bytes)"),
+                    ));
+                }
+                tmp.write_all(&buf[..n])?;
+                total = next;
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    tmp.seek(SeekFrom::Start(0))?;
+    Ok(DataPayload::File(tmp, total))
+}
+
 fn open_payload(inv: &bc::Invocation) -> io::Result<DataPayload> {
     if let Some(path) = &inv.file {
-        let f = File::open(path)?;
+        let mut f = File::open(path)?;
         let meta = f.metadata()?;
         if meta.file_type().is_file() {
             return Ok(DataPayload::File(f, meta.len()));
         }
+        // Non-regular `inv.file` (e.g. FIFO/pipe): spool the ALREADY-OPEN fd
+        // directly to a bounded unlinked temp file without double-opening (BUG-99).
+        return spool_reader_to_temp(&mut f, &std::env::temp_dir(), DEFAULT_MAX_SPOOL_BYTES);
     }
-    let mut doc = bc::document(inv)?;
-    let mut buf = Vec::new();
-    doc.read_to_end(&mut buf)?;
-    Ok(DataPayload::Buffer(buf))
+    let mut stdin = io::stdin();
+    spool_reader_to_temp(&mut stdin, &std::env::temp_dir(), DEFAULT_MAX_SPOOL_BYTES)
 }
 
 fn send_control(s: &mut (impl Read + Write), cname: &str, ctrl: &str) -> io::Result<()> {
@@ -408,6 +510,9 @@ mod tests {
 
         let t3 = parse_uri("lpd://10.0.0.2/lp?order=control,data").unwrap();
         assert_eq!(t3.order, SendOrder::ControlFirst);
+        // BUG-123: mixed-case URI scheme accepted.
+        let t_mixed = parse_uri("Lpd://printer.local/PASSTHRU").unwrap();
+        assert_eq!(t_mixed.queue, "PASSTHRU");
 
         for bad in [
             "ipp://host/q",
@@ -566,22 +671,16 @@ mod tests {
         srv.join().unwrap();
 
         // SSRF blocks metadata IP.
-        let inv_ssrf = bc::Invocation {
-            device_uri: "lpd://169.254.169.254/raw".into(),
-            ..inv.clone()
-        };
+        let mut inv_ssrf = inv.clone();
+        inv_ssrf.device_uri = "lpd://169.254.169.254/raw".into();
         assert_eq!(print_with_config(&inv_ssrf, &test_cfg()), bc::code::FAILED);
 
         // Bad URI & missing file.
-        let inv_bad = bc::Invocation {
-            device_uri: "http://host/raw".into(),
-            ..inv.clone()
-        };
+        let mut inv_bad = inv.clone();
+        inv_bad.device_uri = "http://host/raw".into();
         assert_eq!(print_with_config(&inv_bad, &test_cfg()), bc::code::FAILED);
-        let inv_nf = bc::Invocation {
-            file: Some(dir.join("missing").to_string_lossy().into_owned()),
-            ..inv
-        };
+        let mut inv_nf = inv;
+        inv_nf.file = Some(dir.join("missing").to_string_lossy().into_owned());
         assert_eq!(print_with_config(&inv_nf, &test_cfg()), bc::code::FAILED);
 
         // Truncation of long field (> 255 bytes).
@@ -600,11 +699,9 @@ mod tests {
         let closed = TcpListener::bind("127.0.0.1:0").unwrap();
         let closed_port = closed.local_addr().unwrap().port();
         drop(closed);
-        let inv_closed = bc::Invocation {
-            device_uri: format!("lpd://127.0.0.1:{closed_port}/raw"),
-            file: Some(doc.to_string_lossy().into_owned()),
-            ..inv_bad
-        };
+        let mut inv_closed = inv_bad;
+        inv_closed.device_uri = format!("lpd://127.0.0.1:{closed_port}/raw");
+        inv_closed.file = Some(doc.to_string_lossy().into_owned());
         assert_eq!(print_with_config(&inv_closed, &test_cfg()), bc::code::RETRY);
 
         // Truncated file payload errors cleanly.
@@ -624,5 +721,81 @@ mod tests {
         assert_eq!(sink, b"abc");
         let _ = Config::from_env();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct EintrReader {
+        data: Vec<u8>,
+        pos: usize,
+        toggle: bool,
+    }
+    impl Read for EintrReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.toggle = !self.toggle;
+            if self.toggle && self.pos < self.data.len() {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "eintr"));
+            }
+            let n = (self.data.len() - self.pos).min(buf.len()).min(7);
+            buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+            self.pos += n;
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn bug99_spool_temp_unlinked_bounded_eintr_and_fifo_single_open() {
+        let tmp = sys::TempDir::new("pw-lpd-b99-").unwrap();
+        let spool_dir = tmp.path().join("spool");
+        std::fs::create_dir_all(&spool_dir).unwrap();
+
+        // 1. Spools EintrReader into immediately-unlinked 0600 temp file and streams cleanly.
+        let mut reader = EintrReader {
+            data: b"hello-lpd-spooled-stream!".to_vec(),
+            pos: 0,
+            toggle: false,
+        };
+        let mut payload = spool_reader_to_temp(&mut reader, &spool_dir, 1024).unwrap();
+        assert_eq!(payload.len(), 25);
+        // Directory must be empty because the temp file was immediately unlinked!
+        assert_eq!(std::fs::read_dir(&spool_dir).unwrap().count(), 0);
+        let mut out = Vec::new();
+        payload.write_to(&mut out).unwrap();
+        assert_eq!(out, b"hello-lpd-spooled-stream!");
+
+        // 2. Exceeding max_bytes fails closed with InvalidData and leaves zero files behind.
+        let mut big = io::Cursor::new(vec![b'X'; 200]);
+        let err = spool_reader_to_temp(&mut big, &spool_dir, 100)
+            .err()
+            .unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(std::fs::read_dir(&spool_dir).unwrap().count(), 0);
+
+        // 3. Non-regular FIFO `inv.file` is opened ONCE (never double-opened!) and spooled cleanly.
+        let fifo = tmp.path().join("job.fifo");
+        if std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .is_ok_and(|s| s.success())
+        {
+            let fifo_writer = fifo.clone();
+            let writer_thread = thread::spawn(move || {
+                let mut w = File::options().write(true).open(&fifo_writer).unwrap();
+                w.write_all(b"single-open-fifo-data").unwrap();
+            });
+            let inv_fifo = bc::Invocation {
+                job_id: 9,
+                user: "u".into(),
+                title: "t".into(),
+                copies: 1,
+                options: String::new(),
+                file: Some(fifo.to_string_lossy().into_owned()),
+                device_uri: "lpd://127.0.0.1/raw".into(),
+            };
+            let mut fifo_payload = open_payload(&inv_fifo).unwrap();
+            writer_thread.join().unwrap();
+            assert_eq!(fifo_payload.len(), 21);
+            let mut got = Vec::new();
+            fifo_payload.write_to(&mut got).unwrap();
+            assert_eq!(got, b"single-open-fifo-data");
+        }
     }
 }

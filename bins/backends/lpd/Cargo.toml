@@ -13,5 +13,10 @@ name = "lpd"
 path = "src/main.rs"
 
 [dependencies]
+sys = { path = "../../../crates/sys", package = "yindle-sys" }
+
 [dependencies.backend-common]
 path = "../../../crates/backend-common"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

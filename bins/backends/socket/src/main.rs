@@ -5,7 +5,8 @@
 //! connect/read/write timeouts, and optional `waiteof` EOF drain.
 
 use backend_common::{self as bc, NetworkUri, SsrfPolicy};
-use std::io::{self, Read, Write};
+use std::fs::File;
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::net::Shutdown;
 use std::time::Duration;
 
@@ -37,9 +38,11 @@ impl Config {
     }
 }
 
-/// Parse `socket://host[:port][?waiteof=true|false]`, supporting IPv6 brackets.
+/// Parse `socket://host[:port][?waiteof=true|false]`, supporting IPv6 brackets
+/// and case-insensitive URI schemes (BUG-123).
 fn parse_uri(uri: &str) -> Option<Target> {
-    if !uri.starts_with("socket://") && !uri.starts_with("SOCKET://") {
+    let (scheme, _) = uri.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("socket") {
         return None;
     }
     let parsed = NetworkUri::parse(uri, 9100)?;
@@ -56,7 +59,7 @@ fn parse_uri(uri: &str) -> Option<Target> {
         }
     }
     Some(Target {
-        host: parsed.host,
+        host: parsed.host.clone(),
         port: parsed.port,
         wait_eof,
     })
@@ -103,12 +106,15 @@ fn print_with_config(inv: &bc::Invocation, cfg: &Config) -> i32 {
         return bc::code::FAILED;
     };
 
-    let mut doc = match bc::document(inv) {
-        Ok(d) => d,
-        Err(e) => {
-            bc::error(format_args!("socket: cannot open document: {e}"));
-            return bc::code::FAILED;
-        }
+    let mut doc_file = match &inv.file {
+        Some(path) => match File::open(path) {
+            Ok(f) => Some(f),
+            Err(e) => {
+                bc::error(format_args!("socket: cannot open document: {e}"));
+                return bc::code::FAILED;
+            }
+        },
+        None => None,
     };
 
     bc::state("+connecting-to-device");
@@ -134,9 +140,28 @@ fn print_with_config(inv: &bc::Invocation, cfg: &Config) -> i32 {
     let _ = stream.set_write_timeout(Some(cfg.write_timeout));
     let _ = stream.set_read_timeout(Some(cfg.waiteof_timeout));
 
-    let total = match stream_document(&mut doc, &mut stream) {
-        Ok(n) => n,
-        Err(code) => return code,
+    let total = if let Some(file) = doc_file.as_mut() {
+        let copies = inv.copies.max(1);
+        let mut sum = 0u64;
+        for copy_idx in 0..copies {
+            if copy_idx > 0 {
+                if let Err(e) = file.seek(SeekFrom::Start(0)) {
+                    bc::error(format_args!("socket: rewind document for copy: {e}"));
+                    return bc::code::FAILED;
+                }
+            }
+            match stream_document(file, &mut stream) {
+                Ok(n) => sum = sum.saturating_add(n),
+                Err(code) => return code,
+            }
+        }
+        sum
+    } else {
+        let mut stdin = io::stdin();
+        match stream_document(&mut stdin, &mut stream) {
+            Ok(n) => n,
+            Err(code) => return code,
+        }
     };
     let _ = stream.flush();
     // Half-close write side so the printer observes EOF on this job.
@@ -209,6 +234,10 @@ mod tests {
         assert!(!t5.wait_eof);
         let t6 = parse_uri("socket://192.168.1.50/?waiteof").unwrap();
         assert!(t6.wait_eof);
+        // BUG-123: mixed-case scheme accepted.
+        let t_mixed = parse_uri("Socket://192.168.1.50:9100").unwrap();
+        assert_eq!(t_mixed.host, "192.168.1.50");
+        assert_eq!(t_mixed.port, 9100);
 
         for bad in [
             "ipp://host:9100",
@@ -253,6 +282,34 @@ mod tests {
             let _ = std::fs::remove_dir_all(&dir);
         }
 
+        // BUG-101: honors `inv.copies` in 6-arg mode (file path provided).
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let srv = thread::spawn(move || {
+                let (mut s, _) = listener.accept().unwrap();
+                let mut got = Vec::new();
+                s.read_to_end(&mut got).unwrap();
+                assert_eq!(got, b"abcabcabc");
+            });
+            let dir = std::env::temp_dir().join(format!("pw-sock-copies-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let doc = dir.join("job.pcl");
+            std::fs::write(&doc, b"abc").unwrap();
+            let inv = bc::Invocation {
+                job_id: 1,
+                user: "u".into(),
+                title: "t".into(),
+                copies: 3,
+                options: String::new(),
+                file: Some(doc.to_string_lossy().into_owned()),
+                device_uri: format!("Socket://127.0.0.1:{port}?waiteof=false"),
+            };
+            assert_eq!(print_with_config(&inv, &test_cfg()), bc::code::OK);
+            srv.join().unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
         // SSRF blocks metadata IP and strict loopback.
         let dir = std::env::temp_dir().join(format!("pw-sock-err-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -274,23 +331,17 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let closed_port = listener.local_addr().unwrap().port();
         drop(listener);
-        let inv_closed = bc::Invocation {
-            device_uri: format!("socket://127.0.0.1:{closed_port}"),
-            ..inv_meta.clone()
-        };
+        let mut inv_closed = inv_meta.clone();
+        inv_closed.device_uri = format!("socket://127.0.0.1:{closed_port}");
         assert_eq!(print_with_config(&inv_closed, &test_cfg()), bc::code::RETRY);
 
         // Bad URI and missing file return FAILED.
-        let inv_bad = bc::Invocation {
-            device_uri: "lpd://host/q".into(),
-            ..inv_meta.clone()
-        };
+        let mut inv_bad = inv_meta.clone();
+        inv_bad.device_uri = "lpd://host/q".into();
         assert_eq!(print_with_config(&inv_bad, &test_cfg()), bc::code::FAILED);
-        let inv_nf = bc::Invocation {
-            device_uri: "socket://127.0.0.1:9100".into(),
-            file: Some(dir.join("missing").to_string_lossy().into_owned()),
-            ..inv_meta
-        };
+        let mut inv_nf = inv_meta;
+        inv_nf.device_uri = "socket://127.0.0.1:9100".into();
+        inv_nf.file = Some(dir.join("missing").to_string_lossy().into_owned());
         assert_eq!(print_with_config(&inv_nf, &test_cfg()), bc::code::FAILED);
 
         let mut out = Vec::new();

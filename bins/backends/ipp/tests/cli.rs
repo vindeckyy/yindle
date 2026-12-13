@@ -43,4 +43,9 @@ fn ipp_cli_discovery_and_bad_uri() {
     assert!(!bad_err.contains("pa/ss"));
     assert!(!bad_err.contains("tok_secret"));
     assert!(bad_err.contains("ftp://***@host/p?token=***"));
+
+    // BUG-97: invalid argc (`--help`, argc == 2) must exit FAILED (1), not run discovery (0).
+    let invalid_argc = Command::new(bin).arg("--help").output().unwrap();
+    assert_eq!(invalid_argc.status.code(), Some(1));
+    assert_eq!(invalid_argc.stdout, [] as [u8; 0]);
 }

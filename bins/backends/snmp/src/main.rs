@@ -9,10 +9,10 @@
 //! discovery lines.
 
 use backend_common::{self as bc, SsrfPolicy};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::io::Write;
-use std::net::{IpAddr, SocketAddr, TcpStream, UdpSocket};
+use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -156,25 +156,30 @@ fn encode_int(val: i32) -> Vec<u8> {
     encode_tlv(0x02, &bytes[start..])
 }
 
+fn push_vlq_u32(val: u32, payload: &mut Vec<u8>) {
+    let mut tmp = [0u8; 5];
+    let mut n = 0usize;
+    let mut v = val;
+    tmp[n] = (v & 0x7f) as u8;
+    n += 1;
+    v >>= 7;
+    while v > 0 {
+        tmp[n] = ((v & 0x7f) as u8) | 0x80;
+        n += 1;
+        v >>= 7;
+    }
+    for i in (0..n).rev() {
+        payload.push(tmp[i]);
+    }
+}
+
 fn encode_oid(arcs: &[u32]) -> Vec<u8> {
     let mut payload = Vec::new();
     if arcs.len() >= 2 {
-        payload.push(u8::try_from(arcs[0] * 40 + arcs[1]).unwrap_or(0));
+        let first_sub = arcs[0].saturating_mul(40).saturating_add(arcs[1]);
+        push_vlq_u32(first_sub, &mut payload);
         for &arc in &arcs[2..] {
-            let mut tmp = [0u8; 5];
-            let mut n = 0usize;
-            let mut v = arc;
-            tmp[n] = (v & 0x7f) as u8;
-            n += 1;
-            v >>= 7;
-            while v > 0 {
-                tmp[n] = ((v & 0x7f) as u8) | 0x80;
-                n += 1;
-                v >>= 7;
-            }
-            for i in (0..n).rev() {
-                payload.push(tmp[i]);
-            }
+            push_vlq_u32(arc, &mut payload);
         }
     }
     encode_tlv(0x06, &payload)
@@ -232,33 +237,43 @@ fn decode_ber_len(input: &[u8]) -> Option<(usize, &[u8])> {
 }
 
 fn decode_oid(bytes: &[u8]) -> Option<Vec<u32>> {
-    let (&first, rest) = bytes.split_first()?;
-    let mut arcs = Vec::with_capacity(rest.len() + 2);
-    let first_u32 = u32::from(first);
-    if first_u32 < 40 {
-        arcs.push(0);
-        arcs.push(first_u32);
-    } else if first_u32 < 80 {
-        arcs.push(1);
-        arcs.push(first_u32 - 40);
-    } else {
-        arcs.push(2);
-        arcs.push(first_u32 - 80);
+    if bytes.is_empty() {
+        return None;
     }
+    // Decode every base-128 VLQ subidentifier (including the first combined
+    // subidentifier `40 * X + Y`, which spans multiple bytes for `2.x` with `x >= 48`).
+    let mut subs = Vec::with_capacity(bytes.len());
     let mut cur = 0u32;
     let mut in_arc = false;
-    for &b in rest {
+    for &b in bytes {
+        if !in_arc && b == 0x80 {
+            // Non-minimal leading 0x80 violates X.690 §8.19.2.
+            return None;
+        }
         cur = cur.checked_shl(7)?.checked_add(u32::from(b & 0x7f))?;
         in_arc = true;
         if b & 0x80 == 0 {
-            arcs.push(cur);
+            subs.push(cur);
             cur = 0;
             in_arc = false;
         }
     }
-    if in_arc {
+    if in_arc || subs.is_empty() {
         return None;
     }
+    let first_sub = subs[0];
+    let mut arcs = Vec::with_capacity(subs.len() + 1);
+    if first_sub < 40 {
+        arcs.push(0);
+        arcs.push(first_sub);
+    } else if first_sub < 80 {
+        arcs.push(1);
+        arcs.push(first_sub - 40);
+    } else {
+        arcs.push(2);
+        arcs.push(first_sub - 80);
+    }
+    arcs.extend_from_slice(&subs[1..]);
     Some(arcs)
 }
 
@@ -319,8 +334,12 @@ struct SnmpResponse {
     varbinds: Vec<(Vec<u32>, BerValue)>,
 }
 
-/// Strictly parse an SNMPv1/v2c `GetResponse-PDU` packet.
-fn parse_snmp_response(pkt: &[u8], expected_req_id: Option<i32>) -> Option<SnmpResponse> {
+/// Strictly parse an SNMPv1/v2c `GetResponse-PDU` packet (including non-zero
+/// `error_status` responses so callers can distinguish `noSuchName` from stray packets).
+fn parse_snmp_response_any_status(
+    pkt: &[u8],
+    expected_req_id: Option<i32>,
+) -> Option<SnmpResponse> {
     let (BerValue::Sequence(top), _) = decode_ber(pkt, 0)? else {
         return None;
     };
@@ -353,9 +372,6 @@ fn parse_snmp_response(pkt: &[u8], expected_req_id: Option<i32>) -> Option<SnmpR
     let BerValue::Integer(error_status) = pdu_items[1] else {
         return None;
     };
-    if error_status != 0 {
-        return None;
-    }
     let BerValue::Sequence(raw_vbs) = &pdu_items[3] else {
         return None;
     };
@@ -376,6 +392,12 @@ fn parse_snmp_response(pkt: &[u8], expected_req_id: Option<i32>) -> Option<SnmpR
         error_status,
         varbinds,
     })
+}
+
+/// Strictly parse an SNMPv1/v2c `GetResponse-PDU` packet requiring `error_status == 0`.
+fn parse_snmp_response(pkt: &[u8], expected_req_id: Option<i32>) -> Option<SnmpResponse> {
+    let resp = parse_snmp_response_any_status(pkt, expected_req_id)?;
+    (resp.error_status == 0).then_some(resp)
 }
 
 /// Extract sanitized `(make_model, device_id)` from decoded SNMP varbinds.
@@ -436,9 +458,9 @@ fn format_printer_uri(ip: IpAddr, port: u16, scheme: &str) -> String {
         }
         "lpd" => {
             if port == 515 {
-                format!("lpd://{host}/")
+                format!("lpd://{host}/PASSTHRU")
             } else {
-                format!("lpd://{host}:{port}/")
+                format!("lpd://{host}:{port}/PASSTHRU")
             }
         }
         other => format!("{other}://{host}:{port}"),
@@ -464,8 +486,18 @@ fn probe_printer_uri(
     None
 }
 
-/// Send a single-OID unicast `SNMPv1` follow-up `GetRequest` to `dest`,
-/// tolerating `noSuchName` (`error_status != 0`) or timeouts cleanly.
+/// Draw a fresh random positive 31-bit SNMP request-id from OS CSPRNG (CRYPTO-42).
+fn random_req_id() -> Option<i32> {
+    let mut bytes = [0u8; 4];
+    #[cfg(unix)]
+    sys::fill_random(&mut bytes).ok()?;
+    let val = i32::from_be_bytes(bytes) & 0x7fff_ffff;
+    Some(if val == 0 { 1 } else { val })
+}
+
+/// Send a single-OID unicast `SNMPv1` follow-up `GetRequest` to `dest`, looping
+/// `recv_from` until `timeout` expires so stray packets from other IPs,
+/// mismatched request IDs, or `EINTR` never prematurely abort the query (BUG-123).
 fn query_single_oid(
     dest: SocketAddr,
     community: &[u8],
@@ -479,21 +511,212 @@ fn query_single_oid(
         "0.0.0.0:0"
     };
     let sock = UdpSocket::bind(bind_addr).ok()?;
-    let _ = sock.set_read_timeout(Some(timeout));
     let pkt = build_get_request(community, req_id, &[oid]);
     sock.send_to(&pkt, dest).ok()?;
+
+    let deadline = Instant::now()
+        .checked_add(timeout)
+        .unwrap_or_else(Instant::now);
     let mut buf = [0u8; 4096];
-    let (n, from) = sock.recv_from(&mut buf).ok()?;
-    if from.ip() != dest.ip() {
-        return None;
+    loop {
+        let remain = deadline.saturating_duration_since(Instant::now());
+        if remain.is_zero() {
+            return None;
+        }
+        let _ = sock.set_read_timeout(Some(remain));
+        match sock.recv_from(&mut buf) {
+            Ok((n, from)) => {
+                if from.ip() != dest.ip() {
+                    continue;
+                }
+                let Some(resp) = parse_snmp_response_any_status(&buf[..n], Some(req_id)) else {
+                    continue;
+                };
+                if resp.community.as_bytes() != community {
+                    continue;
+                }
+                if resp.error_status != 0 {
+                    return None;
+                }
+                return resp.varbinds.into_iter().next();
+            }
+            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(ref e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                return None;
+            }
+            Err(_) => return None,
+        }
     }
-    let resp = parse_snmp_response(&buf[..n], Some(req_id))?;
-    resp.varbinds.into_iter().next()
 }
 
-/// Discover SNMP responders via single-OID `sysDescr.0` broadcast (RFC 1157
-/// compliant — avoids `noSuchName` failures on non-HP printers), follow up
-/// individually for optional printer MIB OIDs, and probe candidate printer ports.
+fn resolve_target_addrs(target: &str, snmp_port: u16) -> Vec<SocketAddr> {
+    let trimmed = target.trim();
+    let stripped = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    if let Ok(ip) = stripped.parse::<IpAddr>() {
+        return vec![SocketAddr::new(ip, snmp_port)];
+    }
+    let dest = if trimmed.contains(':') && !trimmed.starts_with('[') {
+        format!("[{trimmed}]:{snmp_port}")
+    } else {
+        format!("{trimmed}:{snmp_port}")
+    };
+    dest.to_socket_addrs()
+        .map(Iterator::collect)
+        .unwrap_or_default()
+}
+
+/// Bind IPv4 and/or IPv6 UDP sockets as needed and send single-OID `sysDescr.0`
+/// probes with a fresh CSPRNG `req_id` per configured community (CRYPTO-42).
+fn send_discovery_probes(
+    cfg: &SnmpConfig,
+    snmp_port: u16,
+) -> (Vec<UdpSocket>, HashMap<i64, String>) {
+    let mut v4_targets = Vec::new();
+    let mut v6_targets = Vec::new();
+    for target in &cfg.addresses {
+        for addr in resolve_target_addrs(target, snmp_port) {
+            match addr {
+                SocketAddr::V4(_) => v4_targets.push(addr),
+                SocketAddr::V6(_) => v6_targets.push(addr),
+            }
+        }
+    }
+
+    let v4_sock = if v4_targets.is_empty() {
+        None
+    } else if let Ok(s) = UdpSocket::bind("0.0.0.0:0") {
+        let _ = s.set_broadcast(true);
+        Some(s)
+    } else {
+        None
+    };
+    let v6_sock = if v6_targets.is_empty() {
+        None
+    } else {
+        UdpSocket::bind("[::]:0").ok()
+    };
+
+    let mut req_communities: HashMap<i64, String> = HashMap::new();
+    for community in &cfg.communities {
+        let req_id = loop {
+            let Some(cand) = random_req_id() else {
+                return (Vec::new(), HashMap::new());
+            };
+            if !req_communities.contains_key(&i64::from(cand)) {
+                break cand;
+            }
+        };
+        req_communities.insert(i64::from(req_id), community.clone());
+        let pkt = build_get_request(community.as_bytes(), req_id, &[OID_SYS_DESCR]);
+        if let Some(s) = &v4_sock {
+            for &addr in &v4_targets {
+                if cfg.debug_level > 0 {
+                    bc::debug(format_args!("snmp: sending GetRequest to {addr}"));
+                }
+                let _ = s.send_to(&pkt, addr);
+            }
+        }
+        if let Some(s) = &v6_sock {
+            for &addr in &v6_targets {
+                if cfg.debug_level > 0 {
+                    bc::debug(format_args!("snmp: sending GetRequest to {addr}"));
+                }
+                let _ = s.send_to(&pkt, addr);
+            }
+        }
+    }
+
+    let mut sockets = Vec::new();
+    if let Some(s) = v4_sock {
+        sockets.push(s);
+    }
+    if let Some(s) = v6_sock {
+        sockets.push(s);
+    }
+    (sockets, req_communities)
+}
+
+/// Phase 1: send single-OID `sysDescr.0` probes across IPv4 and IPv6 sockets
+/// and drain UDP responses until `phase1_deadline` (retrying `EINTR` and
+/// verifying `req_id` + configured community without blocking on TCP probes).
+fn collect_snmp_candidates(
+    cfg: &SnmpConfig,
+    snmp_port: u16,
+    phase1_deadline: Instant,
+) -> Vec<(SocketAddr, String, SnmpResponse)> {
+    let (sockets, req_communities) = send_discovery_probes(cfg, snmp_port);
+    if sockets.is_empty() || req_communities.is_empty() {
+        return Vec::new();
+    }
+
+    let slice_timeout = if sockets.len() > 1 {
+        Duration::from_millis(40)
+    } else {
+        Duration::from_millis(100)
+    };
+    let mut seen = HashSet::new();
+    let mut candidates = Vec::new();
+    let mut buf = [0u8; 4096];
+
+    while Instant::now() < phase1_deadline {
+        let mut any_open = false;
+        for sock in &sockets {
+            let remain = phase1_deadline.saturating_duration_since(Instant::now());
+            if remain.is_zero() {
+                break;
+            }
+            let _ = sock.set_read_timeout(Some(remain.min(slice_timeout)));
+            loop {
+                match sock.recv_from(&mut buf) {
+                    Ok((n, from)) => {
+                        any_open = true;
+                        let ip = from.ip();
+                        if seen.contains(&ip) {
+                            continue;
+                        }
+                        let Some(resp) = parse_snmp_response(&buf[..n], None) else {
+                            continue;
+                        };
+                        let Some(expected_comm) = req_communities.get(&resp.request_id) else {
+                            continue;
+                        };
+                        if &resp.community != expected_comm {
+                            continue;
+                        }
+                        seen.insert(ip);
+                        candidates.push((from, expected_comm.clone(), resp));
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => {
+                        any_open = true;
+                    }
+                    Err(ref e)
+                        if e.kind() == std::io::ErrorKind::WouldBlock
+                            || e.kind() == std::io::ErrorKind::TimedOut =>
+                    {
+                        any_open = true;
+                        break;
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+        if !any_open {
+            break;
+        }
+    }
+    candidates
+}
+
+/// Discover SNMP responders in two phases bounded by `cfg.max_run_time`:
+/// Phase 1 drains all UDP discovery replies (IPv4 + IPv6) with CSPRNG request IDs
+/// and configured-community verification; Phase 2 runs deadline-bounded TCP port
+/// probes and per-OID unicast follow-ups with fresh random request IDs.
 fn discover_with(
     cfg: &SnmpConfig,
     snmp_port: u16,
@@ -501,77 +724,49 @@ fn discover_with(
     probe_timeout: Duration,
     ssrf: SsrfPolicy,
 ) -> Vec<(String, String, String, String)> {
-    let Ok(sock) = UdpSocket::bind("0.0.0.0:0") else {
-        return Vec::new();
-    };
-    let _ = sock.set_broadcast(true);
-    let _ = sock.set_read_timeout(Some(Duration::from_millis(150)));
+    let now = Instant::now();
+    let overall_deadline = now.checked_add(cfg.max_run_time).unwrap_or(now);
+    let phase1_dur = (cfg.max_run_time / 2)
+        .max(Duration::from_millis(120))
+        .min(cfg.max_run_time);
+    let phase1_deadline = now.checked_add(phase1_dur).unwrap_or(overall_deadline);
 
-    let req_id: i32 = 0x7054_6c75;
-    for community in &cfg.communities {
-        // Broadcast only `sysDescr.0` so SNMPv1 devices without vendor OIDs respond.
-        let pkt = build_get_request(community.as_bytes(), req_id, &[OID_SYS_DESCR]);
-        for target in &cfg.addresses {
-            let dest = if target.contains(':') && !target.starts_with('[') {
-                format!("[{target}]:{snmp_port}")
-            } else {
-                format!("{target}:{snmp_port}")
-            };
-            if cfg.debug_level > 0 {
-                bc::debug(format_args!("snmp: sending GetRequest to {dest}"));
-            }
-            let _ = sock.send_to(&pkt, &dest);
-        }
-    }
+    let candidates = collect_snmp_candidates(cfg, snmp_port, phase1_deadline);
 
-    let deadline = Instant::now() + cfg.max_run_time;
-    let mut seen = HashSet::new();
     let mut found = Vec::new();
-    let mut buf = [0u8; 4096];
-    let mut follow_id = req_id.wrapping_add(1);
-
-    loop {
-        let remain = deadline.saturating_duration_since(Instant::now());
+    for (from, community, mut resp) in candidates {
+        let remain = overall_deadline.saturating_duration_since(Instant::now());
         if remain.is_zero() {
             break;
         }
-        match sock.recv_from(&mut buf) {
-            Ok((n, from)) => {
-                let ip = from.ip();
-                if seen.contains(&ip) {
-                    continue;
-                }
-                let Some(mut resp) = parse_snmp_response(&buf[..n], Some(req_id)) else {
-                    continue;
-                };
-                // Mark host seen only AFTER a valid SNMP response is parsed.
-                seen.insert(ip);
-                let Some(uri) = probe_printer_uri(ip, probe_ports, probe_timeout, ssrf) else {
-                    continue;
-                };
-                // Individually query optional printer MIB OIDs so `noSuchName`
-                // on one vendor OID never discards the device or other OIDs.
-                for oid in [OID_HR_DEVICE_DESCR, OID_PWG_DEVICE_ID, OID_HP_DEVICE_ID] {
-                    follow_id = follow_id.wrapping_add(1);
-                    if let Some(vb) = query_single_oid(
-                        from,
-                        resp.community.as_bytes(),
-                        follow_id,
-                        oid,
-                        probe_timeout,
-                    ) {
-                        resp.varbinds.push(vb);
-                    }
-                }
-                let (make_model, device_id) = extract_printer_info(&resp);
-                let info = format!("{make_model} ({ip})");
-                found.push((uri, make_model, info, device_id));
+        let ip = from.ip();
+        let tcp_timeout = probe_timeout.min(remain);
+        let Some(uri) = probe_printer_uri(ip, probe_ports, tcp_timeout, ssrf) else {
+            continue;
+        };
+        // Individually query optional printer MIB OIDs using fresh CSPRNG request
+        // IDs and the verified configured community string (never echoing untrusted input).
+        for oid in [OID_HR_DEVICE_DESCR, OID_PWG_DEVICE_ID, OID_HP_DEVICE_ID] {
+            let oid_remain = overall_deadline.saturating_duration_since(Instant::now());
+            if oid_remain.is_zero() {
+                break;
             }
-            Err(ref e)
-                if e.kind() == std::io::ErrorKind::WouldBlock
-                    || e.kind() == std::io::ErrorKind::TimedOut => {}
-            Err(_) => break,
+            let Some(follow_id) = random_req_id() else {
+                break;
+            };
+            if let Some(vb) = query_single_oid(
+                from,
+                community.as_bytes(),
+                follow_id,
+                oid,
+                probe_timeout.min(oid_remain),
+            ) {
+                resp.varbinds.push(vb);
+            }
         }
+        let (make_model, device_id) = extract_printer_info(&resp);
+        let info = format!("{make_model} ({ip})");
+        found.push((uri, make_model, info, device_id));
     }
     found
 }
@@ -949,7 +1144,10 @@ mod tests {
             format_printer_uri(v4, 631, "ipp"),
             "ipp://192.168.1.20/ipp/print"
         );
-        assert_eq!(format_printer_uri(v4, 515, "lpd"), "lpd://192.168.1.20/");
+        assert_eq!(
+            format_printer_uri(v4, 515, "lpd"),
+            "lpd://192.168.1.20/PASSTHRU"
+        );
         assert_eq!(
             format_printer_uri(v6, 9100, "socket"),
             "socket://[2001:db8::5]"
@@ -964,7 +1162,7 @@ mod tests {
         );
         assert_eq!(
             format_printer_uri(v4, 5150, "lpd"),
-            "lpd://192.168.1.20:5150/"
+            "lpd://192.168.1.20:5150/PASSTHRU"
         );
 
         // Metadata IP is blocked by SSRF before probing.
@@ -995,6 +1193,11 @@ mod tests {
             let BerValue::Context(0xa0, pdu) = &top[2] else {
                 panic!("expected GetRequest");
             };
+            let BerValue::Integer(disc_rid) = pdu[0] else {
+                panic!("expected integer req_id");
+            };
+            let disc_rid_i32 = i32::try_from(disc_rid).unwrap();
+            assert!(disc_rid_i32 > 0);
             let BerValue::Sequence(vbs) = &pdu[3] else {
                 panic!("expected varbind list");
             };
@@ -1002,13 +1205,22 @@ mod tests {
             assert_eq!(vbs.len(), 1);
 
             // First send a bogus wrong-reqid packet to verify premature `seen.insert` does NOT drop host!
-            let bogus = build_get_response(b"public", 999, 0, &[]);
+            let bogus = build_get_response(b"public", disc_rid_i32.wrapping_add(1), 0, &[]);
             udp_srv.send_to(&bogus, from).unwrap();
 
-            // Then send real sysDescr.0 response.
+            // CRYPTO-42: also send a packet with matching req_id but WRONG community -> must be ignored!
+            let spoofed_comm = build_get_response(
+                b"attacker-community",
+                disc_rid_i32,
+                0,
+                &[(OID_SYS_DESCR, b"Spoofed Printer")],
+            );
+            udp_srv.send_to(&spoofed_comm, from).unwrap();
+
+            // Then send real sysDescr.0 response matching both random req_id and configured community.
             let reply = build_get_response(
                 b"public",
-                0x7054_6c75,
+                disc_rid_i32,
                 0,
                 &[(OID_SYS_DESCR, b"Brother \"HL-L2350DW\"\nnetwork evil://x")],
             );
@@ -1095,5 +1307,147 @@ mod tests {
             device_uri: "snmp://192.168.1.20".into(),
         };
         assert_eq!(print_reject(&inv), bc::code::FAILED);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn crypto42_bug100_bug123_oid_vlq_stray_packet_ipv6_and_community_guard() {
+        // BUG-123: multi-byte first BER OID subidentifier (`2.48` -> 128 = 0x81 0x00, `2.999` -> 1079 = 0x88 0x37).
+        assert_eq!(decode_oid(&[0x81, 0x00]).unwrap(), vec![2, 48]);
+        assert_eq!(decode_oid(&[0x88, 0x37, 0x03]).unwrap(), vec![2, 999, 3]);
+        // Non-minimal leading 0x80 rejected.
+        assert!(decode_oid(&[0x80, 0x2b]).is_none());
+        // Round-trip `encode_oid` -> `decode_oid` for `2.48`, `2.999`, and SHA-256 OID.
+        for oid in [
+            vec![2, 48],
+            vec![2, 999, 1, 2],
+            vec![2, 16, 840, 1, 101, 3, 4, 2, 1],
+        ] {
+            let encoded = encode_oid(&oid);
+            let (BerValue::ObjectIdentifier(decoded), rem) = decode_ber(&encoded, 0).unwrap()
+            else {
+                panic!("expected OID");
+            };
+            assert_eq!(rem, []);
+            assert_eq!(decoded, oid);
+        }
+
+        // CRYPTO-42: random_req_id generates positive CSPRNG IDs (not constant 0x7054_6c75).
+        let ids: HashSet<i32> = (0..16).map(|_| random_req_id().unwrap()).collect();
+        assert!(ids.len() > 1);
+        assert!(ids.iter().all(|&id| id > 0));
+
+        // BUG-123: `query_single_oid` ignores stray packets (wrong req_id / wrong community / wrong IP)
+        // and continues looping until receiving the valid response.
+        let srv_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let srv_addr = srv_sock.local_addr().unwrap();
+        let _ = srv_sock.set_read_timeout(Some(Duration::from_secs(2)));
+        let t_stray = thread::spawn(move || {
+            let mut buf = [0u8; 1024];
+            let (n, from) = srv_sock.recv_from(&mut buf).unwrap();
+            let (BerValue::Sequence(top), _) = decode_ber(&buf[..n], 0).unwrap() else {
+                panic!("expected sequence");
+            };
+            let BerValue::Context(0xa0, pdu) = &top[2] else {
+                panic!("expected GetRequest");
+            };
+            let BerValue::Integer(rid) = pdu[0] else {
+                panic!("expected integer req_id");
+            };
+            let rid = i32::try_from(rid).unwrap();
+            // Send wrong req_id, then wrong community, then real response!
+            let wrong_id = build_get_response(
+                b"secret",
+                rid.wrapping_add(5),
+                0,
+                &[(OID_PWG_DEVICE_ID, b"BAD1")],
+            );
+            srv_sock.send_to(&wrong_id, from).unwrap();
+            let wrong_comm = build_get_response(b"public", rid, 0, &[(OID_PWG_DEVICE_ID, b"BAD2")]);
+            srv_sock.send_to(&wrong_comm, from).unwrap();
+            let good = build_get_response(
+                b"secret",
+                rid,
+                0,
+                &[(OID_PWG_DEVICE_ID, b"MFG:Real;MDL:OK;")],
+            );
+            srv_sock.send_to(&good, from).unwrap();
+        });
+        let vb = query_single_oid(
+            srv_addr,
+            b"secret",
+            random_req_id().unwrap(),
+            OID_PWG_DEVICE_ID,
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        assert_eq!(vb.0, OID_PWG_DEVICE_ID);
+        assert_eq!(vb.1, BerValue::OctetString(b"MFG:Real;MDL:OK;".to_vec()));
+        t_stray.join().unwrap();
+
+        // BUG-100: IPv6 discovery over `[::]:0` works end-to-end when loopback IPv6 is available.
+        if let (Ok(tcp6), Ok(udp6)) = (TcpListener::bind("[::1]:0"), UdpSocket::bind("[::1]:0")) {
+            let printer_port6 = tcp6.local_addr().unwrap().port();
+            let snmp_port6 = udp6.local_addr().unwrap().port();
+            let _ = udp6.set_read_timeout(Some(Duration::from_secs(2)));
+            let t6 = thread::spawn(move || {
+                let mut buf = [0u8; 1024];
+                let (n, from) = udp6.recv_from(&mut buf).unwrap();
+                let (BerValue::Sequence(top), _) = decode_ber(&buf[..n], 0).unwrap() else {
+                    panic!("expected sequence");
+                };
+                let BerValue::Context(0xa0, pdu) = &top[2] else {
+                    panic!("expected GetRequest");
+                };
+                let BerValue::Integer(rid) = pdu[0] else {
+                    panic!("expected req_id");
+                };
+                let reply = build_get_response(
+                    b"v6comm",
+                    i32::try_from(rid).unwrap(),
+                    0,
+                    &[(OID_SYS_DESCR, b"IPv6 Laser Printer")],
+                );
+                udp6.send_to(&reply, from).unwrap();
+                let _ = tcp6.accept();
+                // Reply noSuchName to the 3 follow-up OIDs so Phase 2 finishes fast.
+                for _ in 0..3 {
+                    if let Ok((m, qfrom)) = udp6.recv_from(&mut buf) {
+                        if let Some((BerValue::Sequence(qtop), _)) = decode_ber(&buf[..m], 0) {
+                            if let BerValue::Context(0xa0, qpdu) = &qtop[2] {
+                                if let BerValue::Integer(qrid) = qpdu[0] {
+                                    let ns = build_get_response(
+                                        b"v6comm",
+                                        i32::try_from(qrid).unwrap(),
+                                        2,
+                                        &[],
+                                    );
+                                    let _ = udp6.send_to(&ns, qfrom);
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+            let cfg6 = SnmpConfig {
+                addresses: vec!["::1".into()],
+                communities: vec!["v6comm".into()],
+                debug_level: 0,
+                max_run_time: Duration::from_millis(350),
+            };
+            let found6 = discover_with(
+                &cfg6,
+                snmp_port6,
+                &[(printer_port6, "lpd")],
+                Duration::from_millis(250),
+                SsrfPolicy {
+                    allow_loopback: true,
+                },
+            );
+            t6.join().unwrap();
+            assert_eq!(found6.len(), 1);
+            assert_eq!(found6[0].0, format!("lpd://[::1]:{printer_port6}/PASSTHRU"));
+            assert_eq!(found6[0].1, "IPv6 Laser Printer");
+        }
     }
 }

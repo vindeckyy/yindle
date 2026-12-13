@@ -7,9 +7,14 @@
 //! output, and restores saved termios settings.
 
 use backend_common as bc;
-use std::io::{self, Read, Write};
+use std::fs::File;
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::io::AsRawFd;
 use std::path::Path;
+use std::time::{Duration, Instant};
+
+const DSR_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
+const DSR_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 /// Strict `/dev` serial device allowlist (LEG-05): refuses dangerous char
 /// devices such as `/dev/mem`, `/dev/kmsg`, `/dev/port`, `/dev/full`, `/dev/null`.
@@ -41,6 +46,7 @@ struct SerialSettings {
     baud: Option<u32>,
     parity: Option<String>,
     bits: Option<String>,
+    stop: Option<String>,
     flow: FlowControl,
 }
 
@@ -89,6 +95,10 @@ fn validate_settings(params: &[(String, String)]) -> Result<SerialSettings, Stri
                 "5" | "6" | "7" | "8" => cfg.bits = Some(v.clone()),
                 _ => return Err(format!("bad bits {v}")),
             },
+            "stop" => match v.as_str() {
+                "1" | "2" => cfg.stop = Some(v.clone()),
+                _ => return Err(format!("bad stop {v}")),
+            },
             "flow" => {
                 cfg.flow = match v.as_str() {
                     "none" => FlowControl::None,
@@ -104,11 +114,14 @@ fn validate_settings(params: &[(String, String)]) -> Result<SerialSettings, Stri
     Ok(cfg)
 }
 
-fn configure_termios(tio: &mut sys::Termios, cfg: &SerialSettings) {
+fn configure_termios(tio: &mut sys::Termios, cfg: &SerialSettings) -> Result<(), String> {
+    // Configure raw binary mode + `CLOCAL | CREAD` first so `OPOST`/`ONLCR`/
+    // `ICANON`/`ECHO` never corrupt binary print streams (BUG-43).
+    tio.set_raw();
     if let Some(baud) = cfg.baud {
-        if let Some(speed) = sys::Termios::baud(baud) {
-            tio.set_baud(speed);
-        }
+        let speed = sys::Termios::baud(baud).ok_or_else(|| format!("unsupported baud {baud}"))?;
+        tio.try_set_baud(speed)
+            .map_err(|e| format!("failed to set baud {baud}: {e}"))?;
     }
     if let Some(parity) = &cfg.parity {
         tio.set_parity(parity);
@@ -116,30 +129,58 @@ fn configure_termios(tio: &mut sys::Termios, cfg: &SerialSettings) {
     if let Some(bits) = &cfg.bits {
         tio.set_bits(bits);
     }
+    if let Some(stop) = &cfg.stop {
+        tio.set_stop_bits(stop);
+    }
     tio.set_flow(cfg.flow.as_termios_str());
     if cfg.flow == FlowControl::DtrDsr {
         bc::debug(format_args!(
-            "serial: DTR/DSR flow control enabled (paced draining active)"
+            "serial: DTR/DSR flow control enabled (DSR polling + paced draining active)"
         ));
     }
+    Ok(())
 }
 
 fn apply_params(fd: i32, cfg: &SerialSettings) -> Result<(), String> {
     let mut tio = sys::Termios::get(fd).ok_or("tcgetattr failed")?;
-    configure_termios(&mut tio, cfg);
+    configure_termios(&mut tio, cfg)?;
     if !tio.set(fd) {
         return Err("tcsetattr failed".into());
     }
     Ok(())
 }
 
+/// Poll DSR (`TIOCM_DSR`) until ready (`Some(true)`), unsupported (`None`), or
+/// `timeout` expires (`Some(false)` throughout -> returns `false`).
+fn wait_for_dsr(
+    mut probe: impl FnMut() -> Option<bool>,
+    timeout: Duration,
+    poll_interval: Duration,
+) -> bool {
+    let deadline = Instant::now().checked_add(timeout);
+    loop {
+        match probe() {
+            Some(true) | None => return true,
+            Some(false) => {
+                if deadline.is_none_or(|d| Instant::now() >= d) {
+                    return false;
+                }
+                if !poll_interval.is_zero() {
+                    std::thread::sleep(poll_interval);
+                }
+            }
+        }
+    }
+}
+
 /// Stream document bytes to the serial port; when `FlowControl::DtrDsr` is
-/// active, write smaller paced chunks and drain between chunks so hardware
-/// buffers do not overrun.
-fn stream_serial(
+/// active, poll DSR readiness before each chunk and drain between chunks so
+/// hardware buffers do not overrun.
+fn stream_serial_with_dsr(
     doc: &mut impl Read,
     dev: &mut impl Write,
     flow: FlowControl,
+    mut wait_dsr: impl FnMut() -> bool,
     mut on_drain: impl FnMut(),
 ) -> i32 {
     let chunk_cap = if flow == FlowControl::DtrDsr {
@@ -152,6 +193,10 @@ fn stream_serial(
         match doc.read(&mut buf) {
             Ok(0) => return bc::code::OK,
             Ok(n) => {
+                if flow == FlowControl::DtrDsr && !wait_dsr() {
+                    bc::error(format_args!("serial: printer DSR not ready (timeout)"));
+                    return bc::code::RETRY;
+                }
                 if let Err(e) = dev.write_all(&buf[..n]) {
                     bc::error(format_args!("serial: write failed: {e}"));
                     return bc::code::RETRY;
@@ -169,6 +214,16 @@ fn stream_serial(
     }
 }
 
+#[cfg(test)]
+fn stream_serial(
+    doc: &mut impl Read,
+    dev: &mut impl Write,
+    flow: FlowControl,
+    on_drain: impl FnMut(),
+) -> i32 {
+    stream_serial_with_dsr(doc, dev, flow, || true, on_drain)
+}
+
 fn discover_to_with(out: &mut impl Write, dev_dir: &Path, can_open: impl Fn(&str) -> bool) -> i32 {
     let Ok(rd) = std::fs::read_dir(dev_dir) else {
         return bc::code::OK;
@@ -177,8 +232,11 @@ fn discover_to_with(out: &mut impl Write, dev_dir: &Path, can_open: impl Fn(&str
         .flatten()
         .filter_map(|e| {
             let n = e.file_name().to_string_lossy().into_owned();
-            (n.starts_with("ttyS") || n.starts_with("ttyUSB") || n.starts_with("ttyACM"))
-                .then_some(n)
+            (n.starts_with("ttyS")
+                || n.starts_with("ttyUSB")
+                || n.starts_with("ttyACM")
+                || n.starts_with("ttyAMA"))
+            .then_some(n)
         })
         .collect();
     names.sort();
@@ -201,7 +259,8 @@ fn discover_to_with(out: &mut impl Write, dev_dir: &Path, can_open: impl Fn(&str
 
 fn discover_to(out: &mut impl Write, dev_dir: &Path) -> i32 {
     discover_to_with(out, dev_dir, |p| {
-        bc::open_char_device_with_prefixes(p, ALLOWED_SERIAL_PREFIXES, true, true, true).is_ok()
+        bc::open_char_device_nonblock_with_prefixes(p, ALLOWED_SERIAL_PREFIXES, true, true, true)
+            .is_ok()
     })
 }
 
@@ -212,20 +271,50 @@ fn transfer_on_device(
     saved: Option<sys::Termios>,
     fd: i32,
 ) -> i32 {
-    let mut doc = match bc::document(inv) {
-        Ok(d) => d,
-        Err(e) => {
-            bc::error(format_args!("serial: open document: {e}"));
-            if let Some(s) = saved {
-                let _ = s.set(fd);
-            }
-            return bc::code::FAILED;
-        }
+    let mut wait_dsr = || {
+        wait_for_dsr(
+            || sys::Termios::is_dsr_ready(fd),
+            DSR_WAIT_TIMEOUT,
+            DSR_POLL_INTERVAL,
+        )
     };
-    let rc = stream_serial(&mut doc, dev, settings.flow, || {
-        sys::Termios::drain(fd);
-    });
-    sys::Termios::drain(fd);
+    let mut on_drain = || {
+        let _ = sys::Termios::try_drain(fd);
+    };
+
+    let rc = if let Some(doc_path) = &inv.file {
+        let mut file = match File::open(doc_path) {
+            Ok(f) => f,
+            Err(e) => {
+                bc::error(format_args!("serial: open document: {e}"));
+                if let Some(s) = saved {
+                    let _ = s.set(fd);
+                }
+                return bc::code::FAILED;
+            }
+        };
+        let copies = inv.copies.max(1);
+        let mut status = bc::code::OK;
+        for copy_idx in 0..copies {
+            if copy_idx > 0 {
+                if let Err(e) = file.seek(SeekFrom::Start(0)) {
+                    bc::error(format_args!("serial: rewind document for copy: {e}"));
+                    status = bc::code::FAILED;
+                    break;
+                }
+            }
+            status =
+                stream_serial_with_dsr(&mut file, dev, settings.flow, &mut wait_dsr, &mut on_drain);
+            if status != bc::code::OK {
+                break;
+            }
+        }
+        status
+    } else {
+        let mut stdin = io::stdin();
+        stream_serial_with_dsr(&mut stdin, dev, settings.flow, &mut wait_dsr, &mut on_drain)
+    };
+    let _ = sys::Termios::try_drain(fd);
     if let Some(saved) = saved {
         let _ = saved.set(fd);
     }
@@ -250,18 +339,40 @@ fn print_job_with_prefixes(inv: &bc::Invocation, allowed_prefixes: &[&str]) -> i
         }
     };
     let safe_path = bc::sanitize_field(&path);
-    let mut dev =
-        match bc::open_char_device_with_prefixes(&path, allowed_prefixes, true, true, true) {
-            Ok(f) => f,
-            Err(e) => {
-                bc::error(format_args!("serial: cannot open {safe_path}: {e}"));
-                return bc::code::FAILED;
-            }
-        };
+    // Open with `O_NONBLOCK | O_NOCTTY | O_NOFOLLOW` so RS-232 ports lacking DCD
+    // never hang `open(2)`; clear `O_NONBLOCK` only after `apply_params` sets `CLOCAL`.
+    let mut dev = match bc::open_char_device_nonblock_with_prefixes(
+        &path,
+        allowed_prefixes,
+        true,
+        true,
+        true,
+    ) {
+        Ok(f) => f,
+        Err(e) if bc::is_retryable_device_error(&e) => {
+            bc::error(format_args!(
+                "serial: device {safe_path} unavailable/busy: {e}"
+            ));
+            return bc::code::RETRY;
+        }
+        Err(e) => {
+            bc::error(format_args!("serial: cannot open {safe_path}: {e}"));
+            return bc::code::FAILED;
+        }
+    };
     let fd = dev.as_raw_fd();
     let saved = sys::Termios::get(fd);
     if let Err(e) = apply_params(fd, &settings) {
         bc::error(format_args!("serial: {e}"));
+        return bc::code::FAILED;
+    }
+    if let Err(e) = sys::clear_nonblock(&dev) {
+        bc::error(format_args!(
+            "serial: cannot clear O_NONBLOCK on {safe_path}: {e}"
+        ));
+        if let Some(s) = saved {
+            let _ = s.set(fd);
+        }
         return bc::code::FAILED;
     }
     transfer_on_device(inv, &mut dev, &settings, saved, fd)
@@ -402,15 +513,11 @@ mod tests {
         assert_eq!(print_job(&inv_reg), bc::code::FAILED);
 
         // Bad URI and bad param rejected.
-        let inv_bad = bc::Invocation {
-            device_uri: "ipp://host/p".into(),
-            ..inv_reg.clone()
-        };
+        let mut inv_bad = inv_reg.clone();
+        inv_bad.device_uri = "ipp://host/p".into();
         assert_eq!(print_job(&inv_bad), bc::code::FAILED);
-        let inv_bad_opt = bc::Invocation {
-            device_uri: "serial:///dev/null?baud=999999".into(),
-            ..inv_reg.clone()
-        };
+        let mut inv_bad_opt = inv_reg.clone();
+        inv_bad_opt.device_uri = "serial:///dev/null?baud=999999".into();
         assert_eq!(print_job(&inv_bad_opt), bc::code::FAILED);
 
         // LEG-05: non-serial `/dev` char devices are rejected by ALLOWED_SERIAL_PREFIXES.
@@ -422,10 +529,8 @@ mod tests {
             "serial:///dev/full",
             "serial:///dev/ptmx",
         ] {
-            let inv_dis = bc::Invocation {
-                device_uri: disallowed.into(),
-                ..inv_reg.clone()
-            };
+            let mut inv_dis = inv_reg.clone();
+            inv_dis.device_uri = disallowed.into();
             assert_eq!(
                 print_job(&inv_dis),
                 bc::code::FAILED,
@@ -433,21 +538,21 @@ mod tests {
             );
         }
 
+        // BUG-101: missing allowed serial device (e.g. unplugged USB-serial adapter) returns RETRY!
+        let mut inv_unplugged = inv_reg.clone();
+        inv_unplugged.device_uri = "serial:///dev/ttyUSB9999?baud=9600".into();
+        assert_eq!(print_job(&inv_unplugged), bc::code::RETRY);
+
         // /dev/null opens as char device when explicitly permitted, fails tcgetattr cleanly.
-        let inv_null = bc::Invocation {
-            device_uri: "serial:///dev/null?baud=9600+flow=dtrdsr".into(),
-            ..inv_reg.clone()
-        };
+        let mut inv_null = inv_reg.clone();
+        inv_null.device_uri = "serial:///dev/null?baud=9600+flow=dtrdsr".into();
         assert_eq!(
             print_job_with_prefixes(&inv_null, &["/dev/null"]),
             bc::code::FAILED
         );
 
         // Exercise real termios configuration + transfer_on_device on
-        // /dev/ptmx when available. The loop also runs the guards
-        // against a non-tty char device (/dev/null: open succeeds,
-        // tcgetattr fails) and a missing device (open fails), so the
-        // `if let` false arms are covered too.
+        // /dev/ptmx when available.
         for dev_path in ["/dev/ptmx", "/dev/null", "/dev/no-such-tty-xyz"] {
             if let Ok(ptmx) = bc::open_char_device(dev_path, true, true, true) {
                 let fd = ptmx.as_raw_fd();
@@ -456,29 +561,30 @@ mod tests {
                         baud: Some(9600),
                         parity: Some("even".into()),
                         bits: Some("8".into()),
+                        stop: Some("2".into()),
                         flow: FlowControl::DtrDsr,
                     };
                     let mut tio = saved.clone();
-                    configure_termios(&mut tio, &s);
+                    configure_termios(&mut tio, &s).unwrap();
                     let _ = apply_params(fd, &s);
-                    // Unsupported baud + non-DTR/DSR flow exercise the
-                    // false arms of `configure_termios` (unknown baud
-                    // leaves the rate alone, other flows skip the debug).
-                    let s_plain = SerialSettings {
+                    // Unsupported baud returns error from configure_termios.
+                    let s_bad = SerialSettings {
                         baud: Some(999_999),
                         parity: None,
                         bits: None,
+                        stop: None,
                         flow: FlowControl::None,
                     };
-                    configure_termios(&mut tio, &s_plain);
-                    // No baud at all exercises the outer `if let` arm.
+                    assert!(configure_termios(&mut tio, &s_bad).is_err());
+                    // No baud at all succeeds and configures raw mode.
                     let s_nobaud = SerialSettings {
                         baud: None,
                         parity: None,
                         bits: None,
+                        stop: Some("1".into()),
                         flow: FlowControl::None,
                     };
-                    configure_termios(&mut tio, &s_nobaud);
+                    configure_termios(&mut tio, &s_nobaud).unwrap();
                     // Successful transfer + drain + restore.
                     let mut out_dev = Vec::new();
                     assert_eq!(
@@ -486,8 +592,16 @@ mod tests {
                         bc::code::OK
                     );
                     assert_eq!(out_dev, b"serial print");
-                    // `saved=None` restores nothing but still transfers
-                    // (and still drains) — covers the `None` arms.
+                    // BUG-101: honors `inv.copies` in 6-arg mode!
+                    let mut inv_multi = inv_reg.clone();
+                    inv_multi.copies = 3;
+                    let mut out_multi = Vec::new();
+                    assert_eq!(
+                        transfer_on_device(&inv_multi, &mut out_multi, &s, Some(saved.clone()), fd),
+                        bc::code::OK
+                    );
+                    assert_eq!(out_multi, b"serial printserial printserial print");
+                    // `saved=None` restores nothing but still transfers.
                     let mut out_plain = Vec::new();
                     assert_eq!(
                         transfer_on_device(&inv_reg, &mut out_plain, &s, None, fd),
@@ -495,15 +609,12 @@ mod tests {
                     );
                     assert_eq!(out_plain, b"serial print");
                     // Missing document restores saved termios and returns FAILED.
-                    let inv_nf = bc::Invocation {
-                        file: Some(dir.join("missing").to_string_lossy().into_owned()),
-                        ..inv_reg.clone()
-                    };
+                    let mut inv_nf = inv_reg.clone();
+                    inv_nf.file = Some(dir.join("missing").to_string_lossy().into_owned());
                     assert_eq!(
                         transfer_on_device(&inv_nf, &mut out_dev, &s, Some(saved), fd),
                         bc::code::FAILED
                     );
-                    // Missing document with `saved=None` also fails.
                     assert_eq!(
                         transfer_on_device(&inv_nf, &mut out_plain, &s, None, fd),
                         bc::code::FAILED
@@ -511,28 +622,76 @@ mod tests {
                 }
             }
         }
-        let inv_ptmx_nf = bc::Invocation {
-            device_uri: "serial:///dev/ptmx?baud=9600+flow=dtrdsr".into(),
-            file: Some(dir.join("missing").to_string_lossy().into_owned()),
-            ..inv_reg.clone()
-        };
+        let mut inv_ptmx_nf = inv_reg.clone();
+        inv_ptmx_nf.device_uri = "serial:///dev/ptmx?baud=9600+flow=dtrdsr".into();
+        inv_ptmx_nf.file = Some(dir.join("missing").to_string_lossy().into_owned());
         assert_eq!(
             print_job_with_prefixes(&inv_ptmx_nf, &["/dev/ptmx"]),
             bc::code::FAILED
         );
 
-        // Discovery reports openable serial ports and skips non-char files / missing dirs.
+        // BUG-43: discovery scans `ttyAMA` alongside `ttyS`, `ttyUSB`, `ttyACM`.
+        std::fs::write(dir.join("ttyAMA0"), b"").unwrap();
         let mut out_mock = Vec::new();
         assert_eq!(
             discover_to_with(&mut out_mock, &dir, |_| true),
             bc::code::OK
         );
-        assert!(String::from_utf8(out_mock).unwrap().contains("serial://"));
+        let disc_txt = String::from_utf8(out_mock).unwrap();
+        assert!(disc_txt.contains("ttyS0"));
+        assert!(disc_txt.contains("ttyAMA0"));
         let mut out = Vec::new();
         assert_eq!(discover_to(&mut out, &dir), bc::code::OK);
         assert_eq!(out, [] as [u8; 0]);
         assert_eq!(discover_to(&mut out, &dir.join("missing")), bc::code::OK);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bug43_dsr_polling_and_stop_bits() {
+        // `stop=1`/`stop=2` accepted, invalid stop rejected.
+        let (_, p_stop) = parse_uri("serial:/dev/ttyS0?baud=9600+stop=2+flow=dtrdsr").unwrap();
+        assert_eq!(
+            validate_settings(&p_stop).unwrap().stop.as_deref(),
+            Some("2")
+        );
+        assert!(validate_settings(&[("stop".into(), "3".into())]).is_err());
+
+        // `wait_for_dsr`: immediate true, unsupported (`None`), delayed true, timeout false.
+        assert!(wait_for_dsr(
+            || Some(true),
+            Duration::from_millis(50),
+            Duration::from_millis(1)
+        ));
+        assert!(wait_for_dsr(
+            || None,
+            Duration::from_millis(50),
+            Duration::from_millis(1)
+        ));
+        let mut polls = 0usize;
+        assert!(wait_for_dsr(
+            || {
+                polls += 1;
+                Some(polls >= 3)
+            },
+            Duration::from_millis(200),
+            Duration::from_millis(1),
+        ));
+        assert_eq!(polls, 3);
+        assert!(!wait_for_dsr(
+            || Some(false),
+            Duration::from_millis(10),
+            Duration::from_millis(2),
+        ));
+
+        // `stream_serial_with_dsr` returns RETRY when DSR stays unasserted.
+        let mut src = Cursor::new(b"binary\x0adata".to_vec());
+        let mut out = Vec::new();
+        assert_eq!(
+            stream_serial_with_dsr(&mut src, &mut out, FlowControl::DtrDsr, || false, || {}),
+            bc::code::RETRY
+        );
+        assert_eq!(out, [] as [u8; 0]);
     }
 }

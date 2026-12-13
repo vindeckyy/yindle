@@ -10,7 +10,8 @@
 //!  * Sanitizes all IEEE-1284 discovery strings via `backend_common`.
 
 use backend_common as bc;
-use std::io::{self, Read, Write};
+use std::fs::File;
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 const ALLOWED_USB_PREFIXES: &[&str] = &["/dev/usb/lp", "/dev/usblp"];
@@ -106,29 +107,58 @@ fn enumerate_in(
     out
 }
 
+/// Outcome of resolving a `usb://` device URI.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ResolveOutcome {
+    /// Resolved to a concrete `/dev/...` node path.
+    Found(String),
+    /// Syntactically valid logical `usb://make/model[?serial=...]` URI whose
+    /// printer is not currently attached (`CUPS_BACKEND_RETRY`, BUG-101).
+    NotAttached,
+    /// Invalid scheme, traversal, control characters, or empty make/model (`CUPS_BACKEND_FAILED`).
+    InvalidUri,
+}
+
 /// Resolve a `usb://` URI to a device node path: direct `/dev/...` path or
-/// make/model/serial match against discovered devices.
-fn resolve_node(uri: &str, devices: &[UsbDev]) -> Option<String> {
-    let rest = uri
-        .strip_prefix("usb://")
-        .or_else(|| uri.strip_prefix("USB://"))?;
+/// make/model/serial match against discovered devices (case-insensitive scheme, BUG-123).
+fn resolve_node(uri: &str, devices: &[UsbDev]) -> ResolveOutcome {
+    let Some((scheme, rest)) = uri.split_once("://") else {
+        return ResolveOutcome::InvalidUri;
+    };
+    if !scheme.eq_ignore_ascii_case("usb") {
+        return ResolveOutcome::InvalidUri;
+    }
     if rest.starts_with('/') {
         let direct = rest.split(['?', '#']).next().unwrap_or(rest);
         let decoded = bc::percent_decode(direct);
-        bc::validate_no_traversal(&decoded).ok()?;
-        return Some(decoded);
+        if bc::validate_no_traversal(&decoded).is_err() {
+            return ResolveOutcome::InvalidUri;
+        }
+        return ResolveOutcome::Found(decoded);
     }
     let (path, query) = rest.split_once('?').map_or((rest, ""), |(p, q)| (p, q));
     let mut seg = path.split('/');
     let mfg = bc::percent_decode(seg.next().unwrap_or_default());
     let mdl = bc::percent_decode(seg.next().unwrap_or_default());
-    if mfg.is_empty() && mdl.is_empty() {
-        return None;
+    if (mfg.is_empty() && mdl.is_empty())
+        || mfg.chars().any(char::is_control)
+        || mdl.chars().any(char::is_control)
+    {
+        return ResolveOutcome::InvalidUri;
     }
     let want_serial = query
         .split(['&', '+'])
-        .find_map(|kv| kv.strip_prefix("serial="))
+        .find_map(|kv| {
+            let (k, v) = kv.split_once('=')?;
+            k.eq_ignore_ascii_case("serial").then_some(v)
+        })
         .map(bc::percent_decode);
+    if want_serial
+        .as_deref()
+        .is_some_and(|s| s.chars().any(char::is_control))
+    {
+        return ResolveOutcome::InvalidUri;
+    }
 
     for d in devices {
         let dmfg = id_field(&d.devid, "MFG")
@@ -151,9 +181,9 @@ fn resolve_node(uri: &str, devices: &[UsbDev]) -> Option<String> {
                 continue;
             }
         }
-        return Some(d.node.clone());
+        return ResolveOutcome::Found(d.node.clone());
     }
-    None
+    ResolveOutcome::NotAttached
 }
 
 fn discover_to(
@@ -196,21 +226,59 @@ fn stream_to_writer(doc: &mut impl Read, dev: &mut impl Write) -> i32 {
     }
 }
 
+fn stream_inv_to_writer(inv: &bc::Invocation, dev: &mut impl Write) -> i32 {
+    if let Some(doc_path) = &inv.file {
+        let mut file = match File::open(doc_path) {
+            Ok(f) => f,
+            Err(e) => {
+                bc::error(format_args!("usb: open document: {e}"));
+                return bc::code::FAILED;
+            }
+        };
+        let copies = inv.copies.max(1);
+        for copy_idx in 0..copies {
+            if copy_idx > 0 {
+                if let Err(e) = file.seek(SeekFrom::Start(0)) {
+                    bc::error(format_args!("usb: rewind document for copy: {e}"));
+                    return bc::code::FAILED;
+                }
+            }
+            let rc = stream_to_writer(&mut file, dev);
+            if rc != bc::code::OK {
+                return rc;
+            }
+        }
+        bc::code::OK
+    } else {
+        let mut stdin = io::stdin();
+        stream_to_writer(&mut stdin, dev)
+    }
+}
+
 fn print_with(inv: &bc::Invocation, devices: &[UsbDev], allowed_prefixes: &[&str]) -> i32 {
     let redacted = bc::redact_uri(&inv.device_uri);
-    let Some(node) = resolve_node(&inv.device_uri, devices) else {
-        bc::error(format_args!(
-            "usb: cannot resolve {redacted} to a USB printer device"
-        ));
-        return bc::code::FAILED;
+    let node = match resolve_node(&inv.device_uri, devices) {
+        ResolveOutcome::Found(n) => n,
+        ResolveOutcome::NotAttached => {
+            bc::error(format_args!(
+                "usb: printer {redacted} is not currently attached"
+            ));
+            return bc::code::RETRY;
+        }
+        ResolveOutcome::InvalidUri => {
+            bc::error(format_args!("usb: bad device-uri {redacted}"));
+            return bc::code::FAILED;
+        }
     };
     let safe_node = bc::sanitize_field(&node);
     bc::info(format_args!("usb: opening {safe_node}"));
     let mut dev =
         match bc::open_char_device_with_prefixes(&node, allowed_prefixes, false, true, true) {
             Ok(f) => f,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                bc::error(format_args!("usb: device {safe_node} not connected: {e}"));
+            Err(e) if bc::is_retryable_device_error(&e) => {
+                bc::error(format_args!(
+                    "usb: device {safe_node} unavailable/busy: {e}"
+                ));
                 return bc::code::RETRY;
             }
             Err(e) => {
@@ -218,14 +286,7 @@ fn print_with(inv: &bc::Invocation, devices: &[UsbDev], allowed_prefixes: &[&str
                 return bc::code::FAILED;
             }
         };
-    let mut doc = match bc::document(inv) {
-        Ok(d) => d,
-        Err(e) => {
-            bc::error(format_args!("usb: open document: {e}"));
-            return bc::code::FAILED;
-        }
-    };
-    stream_to_writer(&mut doc, &mut dev)
+    stream_inv_to_writer(inv, &mut dev)
 }
 
 fn main() {
@@ -313,32 +374,41 @@ mod tests {
         assert_eq!(devs[0].uri, "usb://HP/OfficeJet%209010?serial=SN001");
         assert_eq!(devs[1].uri, "usb://Brother/HL-L2350DW");
 
-        // Resolve by make/model/serial and direct path.
+        // Resolve by make/model/serial (including mixed-case scheme, BUG-123) and direct path.
         assert_eq!(
-            resolve_node("usb://HP/OfficeJet%209010?serial=SN001", &devs),
-            Some(devs[0].node.clone())
+            resolve_node("Usb://HP/OfficeJet%209010?serial=SN001", &devs),
+            ResolveOutcome::Found(devs[0].node.clone())
         );
         assert_eq!(
             resolve_node("usb://HP/OfficeJet%209010?serial=WRONG", &devs),
-            None
+            ResolveOutcome::NotAttached
         );
         assert_eq!(
             resolve_node("usb://Brother/HL-L2350DW", &devs),
-            Some(devs[1].node.clone())
+            ResolveOutcome::Found(devs[1].node.clone())
         );
         assert_eq!(
             resolve_node("usb:///dev/usb/lp0", &devs),
-            Some("/dev/usb/lp0".into())
+            ResolveOutcome::Found("/dev/usb/lp0".into())
         );
         // Reject traversal, control-char injection (LEG-03), & non-usb schemes.
-        assert_eq!(resolve_node("usb:///dev/usb/../../etc/passwd", &devs), None);
+        assert_eq!(
+            resolve_node("usb:///dev/usb/../../etc/passwd", &devs),
+            ResolveOutcome::InvalidUri
+        );
         assert_eq!(
             resolve_node("usb:///dev/usb/lp0%0aERROR:%20forged", &devs),
-            None
+            ResolveOutcome::InvalidUri
         );
-        assert_eq!(resolve_node("usb:///dev/usb/lp0%0d%0a", &devs), None);
-        assert_eq!(resolve_node("ipp://host/p", &devs), None);
-        assert_eq!(resolve_node("usb://", &devs), None);
+        assert_eq!(
+            resolve_node("usb:///dev/usb/lp0%0d%0a", &devs),
+            ResolveOutcome::InvalidUri
+        );
+        assert_eq!(
+            resolve_node("ipp://host/p", &devs),
+            ResolveOutcome::InvalidUri
+        );
+        assert_eq!(resolve_node("usb://", &devs), ResolveOutcome::InvalidUri);
 
         let mut out = Vec::new();
         assert_eq!(
@@ -349,7 +419,10 @@ mod tests {
         assert!(text.contains("usb://HP/OfficeJet%209010?serial=SN001"));
         assert!(text.contains("usb://Brother/HL-L2350DW"));
 
-        assert_eq!(resolve_node("usb://Brother/WrongModel", &devs), None);
+        assert_eq!(
+            resolve_node("usb://Brother/WrongModel", &devs),
+            ResolveOutcome::NotAttached
+        );
         assert_eq!(
             enumerate_in(
                 &base.join("missing1"),
@@ -389,40 +462,49 @@ mod tests {
         assert_eq!(print_with(&inv_null, &[], &["/dev/"]), bc::code::OK);
 
         // Missing USB device returns RETRY (printer unplugged).
-        let inv_missing = bc::Invocation {
-            device_uri: "usb:///dev/usb/lp9999".into(),
-            ..inv_null.clone()
-        };
+        let mut inv_missing = inv_null.clone();
+        inv_missing.device_uri = "usb:///dev/usb/lp9999".into();
         assert_eq!(
             print_with(&inv_missing, &[], ALLOWED_USB_PREFIXES),
             bc::code::RETRY
         );
 
         // Regular file outside /dev rejected.
-        let inv_reg = bc::Invocation {
-            device_uri: format!("usb://{}", reg.display()),
-            ..inv_null.clone()
-        };
+        let mut inv_reg = inv_null.clone();
+        inv_reg.device_uri = format!("usb://{}", reg.display());
         assert_eq!(
             print_with(&inv_reg, &[], ALLOWED_USB_PREFIXES),
             bc::code::FAILED
         );
 
-        // Unresolvable make/model URI rejected.
-        let inv_unres = bc::Invocation {
-            device_uri: "usb://NoSuch/Printer".into(),
-            ..inv_null.clone()
-        };
+        // BUG-101: valid-but-absent logical USB printer returns RETRY (temporarily unplugged),
+        // while syntactically invalid URI still returns FAILED!
+        let mut inv_unplugged = inv_null.clone();
+        inv_unplugged.device_uri = "usb://HP/LaserJet%20Pro?serial=SN99".into();
         assert_eq!(
-            print_with(&inv_unres, &[], ALLOWED_USB_PREFIXES),
+            print_with(&inv_unplugged, &[], ALLOWED_USB_PREFIXES),
+            bc::code::RETRY
+        );
+        let mut inv_invalid = inv_null.clone();
+        inv_invalid.device_uri = "ipp://host/p".into();
+        assert_eq!(
+            print_with(&inv_invalid, &[], ALLOWED_USB_PREFIXES),
             bc::code::FAILED
         );
 
+        // BUG-101: honors `inv.copies` in 6-arg mode!
+        let mut inv_multi = inv_null.clone();
+        inv_multi.copies = 3;
+        let mut multi_out = Vec::new();
+        assert_eq!(
+            stream_inv_to_writer(&inv_multi, &mut multi_out),
+            bc::code::OK
+        );
+        assert_eq!(multi_out, b"usb payloadusb payloadusb payload");
+
         // Missing document file returns FAILED.
-        let inv_nodoc = bc::Invocation {
-            file: Some(base.join("missing").to_string_lossy().into_owned()),
-            ..inv_null
-        };
+        let mut inv_nodoc = inv_null;
+        inv_nodoc.file = Some(base.join("missing").to_string_lossy().into_owned());
         assert_eq!(print_with(&inv_nodoc, &[], &["/dev/"]), bc::code::FAILED);
 
         // Write error -> RETRY, read error -> FAILED.
