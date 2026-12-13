@@ -7359,4 +7359,786 @@ DefaultAuthType Basic
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[tokio::test]
+    async fn throttle_limiter_and_helper_unit_branches() {
+        let dir = tmp_dir("srv_helpers");
+        let now = Instant::now();
+
+        // 1. `check_bucket`: lockout expiry clears bucket; failure window expiry removes key.
+        let mut map: HashMap<u32, AuthBucket> = HashMap::new();
+        map.insert(
+            1,
+            AuthBucket {
+                failures: 5,
+                last_failure: now,
+                blocked_until: Some(now + Duration::from_secs(10)),
+            },
+        );
+        assert!(check_bucket(&mut map, &1, now + Duration::from_secs(1)).is_err());
+        assert!(check_bucket(&mut map, &1, now + Duration::from_secs(15)).is_ok());
+        assert_eq!(map.get(&1).unwrap().failures, 0);
+        assert!(map.get(&1).unwrap().blocked_until.is_none());
+
+        // Stale entry older than AUTH_FAILURE_WINDOW is removed on check.
+        assert!(check_bucket(
+            &mut map,
+            &1,
+            now + AUTH_FAILURE_WINDOW + Duration::from_secs(5)
+        )
+        .is_ok());
+        assert!(!map.contains_key(&1));
+
+        // 2. `record_bucket_failure`: stale existing bucket resets failures; full map retains/evicts/blocks.
+        let mut map2: HashMap<u32, AuthBucket> = HashMap::new();
+        let _ = record_bucket_failure(&mut map2, 10, 5, 2, now);
+        let _ = record_bucket_failure(
+            &mut map2,
+            10,
+            5,
+            2,
+            now + AUTH_FAILURE_WINDOW + Duration::from_secs(5),
+        );
+        assert_eq!(map2.get(&10).unwrap().failures, 1);
+
+        // Fill `max_entries = 2` with blocked entries so inserting a 3rd hits all-blocked path.
+        let mut map3: HashMap<u32, AuthBucket> = HashMap::new();
+        let _ = record_bucket_failure(&mut map3, 1, 1, 2, now);
+        let _ = record_bucket_failure(&mut map3, 2, 1, 2, now);
+        assert_eq!(
+            record_bucket_failure(&mut map3, 3, 1, 2, now),
+            Duration::from_millis(200)
+        );
+        // With an unblocked entry and max_entries=2, eviction removes oldest unblocked.
+        let mut map4: HashMap<u32, AuthBucket> = HashMap::new();
+        let _ = record_bucket_failure(&mut map4, 1, 5, 2, now);
+        let _ = record_bucket_failure(&mut map4, 2, 5, 2, now + Duration::from_millis(1));
+        let _ = record_bucket_failure(&mut map4, 3, 5, 2, now + Duration::from_millis(2));
+        assert!(!map4.contains_key(&1));
+        assert!(map4.contains_key(&3));
+
+        // 3. `AuthConcurrencyLimiter::default()` + decrement on 2nd permit drop (`*cnt -= 1`).
+        let limiter = AuthConcurrencyLimiter::default();
+        let src = ThrottleSource::Ip("127.0.0.1".parse().unwrap());
+        let p1 = limiter.acquire(src).await.unwrap();
+        let p2 = limiter.acquire(src).await.unwrap();
+        drop(p2);
+        drop(p1);
+
+        // 4. `build_clients_semaphore`, `tcp_addr_covered_by`, `unlink_unix_socket_if_socket`,
+        //    `mark_force_close`, `extract_host_only`, `default_authenticator`, `config_requires_tls`.
+        let mut cfg = Config {
+            cupsd: cups_config::CupsdConfig::defaults(),
+            files: cups_config::CupsFilesConfig::defaults(),
+        };
+        cfg.cupsd.max_clients = 4;
+        assert!(build_clients_semaphore(&cfg).is_some());
+        cfg.cupsd.max_clients = 0;
+        assert!(build_clients_semaphore(&cfg).is_none());
+
+        assert!(!tcp_addr_covered_by(
+            "[::1]:631".parse().unwrap(),
+            "0.0.0.0:631".parse().unwrap(),
+            false
+        ));
+
+        let regular = dir.join("keep_regular.txt");
+        std::fs::write(&regular, b"keep").unwrap();
+        unlink_unix_socket_if_socket(&regular);
+        assert!(regular.exists());
+
+        let mut sw = Response::switching_protocols_tls("TLS/1.2");
+        mark_force_close(&mut sw);
+        assert!(!sw.headers.connection_has("close"));
+
+        let mut upg = Response::status(StatusCode::UPGRADE_REQUIRED);
+        upg.headers.set("Connection", "Upgrade");
+        mark_force_close(&mut upg);
+        assert!(upg.headers.connection_has("close"));
+
+        assert_eq!(extract_host_only("[::1]:631"), "[::1]");
+        assert_eq!(extract_host_only("example.com:631"), "example.com");
+        let _auth = default_authenticator();
+
+        cfg.cupsd.listeners.clear();
+        cfg.cupsd.locations.clear();
+        cfg.cupsd.policies.clear();
+        cfg.cupsd.default_encryption = Encryption::Required;
+        assert!(config_requires_tls(&cfg));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[allow(clippy::too_many_lines)]
+    #[tokio::test]
+    async fn mtls_ca_crl_validation_and_listener_adoption_coverage_branches() {
+        let dir = tmp_dir("srv_mtls_ln");
+        let ssl_dir = dir.join("ssl");
+        std::fs::create_dir_all(&ssl_dir).unwrap();
+
+        let file_blocker = dir.join("not_a_dir");
+        std::fs::write(&file_blocker, b"x").unwrap();
+
+        // 1. `validate_optional_client_ca`: ENOTDIR + >1 MiB.
+        assert!(validate_optional_client_ca(&file_blocker.join("ca.pem")).is_err());
+        let big_ca = dir.join("big_ca.pem");
+        std::fs::write(&big_ca, vec![b'A'; 1024 * 1024 + 16]).unwrap();
+        assert!(validate_optional_client_ca(&big_ca)
+            .unwrap_err()
+            .contains("1 MiB"));
+
+        // 2. `validate_optional_client_crl`: symlink, ENOTDIR, >4 MiB, and valid CRL.
+        let sym_crl = dir.join("sym_crl.pem");
+        std::os::unix::fs::symlink(&file_blocker, &sym_crl).unwrap();
+        assert!(validate_optional_client_crl(&sym_crl).is_err());
+        assert!(validate_optional_client_crl(&file_blocker.join("crl.pem")).is_err());
+        let big_crl = dir.join("big_crl.pem");
+        std::fs::write(&big_crl, vec![b'B'; 4 * 1024 * 1024 + 16]).unwrap();
+        assert!(validate_optional_client_crl(&big_crl)
+            .unwrap_err()
+            .contains("4 MiB"));
+
+        let mut ca_params = rcgen::CertificateParams::new(vec!["srv-ca".into()]).unwrap();
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        ca_params.key_usages = vec![
+            rcgen::KeyUsagePurpose::KeyCertSign,
+            rcgen::KeyUsagePurpose::CrlSign,
+        ];
+        let ca_kp = rcgen::KeyPair::generate().unwrap();
+        let ca_cert = ca_params.self_signed(&ca_kp).unwrap();
+        let ca_path = ssl_dir.join("client-ca.pem");
+        std::fs::write(&ca_path, ca_cert.pem()).unwrap();
+
+        let crl_params = rcgen::CertificateRevocationListParams {
+            this_update: rcgen::date_time_ymd(2024, 1, 1),
+            next_update: rcgen::date_time_ymd(2099, 1, 1),
+            crl_number: rcgen::SerialNumber::from(1u64),
+            issuing_distribution_point: None,
+            revoked_certs: vec![],
+            key_identifier_method: rcgen::KeyIdMethod::Sha256,
+        };
+        let issuer = rcgen::Issuer::new(ca_params, ca_kp);
+        let crl = crl_params.signed_by(&issuer).unwrap();
+        let crl_path = ssl_dir.join("client-crl.pem");
+        std::fs::write(&crl_path, crl.pem().unwrap()).unwrap();
+        assert_eq!(validate_optional_client_crl(&crl_path), Ok(true));
+
+        // 3. `build_tls_config_with_mtls_and_crl` branches.
+        let opts = cups_config::TlsOptions::default();
+        let tc_req = build_tls_config_with_mtls_and_crl(
+            &opts,
+            &ssl_dir,
+            Some((ca_path.clone(), true)),
+            Some(crl_path.clone()),
+            false,
+            false,
+        )
+        .unwrap();
+        assert!(matches!(tc_req.client_auth, ClientAuth::RequiredCaFile(_)));
+        assert_eq!(tc_req.client_crls.len(), 1);
+
+        let tc_opt = build_tls_config_with_mtls_and_crl(
+            &opts,
+            &ssl_dir,
+            Some((ca_path.clone(), false)),
+            None,
+            false,
+            false,
+        )
+        .unwrap();
+        assert!(matches!(tc_opt.client_auth, ClientAuth::OptionalCaFile(_)));
+        assert_eq!(tc_opt.client_crls.len(), 1);
+
+        // Missing explicit CRL -> NotFound; corrupt explicit CRL -> InvalidData.
+        assert_eq!(
+            build_tls_config_with_mtls_and_crl(
+                &opts,
+                &ssl_dir,
+                Some((ca_path.clone(), false)),
+                Some(dir.join("missing.crl")),
+                false,
+                false,
+            )
+            .unwrap_err()
+            .kind(),
+            io::ErrorKind::NotFound
+        );
+        let bad_crl = dir.join("bad.crl");
+        std::fs::write(&bad_crl, b"corrupt-crl").unwrap();
+        assert_eq!(
+            build_tls_config_with_mtls_and_crl(
+                &opts,
+                &ssl_dir,
+                Some((ca_path.clone(), false)),
+                Some(bad_crl),
+                false,
+                false,
+            )
+            .unwrap_err()
+            .kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        // Corrupt default `client-crl.pem` under reload -> fails closed with InvalidData.
+        std::fs::write(&crl_path, b"corrupt-default-crl").unwrap();
+        assert_eq!(
+            build_tls_config_with_mtls_and_crl(&opts, &ssl_dir, None, None, true, true)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        // 4. `bind_unix`: missing nested parent creation, `.s.<16hex>` short temp path, and parent-too-long error.
+        let nested_sock = dir.join("nested").join("sub").join("c.sock");
+        if nested_sock.as_os_str().len() <= sys::max_sun_path() {
+            let l = bind_unix(&nested_sock).unwrap();
+            drop(l);
+            unlink_unix_socket_if_socket(&nested_sock);
+        }
+
+        let max_sun = sys::max_sun_path();
+        // Build a parent dir whose length forces `.cs.<32>` to exceed `max_sun` while `.s.<16>` fits.
+        let short_target_len = max_sun.saturating_sub(24);
+        let pad_len = short_target_len.saturating_sub(dir.as_os_str().len() + 1);
+        if pad_len > 2 {
+            let short_parent = dir.join("p".repeat(pad_len));
+            std::fs::create_dir_all(&short_parent).unwrap();
+            let short_sock = short_parent.join("a.s");
+            if short_sock.as_os_str().len() <= max_sun {
+                let l = bind_unix(&short_sock).unwrap();
+                drop(l);
+                unlink_unix_socket_if_socket(&short_sock);
+            }
+        }
+        // Build a parent dir where even `.s.<16>` exceeds `max_sun` while `parent/a` itself <= `max_sun`.
+        let tight_len = max_sun.saturating_sub(4);
+        let tight_pad = tight_len.saturating_sub(dir.as_os_str().len() + 1);
+        if tight_pad > 2 {
+            let tight_parent = dir.join("q".repeat(tight_pad));
+            std::fs::create_dir_all(&tight_parent).unwrap();
+            let tight_sock = tight_parent.join("a");
+            assert_eq!(
+                bind_unix(&tight_sock).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
+
+        // 5. `resolve_activated_tcp_ssl` & `tcp_already_covered_checked` branches.
+        let mut lcfg = Config {
+            cupsd: cups_config::CupsdConfig::defaults(),
+            files: cups_config::CupsFilesConfig::defaults(),
+        };
+        lcfg.cupsd.listeners = vec![cups_config::Listener {
+            addr: ListenAddr::Tcp("127.0.0.1:9631".parse().unwrap()),
+            ssl: false,
+        }];
+        assert!(
+            !resolve_activated_tcp_ssl("0.0.0.0:9631".parse().unwrap(), false, None, &lcfg)
+                .unwrap()
+        );
+        lcfg.cupsd.listeners.clear();
+        assert!(
+            !resolve_activated_tcp_ssl("0.0.0.0:9631".parse().unwrap(), false, None, &lcfg)
+                .unwrap()
+        );
+
+        // Specific activated socket with conflicting exact listeners -> InvalidInput.
+        lcfg.cupsd.listeners = vec![
+            cups_config::Listener {
+                addr: ListenAddr::Tcp("127.0.0.1:9632".parse().unwrap()),
+                ssl: false,
+            },
+            cups_config::Listener {
+                addr: ListenAddr::Tcp("127.0.0.1:9632".parse().unwrap()),
+                ssl: true,
+            },
+        ];
+        assert_eq!(
+            resolve_activated_tcp_ssl("127.0.0.1:9632".parse().unwrap(), false, None, &lcfg)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+
+        // Specific activated socket matching wildcard plaintext listener, then conflicting wildcard listeners.
+        lcfg.cupsd.listeners = vec![cups_config::Listener {
+            addr: ListenAddr::Tcp("0.0.0.0:9633".parse().unwrap()),
+            ssl: false,
+        }];
+        assert!(
+            !resolve_activated_tcp_ssl("127.0.0.1:9633".parse().unwrap(), false, None, &lcfg)
+                .unwrap()
+        );
+        lcfg.cupsd.listeners.push(cups_config::Listener {
+            addr: ListenAddr::Tcp("0.0.0.0:9633".parse().unwrap()),
+            ssl: true,
+        });
+        assert_eq!(
+            resolve_activated_tcp_ssl("127.0.0.1:9633".parse().unwrap(), false, None, &lcfg)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+
+        // `tcp_already_covered_checked`: wildcard SSL conflicts with already-bound specific plain.
+        let covered = vec![CoveredTcp {
+            addr: "127.0.0.1:9634".parse().unwrap(),
+            ssl: false,
+            v6_only: false,
+        }];
+        assert_eq!(
+            tcp_already_covered_checked("0.0.0.0:9634".parse().unwrap(), true, &covered)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+
+        // 6. `bind_listeners_with_named_activated_counted` rolls back newly bound Unix socket on later error.
+        let rb_sock = dir.join("rb.sock");
+        lcfg.cupsd.listeners = vec![
+            cups_config::Listener {
+                addr: ListenAddr::Unix(rb_sock.clone()),
+                ssl: false,
+            },
+            cups_config::Listener {
+                addr: ListenAddr::Tcp("127.0.0.1:0".parse().unwrap()),
+                ssl: true,
+            },
+        ];
+        let log = LogManager::new(&lcfg, cups_log::LogFormat::Text, false);
+        assert!(
+            bind_listeners_with_named_activated_counted(&lcfg, false, false, &log, Vec::new())
+                .await
+                .is_err()
+        );
+        assert!(
+            !rb_sock.exists(),
+            "newly bound Unix socket must be unlinked when a later listener fails"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[allow(clippy::too_many_lines)]
+    #[tokio::test]
+    async fn http_precheck_auth_challenges_cgi_spooled_and_ipp_policy_branches() {
+        let dir = tmp_dir("srv_dispatch");
+        let conf = "\
+ServerName localhost
+DefaultAuthType Basic
+WebInterface Yes
+<Location />
+  Order allow,deny
+  Allow from 127.0.0.1
+</Location>
+<Location /locked>
+  AuthType Basic
+  Require valid-user
+  Order allow,deny
+  Allow from 127.0.0.1
+</Location>
+<Location /only-bob>
+  AuthType Bearer
+  Require user bob
+  Order allow,deny
+  Allow from 127.0.0.1
+</Location>
+<Policy strict>
+  <Limit Send-Document>
+    Encryption Required
+    Order deny,allow
+  </Limit>
+  <Limit Cancel-Job>
+    AuthType Negotiate
+    Require valid-user
+    Order deny,allow
+  </Limit>
+  <Limit Hold-Job>
+    AuthType Basic
+    Require valid-user
+    Order deny,allow
+  </Limit>
+  <Limit All>
+    Order deny,allow
+  </Limit>
+</Policy>
+";
+        let state = test_state(&dir, conf);
+        // Programmatically set `AuthType::None` on `/locked` and `Hold-Job` to exercise
+        // `server.rs`'s defense-in-depth runtime fail-closed guards even if a caller
+        // constructs a `Config` bypassing `cupsd.conf` parser checks.
+        {
+            let mut cfg_mut = (*state.current_cfg()).clone();
+            for loc in &mut cfg_mut.cupsd.locations {
+                if loc.path == "/locked" {
+                    loc.auth_type = AuthType::None;
+                }
+            }
+            for pol in &mut cfg_mut.cupsd.policies {
+                if pol.name == "strict" {
+                    for limit in &mut pol.ops {
+                        if limit.op == u32::from(op::HOLD_JOB) {
+                            limit.loc.auth_type = AuthType::None;
+                        }
+                    }
+                }
+            }
+            *state.cfg.write().unwrap() = Arc::new(cfg_mut);
+        }
+        let local_plain = ConnContext {
+            local: true,
+            port: 631,
+            client_addr: "127.0.0.1".parse().unwrap(),
+            peer_host: Some("localhost".into()),
+            peer_uid: None,
+            encrypted: false,
+            peer_cert: None,
+        };
+        let local_tls = ConnContext {
+            encrypted: true,
+            ..local_plain.clone()
+        };
+
+        // 1. `effective_locations` fallback when `cfg.cupsd.locations` is empty.
+        let mut empty_loc_cfg = (*state.current_cfg()).clone();
+        empty_loc_cfg.cupsd.locations.clear();
+        let synth = effective_locations(&empty_loc_cfg);
+        assert_eq!(synth.len(), 1);
+        assert_eq!(synth[0].path, "/");
+
+        // 2. `HttpVersion::V09` request + `<Location /locked>` (`AuthType None` + `Require valid-user`) -> 403.
+        let mut v09 = make_req(Method::Get, "/locked", &[], vec![]);
+        v09.version = HttpVersion::V09;
+        let r_locked = dispatch_http_request(Arc::clone(&state), local_plain.clone(), v09).await;
+        assert_eq!(r_locked.status, StatusCode::FORBIDDEN);
+
+        // 3. Authenticated user `admin-user` (via StaticBearer) denied by `Require user bob` -> 403 post-auth.
+        let r_bob = dispatch_http_request(
+            Arc::clone(&state),
+            local_tls.clone(),
+            make_req(
+                Method::Get,
+                "/only-bob",
+                &[("Authorization", "Bearer good-token")],
+                vec![],
+            ),
+        )
+        .await;
+        assert_eq!(r_bob.status, StatusCode::FORBIDDEN);
+
+        // 4. Direct `auth_challenge_or_fail_closed`: Negotiate -> 501; None -> 403.
+        let probe_req = make_req(Method::Get, "/", &[], vec![]);
+        let r_neg = auth_challenge_or_fail_closed(
+            &state,
+            &local_plain,
+            &probe_req,
+            (1, 1),
+            "none",
+            AuthType::Negotiate,
+            AuthType::Basic,
+            "negotiate test",
+        );
+        assert_eq!(r_neg.status, StatusCode::NOT_IMPLEMENTED);
+        let r_none = auth_challenge_or_fail_closed(
+            &state,
+            &local_plain,
+            &probe_req,
+            (1, 1),
+            "none",
+            AuthType::None,
+            AuthType::None,
+            "none test",
+        );
+        assert_eq!(r_none.status, StatusCode::FORBIDDEN);
+
+        // 5. CGI POST exceeding `MAX_CGI_BODY_BYTES` -> 413 Payload Too Large.
+        let oversized = make_req(
+            Method::Post,
+            "/admin/",
+            &[("Content-Type", "application/x-www-form-urlencoded")],
+            vec![b'a'; usize::try_from(MAX_CGI_BODY_BYTES).unwrap() + 1],
+        );
+        let r_413 = dispatch_http_request(Arc::clone(&state), local_plain.clone(), oversized).await;
+        assert_eq!(r_413.status, StatusCode::TOO_LARGE);
+
+        // 6. Spooled CGI POST and spooled IPP POST (>64 KiB header doubling + malformed) via `serve_stream`.
+        {
+            let mut hcfg = (*state.current_httpd_cfg()).clone();
+            hcfg.spool_threshold = Some(32);
+            *state.httpd_cfg.write().unwrap() = Arc::new(hcfg);
+        }
+        // Spooled CGI POST (no admin.cgi binary installed -> reads spooled body cleanly then falls back to 501).
+        {
+            let (mut client, server_side) = tokio::io::duplex(64 * 1024);
+            let st = Arc::clone(&state);
+            let peer = local_plain.clone();
+            let srv = tokio::spawn(async move { serve_stream(server_side, st, peer, false).await });
+            let body = "k=".to_string() + &"v".repeat(64);
+            let req_bytes = format!(
+                "POST /admin/ HTTP/1.1\r\nHost: localhost:631\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            client.write_all(req_bytes.as_bytes()).await.unwrap();
+            let mut resp = Vec::new();
+            client.read_to_end(&mut resp).await.unwrap();
+            let _ = srv.await;
+            assert!(
+                String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 "),
+                "{}",
+                String::from_utf8_lossy(&resp)
+            );
+        }
+
+        // Spooled IPP POST with >64 KiB attributes (forces buffer doubling in `decode_ipp_from_request`)
+        // followed by a malformed spooled IPP POST.
+        {
+            let mut big_msg = IppMessage::new(op::CUPS_GET_PRINTERS);
+            big_msg.request_id = 1;
+            big_msg.push(
+                tags::OPERATION,
+                Attribute::new(
+                    "attributes-charset",
+                    tags::CHARSET,
+                    vec![Value::Charset(Text::from("utf-8"))],
+                ),
+            );
+            big_msg.push(
+                tags::OPERATION,
+                Attribute::new(
+                    "attributes-natural-language",
+                    tags::LANGUAGE,
+                    vec![Value::NaturalLanguage(Text::from("en"))],
+                ),
+            );
+            // Push enough attributes (>70 KiB) so the initial 64 KiB read hits Truncated and doubles!
+            let pad = "a".repeat(900);
+            for i in 0..80 {
+                big_msg.push(
+                    tags::OPERATION,
+                    Attribute::new(
+                        format!("x-pad-{i}"),
+                        tags::NAME,
+                        vec![Value::Name(Text::from(pad.clone()))],
+                    ),
+                );
+            }
+            let raw_ipp = ipp_codec::encode(&big_msg).unwrap();
+            assert!(raw_ipp.len() > 64 * 1024);
+
+            let (mut client, server_side) = tokio::io::duplex(256 * 1024);
+            let st = Arc::clone(&state);
+            let peer = local_plain.clone();
+            let srv = tokio::spawn(async move { serve_stream(server_side, st, peer, false).await });
+            let head = format!(
+                "POST / HTTP/1.1\r\nHost: localhost:631\r\nContent-Type: application/ipp\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                raw_ipp.len()
+            );
+            client.write_all(head.as_bytes()).await.unwrap();
+            client.write_all(&raw_ipp).await.unwrap();
+            let mut resp = Vec::new();
+            client.read_to_end(&mut resp).await.unwrap();
+            let _ = srv.await;
+            assert!(String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 200 OK"));
+        }
+        {
+            let bad_ipp = vec![0x02u8, 0x00, 0x00, 0x0b, 0, 0, 0, 1, 0xff, 0xff, 0xff, 0xff];
+            let mut bad_payload = bad_ipp;
+            bad_payload.resize(128, 0xff);
+            let (mut client, server_side) = tokio::io::duplex(16 * 1024);
+            let st = Arc::clone(&state);
+            let peer = local_plain.clone();
+            let srv = tokio::spawn(async move { serve_stream(server_side, st, peer, false).await });
+            let head = format!(
+                "POST / HTTP/1.1\r\nHost: localhost:631\r\nContent-Type: application/ipp\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                bad_payload.len()
+            );
+            client.write_all(head.as_bytes()).await.unwrap();
+            client.write_all(&bad_payload).await.unwrap();
+            let mut resp = Vec::new();
+            client.read_to_end(&mut resp).await.unwrap();
+            let _ = srv.await;
+            assert!(String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 400"));
+        }
+
+        // 7. `resolve_ipp_policy_name` & `ipp_policy_requires_tls` (no op group, job-id, job-uri, encrypted).
+        let mut p_strict = printer::Printer::new("pstrict", "file:///dev/null");
+        p_strict.op_policy = Some("strict".into());
+        state.registry.write().unwrap().add(p_strict);
+        let jid = {
+            let mut jg = state.jobs.write().unwrap();
+            let id = jg.alloc_id();
+            let j = job::Job::new(id, "pstrict", "alice");
+            jg.add(&dir.join("spool"), j).unwrap();
+            id
+        };
+        let cfg_snap = state.current_cfg();
+        let bare = IppMessage::new(op::CUPS_GET_PRINTERS);
+        assert_eq!(
+            resolve_ipp_policy_name(&cfg_snap, &state.registry, &state.jobs, &bare),
+            "default"
+        );
+        let mut by_jid = IppMessage::new(op::SEND_DOCUMENT);
+        by_jid.request_id = 2;
+        by_jid.push(
+            tags::OPERATION,
+            Attribute::new("job-id", tags::INTEGER, vec![Value::Integer(jid)]),
+        );
+        assert_eq!(
+            resolve_ipp_policy_name(&cfg_snap, &state.registry, &state.jobs, &by_jid),
+            "strict"
+        );
+        let mut by_juri = IppMessage::new(op::SEND_DOCUMENT);
+        by_juri.request_id = 3;
+        by_juri.push(
+            tags::OPERATION,
+            Attribute::new(
+                "job-uri",
+                tags::URI,
+                vec![Value::Uri(Text::from(format!(
+                    "ipp://localhost/jobs/{jid}"
+                )))],
+            ),
+        );
+        assert_eq!(
+            resolve_ipp_policy_name(&cfg_snap, &state.registry, &state.jobs, &by_juri),
+            "strict"
+        );
+        assert!(!ipp_policy_requires_tls(
+            &cfg_snap,
+            &state.registry,
+            &state.jobs,
+            &local_tls,
+            &by_jid
+        ));
+
+        // 8. `dispatch_ipp_async`: mTLS audit enrichment (`peer_cert`), policy 426, policy 501 (Negotiate), policy 403 (None).
+        let make_ipp_req = |op_code: u16, extra_attrs: Vec<Attribute>| -> Request {
+            let mut m = IppMessage::new(op_code);
+            m.request_id = 10;
+            m.push(
+                tags::OPERATION,
+                Attribute::new(
+                    "attributes-charset",
+                    tags::CHARSET,
+                    vec![Value::Charset(Text::from("utf-8"))],
+                ),
+            );
+            m.push(
+                tags::OPERATION,
+                Attribute::new(
+                    "attributes-natural-language",
+                    tags::LANGUAGE,
+                    vec![Value::NaturalLanguage(Text::from("en"))],
+                ),
+            );
+            for a in extra_attrs {
+                m.push(tags::OPERATION, a);
+            }
+            make_req(
+                Method::Post,
+                "/printers/pstrict",
+                &[("Content-Type", "application/ipp")],
+                ipp_codec::encode(&m).unwrap(),
+            )
+        };
+        let p_uri = Attribute::new(
+            "printer-uri",
+            tags::URI,
+            vec![Value::Uri(Text::from("ipp://localhost/printers/pstrict"))],
+        );
+
+        // Plaintext Send-Document (no Authorization header) hits policy `Encryption Required` -> 426.
+        let r_426 = dispatch_http_request(
+            Arc::clone(&state),
+            local_plain.clone(),
+            make_ipp_req(
+                op::SEND_DOCUMENT,
+                vec![
+                    p_uri.clone(),
+                    Attribute::new("job-id", tags::INTEGER, vec![Value::Integer(jid)]),
+                ],
+            ),
+        )
+        .await;
+        assert_eq!(r_426.status, StatusCode::UPGRADE_REQUIRED);
+
+        // Cancel-Job under `strict` policy (`AuthType Negotiate` + `Require valid-user`) fails closed without WWW-Authenticate.
+        let r_neg_ipp = dispatch_http_request(
+            Arc::clone(&state),
+            local_tls.clone(),
+            make_ipp_req(
+                op::CANCEL_JOB,
+                vec![
+                    p_uri.clone(),
+                    Attribute::new("job-id", tags::INTEGER, vec![Value::Integer(jid)]),
+                ],
+            ),
+        )
+        .await;
+        assert!(r_neg_ipp.headers.get("www-authenticate").is_none());
+        let (neg_ipp_resp, _) = ipp_codec::decode(&r_neg_ipp.body).unwrap();
+        assert_eq!(neg_ipp_resp.code, status::ERROR_FORBIDDEN);
+
+        // Hold-Job under `strict` policy (`AuthType None` + `Require valid-user`) fails closed without WWW-Authenticate.
+        let r_none_ipp = dispatch_http_request(
+            Arc::clone(&state),
+            local_tls.clone(),
+            make_ipp_req(
+                op::HOLD_JOB,
+                vec![
+                    p_uri.clone(),
+                    Attribute::new("job-id", tags::INTEGER, vec![Value::Integer(jid)]),
+                ],
+            ),
+        )
+        .await;
+        assert!(r_none_ipp.headers.get("www-authenticate").is_none());
+        let (none_ipp_resp, _) = ipp_codec::decode(&r_none_ipp.body).unwrap();
+        assert_eq!(none_ipp_resp.code, status::ERROR_FORBIDDEN);
+
+        // mTLS `peer_cert` with `auth_method == "none"` enriches audit records cleanly.
+        let now_sys = std::time::SystemTime::now();
+        let mtls_conn = ConnContext {
+            peer_cert: Some(ClientCertIdentity {
+                subject_cn: Some("client-cert-cn".into()),
+                subject_dn: "CN=client-cert-cn".into(),
+                subject_alt_names: vec!["DNS:client.local".into()],
+                sha256_fingerprint: "deadbeef".into(),
+                serial_hex: "01".into(),
+                validity: cups_tls::CertValidity {
+                    not_before: now_sys - Duration::from_secs(60),
+                    not_after: now_sys + Duration::from_secs(3600),
+                },
+            }),
+            ..local_tls.clone()
+        };
+        let r_mtls = dispatch_http_request(
+            Arc::clone(&state),
+            mtls_conn.clone(),
+            make_ipp_req(op::CREATE_JOB, vec![p_uri.clone()]),
+        )
+        .await;
+        assert_eq!(r_mtls.status, StatusCode::OK);
+        let r_mtls_deny = dispatch_http_request(
+            Arc::clone(&state),
+            mtls_conn,
+            make_ipp_req(
+                op::HOLD_JOB,
+                vec![
+                    p_uri,
+                    Attribute::new("job-id", tags::INTEGER, vec![Value::Integer(jid)]),
+                ],
+            ),
+        )
+        .await;
+        assert_eq!(r_mtls_deny.status, StatusCode::OK);
+
+        // 9. `serve_stream` returns immediately when `shutdown_tx` is already true.
+        let _keep_rx = state.shutdown_tx.subscribe();
+        state.shutdown_tx.send(true).unwrap();
+        let (_c, s_end) = tokio::io::duplex(1024);
+        serve_stream(s_end, Arc::clone(&state), local_plain, false).await;
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

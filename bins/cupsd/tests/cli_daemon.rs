@@ -376,3 +376,29 @@ fn sigint_shutdown_on_demand_idle_exit_and_fail_closed_startup() {
     );
     let _ = std::fs::remove_dir_all(&t.base);
 }
+
+#[test]
+fn systemd_listen_fdnames_adopted_and_non_socket_fd_skipped_cleanly() {
+    let t = write_tree("sd_fdnames", "", "");
+    let addr: SocketAddr = format!("127.0.0.1:{}", t.port).parse().unwrap();
+    // Pass fd 3 as /dev/null with LISTEN_PID=$$ and LISTEN_FDS=1 so `run_cli`
+    // reads LISTEN_FDNAMES, wraps the inherited fd into `ActivatedFd`, skips
+    // the non-socket fd cleanly, and serves configured listeners until SIGTERM.
+    let mut child = Command::new("/bin/sh")
+        .args([
+            "-c",
+            r#"LISTEN_PID=$$ LISTEN_FDS=1 LISTEN_FDNAMES=cups-non-sock exec "$1" -f -c "$2" -s "$3" 3</dev/null"#,
+            "sh",
+            BIN,
+            t.cupsd_conf.to_str().unwrap(),
+            t.files_conf.to_str().unwrap(),
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_ready(addr, &mut child);
+    signal(&child, "-TERM");
+    assert!(wait_exit(&mut child, 20).success());
+    let _ = std::fs::remove_dir_all(&t.base);
+}

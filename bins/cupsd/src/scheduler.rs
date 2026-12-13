@@ -5136,4 +5136,382 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&h.base);
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn deferred_driverd_ppd_resolution_and_ppd_overflow_protection() {
+        let h = setup_harness("deferred_ppd", 200, "abort-job");
+        let marker = h.base.join("driverd_out.txt");
+        make_script(
+            &h.bin.join("filter").join("passthru"),
+            "#!/bin/sh\nif [ -n \"$6\" ]; then cat \"$6\"; else cat; fi\n",
+        );
+        make_script(
+            &h.bin.join("backend").join("mock"),
+            &format!("#!/bin/sh\ncat > \"{}\"\nexit 0\n", marker.display()),
+        );
+        make_script(
+            &h.bin.join("daemon").join("cups-driverd"),
+            "#!/bin/sh\necho '*PPD-Adobe: \"4.3\"'\necho '*cupsFilter2: \"text/plain text/plain 0 passthru\"'\n",
+        );
+
+        let mut p = Printer::new("pdrv", "mock://drv");
+        p.options.push(("ppd-name".into(), "sample.ppd".into()));
+        h.registry.write().unwrap().add(p.clone());
+
+        let jid = add_job(&h, "pdrv", &[("text/plain", b"hello via driverd\n")]);
+
+        let (shut_tx, shut_rx) = watch::channel(false);
+        let sched_task = tokio::spawn(Arc::clone(&h.sched).run(shut_rx, None));
+        h.sched.notify();
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if h.jobs.read().unwrap().get(jid).map(|j| j.state) == Some(JobState::Completed) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "deferred PPD job did not finish");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let _ = shut_tx.send(true);
+        let _ = sched_task.await;
+        assert_eq!(
+            std::fs::read_to_string(&marker).unwrap(),
+            "hello via driverd\n"
+        );
+
+        // Direct `load_printer_ppd_with_cfg` edge cases:
+        // 1. Empty and NUL-containing `ppd-name` -> None.
+        let mut bad_p = Printer::new("pbad", "mock://x");
+        bad_p.options.push(("ppd-name".into(), String::new()));
+        assert!(
+            load_printer_ppd_with_cfg(&bad_p, None, &h.etc, &h.bin, &h.base.join("data")).is_none()
+        );
+        bad_p.options = vec![("ppd-name".into(), "bad\0name.ppd".into())];
+        assert!(
+            load_printer_ppd_with_cfg(&bad_p, None, &h.etc, &h.bin, &h.base.join("data")).is_none()
+        );
+
+        // 2. Oversized `cups-driverd` output (> MAX_PPD_BYTES) triggers overflow kill & returns None.
+        make_script(
+            &h.bin.join("daemon").join("cups-driverd"),
+            "#!/bin/sh\ndd if=/dev/zero bs=65536 count=34 2>/dev/null\n",
+        );
+        assert!(
+            load_printer_ppd_with_cfg(&p, None, &h.etc, &h.bin, &h.base.join("data")).is_none()
+        );
+
+        // 3. On-disk `{server_root}/ppd/{name}.ppd` short-circuits `cups-driverd`.
+        std::fs::create_dir_all(h.etc.join("ppd")).unwrap();
+        std::fs::write(h.etc.join("ppd").join("pdrv.ppd"), "*PPD-Adobe: \"4.3\"\n").unwrap();
+        assert!(
+            load_printer_ppd_with_cfg(&p, None, &h.etc, &h.bin, &h.base.join("data"))
+                .unwrap()
+                .contains("PPD-Adobe")
+        );
+
+        // 4. `sanitize_bounded_str` truncation and untrusted filter `StateChange::Set`.
+        let long = "x".repeat(MAX_REASON_LEN + 32);
+        assert_eq!(
+            sanitize_bounded_str(&long, MAX_REASON_LEN).len(),
+            MAX_REASON_LEN
+        );
+        let mut reasons = vec!["paused".to_string(), "toner-empty".to_string()];
+        apply_state_changes_for_stage(&mut reasons, &[StateChange::Set("media-low".into())], false);
+        assert!(reasons.contains(&"paused".to_string()));
+        assert!(reasons.contains(&"media-low".to_string()));
+        assert!(!reasons.contains(&"toner-empty".to_string()));
+
+        let _ = std::fs::remove_dir_all(&h.base);
+    }
+
+    #[allow(clippy::too_many_lines)]
+    #[test]
+    fn finalize_job_outcome_and_failure_handlers_preserve_concurrent_final_states() {
+        let h = setup_harness("final_states", 200, "abort-job");
+        let pfin = Printer::new("pfin", "mock://fin");
+        h.registry.write().unwrap().add(pfin.clone());
+        let now_ts = 1_700_000_000i64;
+
+        // 1. `was_canceled = true` on a non-final Processing job transitions it cleanly to Canceled.
+        let j_cancel = add_job(&h, "pfin", &[("text/plain", b"cancel me")]);
+        {
+            let mut jg = h.jobs.write().unwrap();
+            let j = jg.get_mut(j_cancel).unwrap();
+            j.state = JobState::Processing;
+            j.reasons = vec!["job-printing".into()];
+            j.backend_pid = Some(12345);
+        }
+        h.sched.finalize_job_outcome(
+            j_cancel,
+            "pfin",
+            "alice",
+            "doc",
+            &h.spool,
+            JobExecResult::Canceled,
+            true,
+            false,
+            false,
+            0.25,
+        );
+        {
+            let jg = h.jobs.read().unwrap();
+            let j = jg.get(j_cancel).unwrap();
+            assert_eq!(j.state, JobState::Canceled);
+            assert_eq!(j.backend_pid, None);
+            assert_eq!(j.reasons, vec!["job-canceled-by-user".to_string()]);
+        }
+
+        // 2. Already-final job (`Completed`) & missing job ID `9999` across every finalizer / failure handler.
+        let j_done = add_job(&h, "pfin", &[("text/plain", b"done")]);
+        {
+            let mut jg = h.jobs.write().unwrap();
+            let j = jg.get_mut(j_done).unwrap();
+            j.state = JobState::Completed;
+            j.backend_pid = Some(54321);
+        }
+        let ok_exit = PipelineExit {
+            backend: BackendExit::Ok,
+            filters: Vec::new(),
+        };
+        for target_id in [j_done, 9999] {
+            h.sched.finalize_job_outcome(
+                target_id,
+                "pfin",
+                "alice",
+                "doc",
+                &h.spool,
+                JobExecResult::Canceled,
+                true,
+                false,
+                false,
+                0.1,
+            );
+            h.sched.finalize_job_outcome(
+                target_id,
+                "pfin",
+                "alice",
+                "doc",
+                &h.spool,
+                JobExecResult::Shutdown,
+                false,
+                true,
+                false,
+                0.1,
+            );
+            h.sched.finalize_job_outcome(
+                target_id,
+                "pfin",
+                "alice",
+                "doc",
+                &h.spool,
+                JobExecResult::Exited(ok_exit.clone()),
+                false,
+                false,
+                false,
+                0.1,
+            );
+            for be in [
+                BackendExit::Cancel,
+                BackendExit::Hold,
+                BackendExit::Retry,
+                BackendExit::Stop,
+            ] {
+                h.sched.handle_backend_failure(
+                    target_id,
+                    "pfin",
+                    "doc",
+                    &h.spool,
+                    be,
+                    "abort-job",
+                    2,
+                    1,
+                    0.1,
+                    now_ts,
+                );
+            }
+            h.sched.abort_job(
+                target_id,
+                "pfin",
+                "doc",
+                &h.spool,
+                "job-aborted-by-system",
+                "already final",
+                0.1,
+                now_ts,
+            );
+        }
+        // Final state of `j_done` must remain `Completed` and printer must NOT be stopped.
+        assert_eq!(
+            h.jobs.read().unwrap().get(j_done).unwrap().state,
+            JobState::Completed
+        );
+        assert_eq!(
+            h.jobs.read().unwrap().get(j_done).unwrap().backend_pid,
+            None
+        );
+        assert_ne!(
+            h.registry.read().unwrap().find("pfin").unwrap().state,
+            pstate::STOPPED
+        );
+
+        // 3. `run_documents_blocking` honors pre-set `shutdown_flag` before spawning any document.
+        let doc_file = h.spool.join("d00011-001");
+        std::fs::write(&doc_file, b"x").unwrap();
+        let cfg_snap = Arc::clone(&h.sched.cfg.read().unwrap());
+        let job_snap = h.jobs.read().unwrap().get(j_done).unwrap().clone();
+        let base_spec = build_job_spec(
+            &job_snap,
+            &pfin,
+            &doc_file,
+            "text/plain",
+            "application/vnd.cups-raw",
+            &h.bin,
+            &cfg_snap,
+        );
+        let cost_guard = FilterCostGuard::try_acquire(Arc::clone(&h.metrics), 0).unwrap();
+        let params = JobRunParams {
+            job_id: j_done,
+            printer_name: "pfin".into(),
+            username: "alice".into(),
+            title: "doc".into(),
+            request_root: h.spool.clone(),
+            base_spec,
+            base_opts: SpawnOptions::default(),
+            docs: vec![JobDocument {
+                number: 1,
+                data_file: doc_file,
+                src_type: "text/plain".into(),
+                name: Some("doc-1".into()),
+                chain: Vec::new(),
+            }],
+            job_attrs: Vec::new(),
+            page_log_fmt: "%p %u %j".into(),
+            file_device_allowed: false,
+            kill_delay: Duration::from_millis(50),
+            cancel_flag: Arc::new(AtomicBool::new(false)),
+            shutdown_flag: Arc::new(AtomicBool::new(true)),
+            shutdown_kill_ms: Arc::new(AtomicU64::new(0)),
+            timeout_flag: Arc::new(AtomicBool::new(false)),
+            deferred_ppd: None,
+            _cost_guard: cost_guard,
+        };
+        assert!(matches!(
+            h.sched.run_documents_blocking(&params),
+            JobExecResult::Shutdown
+        ));
+
+        let _ = std::fs::remove_dir_all(&h.base);
+    }
+
+    #[test]
+    fn monitor_pipeline_handles_cancel_shutdown_timeout_during_filter_grace_and_drains_status() {
+        let h = setup_harness("mon_grace", 200, "abort-job");
+        let pmon = Printer::new("pmon", "fastbe://mon");
+        h.registry.write().unwrap().add(pmon.clone());
+        make_script(
+            &h.bin.join("filter").join("slowflt"),
+            "#!/bin/sh\nsleep 5\n",
+        );
+        make_script(&h.bin.join("backend").join("fastbe"), "#!/bin/sh\nexit 0\n");
+        let jid = add_job(&h, "pmon", &[("text/plain", b"payload\n")]);
+        let data_file = job::Job::data_path(&h.spool, jid, 1);
+        let cfg_snap = Arc::clone(&h.sched.cfg.read().unwrap());
+        let job_snap = h.jobs.read().unwrap().get(jid).unwrap().clone();
+
+        let chain = vec![mime_db::Conv {
+            src: "text/plain".into(),
+            dst: "application/vnd.cups-raw".into(),
+            cost: 10,
+            program: "slowflt".into(),
+        }];
+
+        // Exercise cancel, shutdown (with shutdown_kill_ms=0), and timeout during the
+        // post-backend-exit filter grace loop!
+        for mode in 0..3 {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<StatusMessage>(16);
+            let mut opts = SpawnOptions {
+                status_sync_tx: Some(tx),
+                sandbox: SandboxConfig {
+                    mode: Sandboxing::Off,
+                    ..SandboxConfig::default()
+                },
+                ..SpawnOptions::default()
+            };
+            let spec = build_job_spec(
+                &job_snap,
+                &pmon,
+                &data_file,
+                "text/plain",
+                "application/vnd.cups-raw",
+                &h.bin,
+                &cfg_snap,
+            );
+            apply_unprivileged_exec_adjustments(&spec, &mut opts, &chain, false);
+            let mut pipe = spec.spawn_with_options(&chain, &opts).unwrap();
+            opts.status_sync_tx = None;
+
+            let cancel = Arc::new(AtomicBool::new(false));
+            let shutdown = Arc::new(AtomicBool::new(false));
+            let timeout = Arc::new(AtomicBool::new(false));
+            let shut_ms = Arc::new(AtomicU64::new(0));
+
+            let target_flag = match mode {
+                0 => Arc::clone(&cancel),
+                1 => Arc::clone(&shutdown),
+                _ => Arc::clone(&timeout),
+            };
+            let trigger = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(80));
+                target_flag.store(true, Ordering::Release);
+            });
+
+            let outcome = h.sched.monitor_pipeline(
+                &mut pipe,
+                &rx,
+                jid,
+                "pmon",
+                "alice",
+                &[],
+                "%p %u %j",
+                &cancel,
+                &shutdown,
+                &shut_ms,
+                &timeout,
+                Duration::from_secs(2),
+            );
+            let _ = trigger.join();
+            match mode {
+                0 => assert!(matches!(outcome, MonitorOutcome::Canceled)),
+                1 => assert!(matches!(outcome, MonitorOutcome::Shutdown)),
+                _ => assert!(matches!(outcome, MonitorOutcome::TimedOut)),
+            }
+        }
+
+        // Exercise `drain_status_until_closed` delivering a status message before channel close.
+        let (tx, rx) = std::sync::mpsc::sync_channel::<StatusMessage>(8);
+        let sender = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(15));
+            let _ = tx.send(StatusMessage {
+                stage: "backend:fastbe".into(),
+                is_backend: true,
+                event: pipeline::StatusEvent::Log {
+                    severity: LogSeverity::Info,
+                    message: "final status drained".into(),
+                },
+                raw: "INFO: final status drained".into(),
+            });
+        });
+        h.sched.drain_status_until_closed(
+            &rx,
+            jid,
+            "pmon",
+            "alice",
+            &[],
+            "%p %u %j",
+            Duration::from_millis(300),
+        );
+        let _ = sender.join();
+
+        let _ = std::fs::remove_dir_all(&h.base);
+    }
 }

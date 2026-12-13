@@ -997,4 +997,96 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn json_event_formatter_visitor_and_unwritable_sink_fallback() {
+        use std::io::Write;
+        use std::sync::Mutex;
+
+        #[derive(Clone)]
+        struct BufWriter(Arc<Mutex<Vec<u8>>>);
+        impl Write for BufWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for BufWriter {
+            type Writer = Self;
+            fn make_writer(&'a self) -> Self::Writer {
+                self.clone()
+            }
+        }
+
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::fmt::Subscriber::builder()
+            .event_format(JsonEventFormatter)
+            .with_writer(BufWriter(Arc::clone(&captured)))
+            .finish();
+
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::info!(
+                user = "alice",
+                code = 200u16,
+                "printed ipp://bob:s3cr3t@host/p1\x1b[31m"
+            );
+            tracing::warn!(message = "str-msg", extra = "val", num = 7u32);
+            tracing::error!(k1 = 1u32, k2 = "two");
+        });
+
+        let out = String::from_utf8(captured.lock().unwrap().clone()).unwrap();
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), 3, "{out}");
+        assert!(lines[0].contains("user=alice"), "{}", lines[0]);
+        assert!(lines[0].contains("code=200"), "{}", lines[0]);
+        assert!(!lines[0].contains("s3cr3t"), "{}", lines[0]);
+        assert!(!lines[0].contains('\x1b'), "{}", lines[0]);
+        assert!(lines[1].contains("str-msg"), "{}", lines[1]);
+        assert!(lines[1].contains("extra=val"), "{}", lines[1]);
+        assert!(lines[1].contains("num=7"), "{}", lines[1]);
+        assert!(lines[2].contains("k1=1"), "{}", lines[2]);
+        assert!(lines[2].contains("k2=two"), "{}", lines[2]);
+
+        // `None` error_log / access_log fall back to stderr sink (`build_sink` default_stderr=true).
+        let mut cfg = Config {
+            cupsd: cups_config::CupsdConfig::defaults(),
+            files: cups_config::CupsFilesConfig::defaults(),
+        };
+        cfg.files.error_log = None;
+        cfg.files.access_log = None;
+        cfg.files.page_log = None;
+        let logger = build_logger(&cfg, LogFormat::Text);
+        assert_eq!(logger.error.path(), Path::new("/dev/stderr"));
+        assert_eq!(logger.access.path(), Path::new("/dev/stderr"));
+
+        // Unwritable error_log (existing directory) triggers stderr fallback in both Json and Text modes.
+        let dir = tmp_dir("fallback_err");
+        let dir_as_file = dir.join("not_a_file");
+        std::fs::create_dir_all(&dir_as_file).unwrap();
+        cfg.cupsd.log_level = CfgLogLevel::Debug2;
+        cfg.files.error_log = Some(dir_as_file.to_string_lossy().into_owned());
+        cfg.files.access_log = Some("none".into());
+
+        let mgr_json = LogManager::new(&cfg, LogFormat::Json, true);
+        for lvl in [
+            Level::Emergency,
+            Level::Alert,
+            Level::Crit,
+            Level::Error,
+            Level::Warn,
+            Level::Notice,
+            Level::Info,
+            Level::Debug,
+            Level::Debug2,
+        ] {
+            mgr_json.err(lvl, "json fallback check");
+        }
+        let mgr_text = LogManager::new(&cfg, LogFormat::Text, true);
+        mgr_text.err(Level::Error, "text fallback check");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

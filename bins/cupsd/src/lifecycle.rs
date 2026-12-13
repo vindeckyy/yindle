@@ -2796,4 +2796,283 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn resolve_lock_dir_fallbacks_and_daemon_lock_error_paths() {
+        let base = tmp_dir("lockdir_fb");
+        let file_blocker = base.join("blocker_file");
+        std::fs::write(&file_blocker, b"x").unwrap();
+        let cache = base.join("cache");
+        let server_root = base.join("etc");
+
+        let mut cfg = Config {
+            cupsd: cups_config::CupsdConfig::defaults(),
+            files: cups_config::CupsFilesConfig::defaults(),
+        };
+        // Uncreatable StateDir (under regular file) falls back to CacheDir.
+        cfg.files.state_dir = Some(file_blocker.join("state").to_string_lossy().into_owned());
+        cfg.files.state_dir_explicit = true;
+        cfg.files.cache_dir = Some(cache.to_string_lossy().into_owned());
+        cfg.files.cache_dir_explicit = true;
+        assert_eq!(resolve_lock_dir(&cfg, &server_root), cache);
+
+        // Uncreatable StateDir AND CacheDir falls back to server_root.
+        cfg.files.cache_dir = Some(file_blocker.join("cache").to_string_lossy().into_owned());
+        assert_eq!(resolve_lock_dir(&cfg, &server_root), server_root);
+
+        // DaemonLock::acquire returns error when parent is a file (ENOTDIR) or missing dir.
+        assert!(DaemonLock::acquire(&file_blocker).is_err());
+        assert!(DaemonLock::acquire(&base.join("does-not-exist")).is_err());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[allow(clippy::too_many_lines)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn lifecycle_reconcile_edge_cases_tls_reload_warnings_and_drain_timeout() {
+        use std::os::unix::net::UnixListener as StdUnixListener;
+
+        let base = tmp_dir("lc_edges");
+        let paths = write_test_tree(&base, "");
+
+        // 1. Seed malformed printers.conf, malformed subscriptions.conf, and dir-as-mime.types
+        // to cover startup warning paths, plus `CreateSelfSignedCerts No` and empty `Listen`
+        // with systemd-activated TCP + Unix listeners.
+        std::fs::write(base.join("etc").join("printers.conf"), "<Printer bad\n").unwrap();
+        std::fs::write(
+            base.join("etc").join("subscriptions.conf"),
+            "<Subscription bad\n",
+        )
+        .unwrap();
+        std::fs::remove_file(base.join("data").join("mime").join("mime.types")).unwrap();
+        std::fs::create_dir_all(base.join("data").join("mime").join("mime.types")).unwrap();
+
+        let files_txt = std::fs::read_to_string(&paths.cups_files_conf).unwrap();
+        let files_no_self = format!("{files_txt}\nCreateSelfSignedCerts No\n");
+        std::fs::write(&paths.cups_files_conf, &files_no_self).unwrap();
+        let act_tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let act_port = act_tcp.local_addr().unwrap().port();
+        let act_unix_path = base.join("run").join("act.sock");
+        let act_unix = StdUnixListener::bind(&act_unix_path).unwrap();
+        std::fs::write(
+            &paths.cupsd_conf,
+            format!(
+                "LogLevel info\nListen 127.0.0.1:{act_port}\nListen {}\nBrowsing No\n<Location />\n  Order allow,deny\n  Allow from 127.0.0.1\n</Location>\n",
+                act_unix_path.display()
+            ),
+        )
+        .unwrap();
+        let loaded = cups_config::load(&paths);
+        assert!(loaded.ok);
+
+        let daemon = start_daemon_with_activated(
+            loaded.config,
+            &CliArgs::default(),
+            paths.clone(),
+            DaemonRuntimeOptions {
+                housekeeping_interval: Duration::from_millis(50),
+                drain_timeout: Duration::from_millis(80),
+                echo_stderr: false,
+                on_demand: false,
+                watchdog_usec: None,
+            },
+            vec![OwnedFd::from(act_tcp), OwnedFd::from(act_unix)],
+        )
+        .await
+        .unwrap();
+        assert_eq!(daemon.active_tcp_listeners().len(), 1);
+        assert_eq!(daemon.active_unix_paths().len(), 1);
+        assert!(daemon.state.current_tls().is_none());
+
+        // Reconciling an empty listener list keeps systemd-activated TCP + Unix sockets.
+        let mut empty_act_cfg = (*daemon.state.current_cfg()).clone();
+        empty_act_cfg.cupsd.listeners.clear();
+        daemon
+            .reconcile_listeners(&empty_act_cfg, false, false)
+            .unwrap();
+        assert_eq!(daemon.active_tcp_listeners().len(), 1);
+        assert_eq!(daemon.active_unix_paths().len(), 1);
+
+        // Reload logs MIME warning and runs `init_tls_with_info` -> Ok((None, false)).
+        daemon.reload().unwrap();
+        assert_eq!(daemon.active_tcp_listeners().len(), 1);
+        assert_eq!(daemon.active_unix_paths().len(), 1);
+
+        // Reload with CreateSelfSignedCerts Yes initializes TLS for the first time on reload
+        // and commits `staged_new_tls`.
+        std::fs::write(
+            &paths.cups_files_conf,
+            format!("{files_txt}\nCreateSelfSignedCerts Yes\n"),
+        )
+        .unwrap();
+        daemon.reload().unwrap();
+        assert!(daemon.state.current_tls().is_some());
+
+        // Hold a ClientGuard across shutdown so `shutdown_inner` hits drain timeout cleanly.
+        let guard = crate::server::ClientGuard::try_acquire(
+            Arc::clone(&daemon.state),
+            "127.0.0.1".parse().unwrap(),
+        )
+        .unwrap();
+        daemon.shutdown().await;
+        drop(guard);
+
+        // 2. Test `reconcile_listeners` edge cases on a fresh non-activated daemon.
+        let base2 = tmp_dir("lc_reconcile");
+        let paths2 = write_test_tree(&base2, "");
+        // Make `subscriptions.conf` a directory so `load_file` returns `Err` on startup.
+        std::fs::create_dir_all(base2.join("etc").join("subscriptions.conf")).unwrap();
+        let p1 = free_tcp_port();
+        std::fs::write(
+            &paths2.cupsd_conf,
+            format!(
+                "LogLevel info\nListen 127.0.0.1:{p1}\nBrowsing No\n<Location />\n  Order allow,deny\n  Allow from 127.0.0.1\n</Location>\n"
+            ),
+        )
+        .unwrap();
+        let loaded2 = cups_config::load(&paths2);
+        let d2 = start_daemon(
+            loaded2.config,
+            &CliArgs::default(),
+            paths2.clone(),
+            DaemonRuntimeOptions {
+                housekeeping_interval: Duration::from_millis(50),
+                drain_timeout: Duration::from_millis(100),
+                echo_stderr: false,
+                on_demand: false,
+                watchdog_usec: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        // 2a. `SSLListen` when `has_tls == false` fails closed.
+        let mut ssl_cfg = (*d2.state.current_cfg()).clone();
+        ssl_cfg.cupsd.listeners = vec![cups_config::Listener {
+            addr: ListenAddr::Tcp(format!("127.0.0.1:{}", free_tcp_port()).parse().unwrap()),
+            ssl: true,
+        }];
+        assert!(d2.reconcile_listeners(&ssl_cfg, false, false).is_err());
+
+        // 2b. Zero listeners -> AddrNotAvailable.
+        let mut empty_cfg = (*d2.state.current_cfg()).clone();
+        empty_cfg.cupsd.listeners.clear();
+        let err = d2.reconcile_listeners(&empty_cfg, true, false).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AddrNotAvailable);
+
+        // 2c. Conflicting SSL mode on the same kept TCP listener -> InvalidInput.
+        let mut conflict_kept = (*d2.state.current_cfg()).clone();
+        conflict_kept.cupsd.listeners = vec![
+            cups_config::Listener {
+                addr: ListenAddr::Tcp(format!("127.0.0.1:{p1}").parse().unwrap()),
+                ssl: false,
+            },
+            cups_config::Listener {
+                addr: ListenAddr::Tcp(format!("127.0.0.1:{p1}").parse().unwrap()),
+                ssl: true,
+            },
+        ];
+        assert_eq!(
+            d2.reconcile_listeners(&conflict_kept, true, false)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+
+        // 2d. Phase A covered TCP: wildcard + specific with same SSL succeeds; opposite SSL fails.
+        let p2 = free_tcp_port();
+        let mut cov_ok = (*d2.state.current_cfg()).clone();
+        cov_ok.cupsd.listeners = vec![
+            cups_config::Listener {
+                addr: ListenAddr::Tcp(format!("0.0.0.0:{p2}").parse().unwrap()),
+                ssl: false,
+            },
+            cups_config::Listener {
+                addr: ListenAddr::Tcp(format!("127.0.0.1:{p2}").parse().unwrap()),
+                ssl: false,
+            },
+        ];
+        d2.reconcile_listeners(&cov_ok, true, false).unwrap();
+
+        let p3 = free_tcp_port();
+        let mut cov_conflict = (*d2.state.current_cfg()).clone();
+        cov_conflict.cupsd.listeners = vec![
+            cups_config::Listener {
+                addr: ListenAddr::Tcp(format!("0.0.0.0:{p3}").parse().unwrap()),
+                ssl: false,
+            },
+            cups_config::Listener {
+                addr: ListenAddr::Tcp(format!("127.0.0.1:{p3}").parse().unwrap()),
+                ssl: true,
+            },
+        ];
+        assert_eq!(
+            d2.reconcile_listeners(&cov_conflict, true, false)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+
+        // 2e. Dual-family group bind failure when BOTH IPv4 and IPv6 fail to bind.
+        let blocker_v4 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let busy_port = blocker_v4.local_addr().unwrap().port();
+        let _blocker_v6 = std::net::TcpListener::bind(format!("[::1]:{busy_port}")).ok();
+        let mut dual_fail = (*d2.state.current_cfg()).clone();
+        dual_fail.cupsd.listeners = vec![
+            cups_config::Listener {
+                addr: ListenAddr::Tcp(format!("127.0.0.1:{busy_port}").parse().unwrap()),
+                ssl: false,
+            },
+            cups_config::Listener {
+                addr: ListenAddr::Tcp(format!("[::1]:{busy_port}").parse().unwrap()),
+                ssl: false,
+            },
+        ];
+        assert!(d2.reconcile_listeners(&dual_fail, true, false).is_err());
+
+        // 2f. Phase A Unix bind error rolls back earlier newly bound Unix socket.
+        let rollback_sock = base2.join("run").join("rollback.sock");
+        let bad_unix = base2.join("etc").join("cupsd.conf"); // existing regular file -> bind fails
+        let mut unix_rb = (*d2.state.current_cfg()).clone();
+        unix_rb.cupsd.listeners = vec![
+            cups_config::Listener {
+                addr: ListenAddr::Unix(rollback_sock.clone()),
+                ssl: false,
+            },
+            cups_config::Listener {
+                addr: ListenAddr::Unix(bad_unix),
+                ssl: false,
+            },
+        ];
+        assert!(d2.reconcile_listeners(&unix_rb, true, false).is_err());
+        assert!(
+            !rollback_sock.exists(),
+            "failed Unix bind must roll back earlier newly created Unix socket"
+        );
+
+        d2.shutdown().await;
+
+        // 3. `run_daemon_with_signals` startup error path (also exercises `ActivatedFd` mapping).
+        let mut fail_cfg = cups_config::load(&paths2).config;
+        fail_cfg.files.create_self_signed_certs = false;
+        fail_cfg.files.server_keychain =
+            Some(base2.join("empty_ssl").to_string_lossy().into_owned());
+        fail_cfg.files.server_keychain_explicit = true;
+        fail_cfg.cupsd.listeners = vec![cups_config::Listener {
+            addr: ListenAddr::Tcp(format!("127.0.0.1:{}", free_tcp_port()).parse().unwrap()),
+            ssl: true,
+        }];
+        let dummy_tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let code = run_daemon_with_signals(
+            fail_cfg,
+            CliArgs::default(),
+            paths2,
+            vec![OwnedFd::from(dummy_tcp)],
+        )
+        .await;
+        assert_eq!(code, std::process::ExitCode::from(1));
+
+        let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::remove_dir_all(&base2);
+    }
 }
