@@ -66,9 +66,12 @@ pub struct CliArgs {
     pub cupsd_conf: Option<PathBuf>,
     /// Explicit `-s <cups-files.conf>` path (honored even when `-c` is also given).
     pub cups_files_conf: Option<PathBuf>,
-    /// `-f` foreground mode (stay attached to terminal/supervisor).
+    /// `-f` foreground mode (stay attached to terminal/supervisor; echoes error logs to stderr).
+    /// Yindle always stays in the foreground (never forks/daemonizes); `-f` explicitly
+    /// enables stderr log echoing for compatibility with CUPS/systemd unit invocations.
     pub foreground: bool,
-    /// `-F` foreground without detaching stdio/process group.
+    /// `-F` foreground without detaching stdio/process group (compatibility flag; also
+    /// enables stderr log echoing alongside `foreground`).
     pub foreground_no_detach: bool,
     /// `-l` on-demand / socket-activation mode (enables `IdleExitTimeout`).
     pub on_demand: bool,
@@ -101,8 +104,8 @@ pub fn usage() -> &'static str {
      Options:\n\
      \x20 -c <config-file>         Load the specified cupsd.conf configuration file.\n\
      \x20 -s <files-config>        Load the specified cups-files.conf file.\n\
-     \x20 -f                       Run in the foreground.\n\
-     \x20 -F                       Run in the foreground without detaching.\n\
+     \x20 -f                       Run in the foreground and echo error logs to stderr (compatibility; yindle never daemonizes).\n\
+     \x20 -F                       Run in the foreground without detaching stdio (compatibility; echoes error logs to stderr).\n\
      \x20 -l                       On-demand mode (socket activation / IdleExitTimeout).\n\
      \x20 -t                       Test configuration syntax and exit.\n\
      \x20 --check-config           Run migration & security configuration audit and exit.\n\
@@ -235,10 +238,17 @@ pub fn resolve_paths(args: &CliArgs) -> Paths {
 }
 
 /// Determine effective runtime `ServerRoot`: prefers explicit `ServerRoot` from
-/// `cups-files.conf` when loaded, otherwise falls back to `paths.server_root`.
+/// `cups-files.conf` (honoring `server_root_explicit` even when set to `/etc/cups`
+/// under a custom `-c`/`-s` path, `BUG-115`), otherwise falls back to `paths.server_root`.
 #[must_use]
 pub fn effective_server_root(cfg: &cups_config::Config, paths: &Paths) -> PathBuf {
-    if paths.cups_files_conf.is_file() {
+    if cfg.files.server_root_explicit {
+        if let Some(ref configured) = cfg.files.server_root {
+            if !configured.is_empty() {
+                return PathBuf::from(configured);
+            }
+        }
+    } else if paths.cups_files_conf.is_file() {
         if let Some(ref configured) = cfg.files.server_root {
             if configured != "/etc/cups" || paths.server_root == Path::new("/etc/cups") {
                 return PathBuf::from(configured);
@@ -666,5 +676,35 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&clean_dir);
+    }
+
+    #[test]
+    fn bug115_effective_server_root_honors_explicit_etc_cups_under_custom_conf() {
+        let dir = tmp_dir("explicit_root");
+        let cupsd_c = dir.join("cupsd.conf");
+        let files_c = dir.join("cups-files.conf");
+        std::fs::write(&cupsd_c, "LogLevel info\n").unwrap();
+        std::fs::write(&files_c, "ServerRoot /etc/cups\n").unwrap();
+
+        let args = CliArgs {
+            cupsd_conf: Some(cupsd_c.clone()),
+            cups_files_conf: Some(files_c.clone()),
+            ..CliArgs::default()
+        };
+        let paths = resolve_paths(&args);
+        let loaded = cups_config::load(&paths);
+        assert!(loaded.config.files.server_root_explicit);
+        assert_eq!(
+            effective_server_root(&loaded.config, &paths),
+            PathBuf::from("/etc/cups")
+        );
+
+        // When ServerRoot is omitted in cups-files.conf, custom -c directory wins.
+        std::fs::write(&files_c, "SystemGroup lpadmin\n").unwrap();
+        let loaded_implicit = cups_config::load(&paths);
+        assert!(!loaded_implicit.config.files.server_root_explicit);
+        assert_eq!(effective_server_root(&loaded_implicit.config, &paths), dir);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

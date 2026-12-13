@@ -231,19 +231,71 @@ impl Metrics {
         }
     }
 
-    /// Increment active client count.
+    /// Increment active client count unconditionally.
     pub fn inc_active_clients(&self) -> i64 {
-        self.active_clients.fetch_add(1, Ordering::AcqRel) + 1
+        let mut cur = self.active_clients.load(Ordering::Acquire);
+        loop {
+            let next = cur.max(0).saturating_add(1);
+            match self.active_clients.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return next,
+                Err(actual) => cur = actual,
+            }
+        }
     }
 
-    /// Decrement active client count (clamped at 0).
-    pub fn dec_active_clients(&self) -> i64 {
-        let prev = self.active_clients.fetch_sub(1, Ordering::AcqRel);
-        if prev <= 1 {
-            self.active_clients.store(0, Ordering::Release);
-            0
+    /// Atomically increment active client count only if `max_clients == 0`
+    /// (unlimited) or current active clients is strictly below `max_clients`
+    /// (`BUG-80`: enforces `MaxClients` across `SIGHUP` reloads without
+    /// replacing permit counters).
+    pub fn try_inc_active_clients(&self, max_clients: usize) -> Option<i64> {
+        let limit = if max_clients == 0 {
+            None
         } else {
-            prev - 1
+            Some(i64::try_from(max_clients).unwrap_or(i64::MAX))
+        };
+        let mut cur = self.active_clients.load(Ordering::Acquire);
+        loop {
+            let base = cur.max(0);
+            if let Some(lim) = limit {
+                if base >= lim {
+                    return None;
+                }
+            }
+            let next = base.saturating_add(1);
+            match self.active_clients.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(next),
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    /// Decrement active client count via saturating CAS loop (clamped at 0; `BUG-25`).
+    pub fn dec_active_clients(&self) -> i64 {
+        let mut cur = self.active_clients.load(Ordering::Acquire);
+        loop {
+            if cur <= 0 {
+                return 0;
+            }
+            let next = cur - 1;
+            match self.active_clients.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return next,
+                Err(actual) => cur = actual,
+            }
         }
     }
 
@@ -761,5 +813,44 @@ mod tests {
         assert_eq!(escape_prom_label("a\"b\\c\n\rd"), "a\\\"b\\\\c\\nd");
         let def = Metrics::default();
         assert_eq!(def.filter_limit(), 0);
+    }
+
+    #[test]
+    fn bug25_bug80_concurrent_active_clients_cas_and_max_clients_cap() {
+        let m = Arc::new(Metrics::new(0));
+        // Underflow saturates cleanly at 0.
+        assert_eq!(m.dec_active_clients(), 0);
+        assert_eq!(m.active_clients(), 0);
+
+        // Concurrent inc/dec stress: count must never drift or reset under contention.
+        let mut threads = Vec::new();
+        for _ in 0..8 {
+            let mm = Arc::clone(&m);
+            threads.push(std::thread::spawn(move || {
+                for _ in 0..500 {
+                    let after_inc = mm.inc_active_clients();
+                    assert!(after_inc >= 1);
+                    let _ = mm.dec_active_clients();
+                }
+            }));
+        }
+        for t in threads {
+            t.join().unwrap();
+        }
+        assert_eq!(m.active_clients(), 0);
+
+        // BUG-80: `try_inc_active_clients` enforces cap atomically without drift.
+        assert_eq!(m.try_inc_active_clients(2), Some(1));
+        assert_eq!(m.try_inc_active_clients(2), Some(2));
+        assert_eq!(m.try_inc_active_clients(2), None);
+        assert_eq!(m.active_clients(), 2);
+        assert_eq!(m.dec_active_clients(), 1);
+        assert_eq!(m.try_inc_active_clients(2), Some(2));
+        // Cap 0 means unlimited.
+        assert_eq!(m.try_inc_active_clients(0), Some(3));
+        assert_eq!(m.dec_active_clients(), 2);
+        assert_eq!(m.dec_active_clients(), 1);
+        assert_eq!(m.dec_active_clients(), 0);
+        assert_eq!(m.dec_active_clients(), 0);
     }
 }

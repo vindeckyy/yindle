@@ -18,7 +18,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Read};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -33,14 +33,14 @@ use cups_config::{
 };
 use cups_dbus::Notifier;
 use cups_log::{AccessCategory, AuditEvent, AuditOutcome, Level};
-use cups_tls::{ClientAuth, ReloadableTls, TlsConfig};
+use cups_tls::{ClientAuth, ClientCertIdentity, ReloadableTls, TlsConfig};
 use dnssd::Advertiser;
 use events::Subscriptions;
 use httpd::{
     BodyPolicy, ConnectionOutcome, HostValidator, HttpVersion, Method, PrecheckDecision,
     PrefixedStream, Request, Response, ServerConfig, StatusCode,
 };
-use ipp_codec::{ops::op, ops::status, DecodeLimits};
+use ipp_codec::{ops::op, ops::status, tags, DecodeLimits, Value};
 use job::Jobs;
 use mime_db::MimeDb;
 use printer::Registry;
@@ -49,10 +49,17 @@ use tokio::net::{TcpListener, UnixListener};
 use tokio::sync::{watch, Notify, OwnedSemaphorePermit, Semaphore};
 
 use crate::cgi::{self, CgiContext, DEFAULT_CGI_TIMEOUT};
-use crate::logging::{classify_ipp_op, emit_dbus_event, LogManager};
+use crate::logging::{classify_ipp_op, emit_dbus_event_for_config, LogManager};
 use crate::metrics::Metrics;
 use crate::scheduler::Scheduler;
-use crate::web;
+use crate::web::{self, WebRequestContext};
+
+/// Maximum IPP attribute-header prefix buffered when streaming a disk-spooled
+/// IPP request (`BUG-22`).
+const MAX_IPP_HEADER_BYTES: usize = 4 * 1024 * 1024;
+
+/// Maximum request body size read into memory for CGI `POST` scripts (`BUG-22`).
+const MAX_CGI_BODY_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Timeout applied to every TLS handshake (`SSLListen` and RFC 2817 upgrade).
 pub const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -89,13 +96,14 @@ fn canonical_source_prefix(addr: IpAddr) -> IpAddr {
     }
 }
 
-/// Source identity for auth throttling and concurrency limiting.
+/// Source identity for auth throttling, per-host client limits, and
+/// concurrency limiting (`AUTH-04`, `BUG-72`).
 ///
 /// Unix-socket connections key by kernel `SO_PEERCRED` UID so one local user
-/// cannot lock out another local user (AUTH-04); TCP connections key by
+/// cannot lock out root or another local user; TCP connections key by
 /// canonical source prefix (IPv4 `/32` or IPv6 `/64`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) enum ThrottleSource {
+pub enum ThrottleSource {
     PeerUid(u32),
     Ip(IpAddr),
 }
@@ -463,11 +471,36 @@ pub struct DaemonState {
     pub scheduler: Arc<Scheduler>,
     pub server_root: Arc<RwLock<PathBuf>>,
     pub clients_sem: Arc<RwLock<Option<Arc<Semaphore>>>>,
-    pub host_clients: Arc<Mutex<HashMap<IpAddr, usize>>>,
+    pub host_clients: Arc<Mutex<HashMap<ThrottleSource, usize>>>,
     pub clients_drained: Arc<Notify>,
+    pub shutdown_tx: watch::Sender<bool>,
+    pub client_tasks: Arc<Mutex<Vec<tokio::task::AbortHandle>>>,
 }
 
 impl DaemonState {
+    /// Track a newly spawned client connection task and prune finished handles
+    /// so graceful shutdown can abort any hung keep-alive/client tasks before
+    /// final `flush_state()` (`BUG-81`).
+    pub fn register_client_task(&self, handle: tokio::task::AbortHandle) {
+        let mut tasks = self
+            .client_tasks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        tasks.retain(|h| !h.is_finished());
+        tasks.push(handle);
+    }
+
+    /// Abort every still-running client connection task during final shutdown
+    /// (`BUG-81`).
+    pub fn abort_all_client_tasks(&self) {
+        let mut tasks = self
+            .client_tasks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for handle in tasks.drain(..) {
+            handle.abort();
+        }
+    }
     /// Current configuration generation counter (incremented on every SIGHUP reload).
     #[must_use]
     pub fn config_generation(&self) -> u64 {
@@ -581,10 +614,12 @@ pub fn build_host_validator(cfg: &Config) -> HostValidator {
 /// Build a hardened [`httpd::ServerConfig`] from `cfg`.
 #[must_use]
 pub fn build_server_config(cfg: &Config) -> ServerConfig {
+    // BUG-73: Saturate to `usize::MAX` on 32-bit overflow rather than turning
+    // `.ok()` into `None` (unlimited).
     let max_body = if cfg.cupsd.max_request_size == 0 {
         Some(httpd::DEFAULT_MAX_BODY)
     } else {
-        usize::try_from(cfg.cupsd.max_request_size).ok()
+        Some(usize::try_from(cfg.cupsd.max_request_size).unwrap_or(usize::MAX))
     };
     let request_root = PathBuf::from(
         cfg.files
@@ -597,7 +632,8 @@ pub fn build_server_config(cfg: &Config) -> ServerConfig {
         .temp_dir
         .as_deref()
         .map_or_else(|| request_root.join("tmp"), PathBuf::from);
-    let _ = std::fs::create_dir_all(&temp_dir);
+    // CRYPTO-34: Create temp spool directory with restrictive 0700 mode.
+    let _ = sys::create_dir_all_secure(&temp_dir, 0o700);
 
     let idle_secs = u64::try_from(cfg.cupsd.timeout.clamp(5, 3600)).unwrap_or(300);
     let idle_timeout = Duration::from_secs(idle_secs);
@@ -748,8 +784,100 @@ pub fn validate_mtls_listeners(cfg: &Config, mtls_required: bool) -> io::Result<
     Ok(())
 }
 
-/// Convert `cups_config::TlsOptions` + optional mTLS CA path into [`cups_tls::TlsConfig`],
-/// validating through [`TlsConfig::from_ssl_options_str`].
+fn resolve_mtls_crl_env() -> io::Result<Option<PathBuf>> {
+    let raw = read_env_pair("YINDLE_MTLS_CRL", "PRESSWORK_MTLS_CRL")?;
+    Ok(raw
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from))
+}
+
+fn validate_optional_client_crl(path: &Path) -> Result<bool, String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if !meta.file_type().is_file() {
+                return Err(format!(
+                    "invalid client CRL {}: must be a regular non-symlink file",
+                    path.display()
+                ));
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => {
+            return Err(format!(
+                "unable to inspect client CRL {}: {e}",
+                path.display()
+            ));
+        }
+    }
+
+    let file = sys::open_readonly_nofollow(path)
+        .map_err(|e| format!("unable to safely open client CRL {}: {e}", path.display()))?;
+    let mut pem = Vec::new();
+    let max_bytes = 4 * 1024 * 1024usize;
+    if let Err(e) = file.take((max_bytes + 1) as u64).read_to_end(&mut pem) {
+        return Err(format!("unable to read client CRL {}: {e}", path.display()));
+    }
+    if pem.len() > max_bytes {
+        return Err(format!(
+            "invalid client CRL {}: exceeds 4 MiB limit",
+            path.display()
+        ));
+    }
+
+    cups_tls::validate_client_crl_pem(&pem)
+        .map_err(|e| format!("invalid client CRL {}: {e}", path.display()))?;
+    Ok(true)
+}
+
+/// Return `true` when `cfg` requires TLS to operate safely (`CRYPTO-27`):
+/// any `SSLListen`/`SSLPort`, `DefaultEncryption Required|Always`, or any
+/// `<Location>` / `<Policy>` `<Limit>` with `Encryption Required|Always`.
+#[must_use]
+pub fn config_requires_tls(cfg: &Config) -> bool {
+    if cfg.cupsd.listeners.iter().any(|l| l.ssl) {
+        return true;
+    }
+    if matches!(
+        cfg.cupsd.default_encryption,
+        Encryption::Required | Encryption::Always
+    ) {
+        return true;
+    }
+    if cfg
+        .cupsd
+        .locations
+        .iter()
+        .any(|l| matches!(l.encryption, Encryption::Required | Encryption::Always))
+    {
+        return true;
+    }
+    cfg.cupsd.policies.iter().any(|pol| {
+        pol.ops
+            .iter()
+            .any(|op| matches!(op.loc.encryption, Encryption::Required | Encryption::Always))
+    })
+}
+
+/// Build the deduplicated SAN list for self-signed TLS certificate generation
+/// (`CRYPTO-38`), including `cn`, loopback entries, and explicit `ServerAlias`es.
+#[must_use]
+pub(crate) fn self_signed_sans_for_cfg(cfg: &Config, cn: &str) -> Vec<String> {
+    cups_tls::build_self_signed_sans(cn, &cfg.cupsd.server_aliases, true)
+}
+
+/// Return the RFC 2817 `Upgrade:` header token matching `SSLOptions` (`CRYPTO-45`).
+#[must_use]
+fn tls_upgrade_token_for_cfg(cfg: &Config) -> &'static str {
+    httpd::tls_upgrade_token(matches!(
+        cfg.cupsd.tls_options.min_version,
+        CfgTlsVersion::V1_3 | CfgTlsVersion::Max
+    ))
+}
+
+/// Convert `cups_config::TlsOptions` + optional mTLS CA/CRL paths into
+/// [`cups_tls::TlsConfig`], validating through [`TlsConfig::from_ssl_options_str`].
 pub fn build_tls_config(opts: &TlsOptions, ssl_dir: &Path) -> io::Result<TlsConfig> {
     build_tls_config_with_mtls(opts, ssl_dir, resolve_mtls_env()?, false, false)
 }
@@ -778,6 +906,24 @@ fn build_tls_config_with_mtls(
     is_reload: bool,
     prev_client_ca_active: bool,
 ) -> io::Result<TlsConfig> {
+    build_tls_config_with_mtls_and_crl(
+        opts,
+        ssl_dir,
+        mtls_env,
+        resolve_mtls_crl_env()?,
+        is_reload,
+        prev_client_ca_active,
+    )
+}
+
+fn build_tls_config_with_mtls_and_crl(
+    opts: &TlsOptions,
+    ssl_dir: &Path,
+    mtls_env: Option<(PathBuf, bool)>,
+    mtls_crl_env: Option<PathBuf>,
+    is_reload: bool,
+    prev_client_ca_active: bool,
+) -> io::Result<TlsConfig> {
     let mut tokens: Vec<&'static str> = Vec::new();
     match opts.min_version {
         CfgTlsVersion::V1_3 | CfgTlsVersion::Max => tokens.push("MinTLS1.3"),
@@ -788,7 +934,15 @@ fn build_tls_config_with_mtls(
         CfgTlsVersion::V1_3 => tokens.push("MaxTLS1.3"),
         CfgTlsVersion::V1_0 => tokens.push("MaxTLS1.0"),
         CfgTlsVersion::V1_1 => tokens.push("MaxTLS1.1"),
-        CfgTlsVersion::Ssl3 | CfgTlsVersion::Max => {}
+        // CRYPTO-27: Reject programmatic `Ssl3` explicitly rather than silently
+        // leaving max version unconstrained (TLS 1.3).
+        CfgTlsVersion::Ssl3 => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "SSLv3 is unsupported; minimum allowed TLS version is TLS 1.2",
+            ));
+        }
+        CfgTlsVersion::Max => {}
     }
     if opts.deny_cbc {
         tokens.push("DenyCBC");
@@ -831,6 +985,46 @@ fn build_tls_config_with_mtls(
             }
         }
     }
+
+    // CRYPTO-23: Wire explicit (`YINDLE_MTLS_CRL` / `PRESSWORK_MTLS_CRL`) or
+    // auto-discovered `{ssl_dir}/client-crl.pem` revocation lists into mTLS.
+    if let Some(crl_path) = mtls_crl_env {
+        if tls_cfg.client_auth == ClientAuth::None {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "YINDLE_MTLS_CRL/PRESSWORK_MTLS_CRL requires client certificate verification (YINDLE_MTLS_CA or client-ca.pem)",
+            ));
+        }
+        match validate_optional_client_crl(&crl_path) {
+            Ok(true) => {
+                tls_cfg = tls_cfg.with_client_crl_file(crl_path);
+            }
+            Ok(false) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("configured client CRL {} not found", crl_path.display()),
+                ));
+            }
+            Err(msg) => {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, msg));
+            }
+        }
+    } else if tls_cfg.client_auth != ClientAuth::None {
+        let default_crl = ssl_dir.join("client-crl.pem");
+        match validate_optional_client_crl(&default_crl) {
+            Ok(true) => {
+                tls_cfg = tls_cfg.with_client_crl_file(default_crl);
+            }
+            Ok(false) => {}
+            Err(msg) => {
+                if is_reload || matches!(tls_cfg.client_auth, ClientAuth::RequiredCaFile(_)) {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, msg));
+                }
+                tracing::error!("{msg}");
+            }
+        }
+    }
+
     Ok(tls_cfg)
 }
 
@@ -876,12 +1070,17 @@ fn init_tls_with_mtls(
 ) -> io::Result<(Option<ReloadableTls>, bool)> {
     let ssl_dir = effective_ssl_dir(cfg, server_root);
     let cn = cfg.cupsd.server_name.clone().unwrap_or_else(local_hostname);
-    let has_ssl_listener = cfg.cupsd.listeners.iter().any(|l| l.ssl);
+    let sans = self_signed_sans_for_cfg(cfg, &cn);
 
     let mtls_env = mtls_env_res.inspect_err(|e| {
         log.err(Level::Error, format!("Invalid mTLS configuration: {e}"));
     })?;
+    let mtls_configured = mtls_env.is_some();
     let mtls_required = mtls_env.as_ref().is_some_and(|(_, require)| *require);
+    // CRYPTO-27: Fail closed whenever TLS is required by SSLListen,
+    // DefaultEncryption / <Location> / <Policy> Encryption Required|Always,
+    // or an explicitly configured YINDLE_MTLS_CA.
+    let tls_required = config_requires_tls(cfg) || mtls_configured;
     validate_mtls_listeners(cfg, mtls_required).inspect_err(|e| {
         log.err(Level::Error, format!("{e}"));
     })?;
@@ -901,7 +1100,7 @@ fn init_tls_with_mtls(
     ) {
         Ok(c) => c,
         Err(e) => {
-            if has_ssl_listener || mtls_required {
+            if tls_required {
                 return Err(e);
             }
             log.err(
@@ -913,8 +1112,14 @@ fn init_tls_with_mtls(
     };
     let client_ca_active = tls_cfg.client_auth != ClientAuth::None;
 
-    match ReloadableTls::load_or_create(&ssl_dir, &cn, cfg.files.create_self_signed_certs, tls_cfg)
-    {
+    // CRYPTO-38: Generate/load server identity with loopback + ServerAlias SANs.
+    match ReloadableTls::load_or_create_with_sans(
+        &ssl_dir,
+        &cn,
+        &sans,
+        cfg.files.create_self_signed_certs,
+        tls_cfg,
+    ) {
         Ok(handle) => {
             log.err(
                 Level::Info,
@@ -923,7 +1128,7 @@ fn init_tls_with_mtls(
             Ok((Some(handle), client_ca_active))
         }
         Err(e) => {
-            if has_ssl_listener || mtls_required {
+            if tls_required {
                 log.err(
                     Level::Error,
                     format!("TLS required by configuration but failed to initialize: {e}"),
@@ -949,8 +1154,9 @@ pub fn build_clients_semaphore(cfg: &Config) -> Option<Arc<Semaphore>> {
 }
 
 fn fill_csprng_bytes(buf: &mut [u8]) -> io::Result<()> {
-    let mut f = std::fs::File::open("/dev/urandom")?;
-    f.read_exact(buf)
+    // CRYPTO-34: Use OS CSPRNG syscall wrapper (`getrandom`/`getentropy`) rather
+    // than opening `/dev/urandom` per call.
+    sys::fill_random(buf)
 }
 
 fn encode_hex(bytes: &[u8]) -> String {
@@ -985,7 +1191,8 @@ fn validate_unix_socket_parent(parent: &Path) -> io::Result<()> {
             ),
         ));
     }
-    let (euid, _) = pipeline::current_euid_egid();
+    // CRYPTO-01: Use direct libc `geteuid` wrapper instead of `/proc/self/status`.
+    let (euid, _) = sys::current_euid_egid();
     if euid == 0 && meta.uid() != 0 {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -1002,10 +1209,20 @@ fn validate_unix_socket_parent(parent: &Path) -> io::Result<()> {
 /// Safely bind a Unix domain socket with mode `0666` (NEVER `0777`!) without
 /// unlinking arbitrary non-socket files, without trusting symlinked or
 /// world-writable unsticky parent directories, and using an unpredictable
-/// CSPRNG temporary filename with zero unlink/bind race (RNG-01).
+/// CSPRNG temporary filename with zero unlink/bind race (RNG-01, BUG-112).
 pub fn bind_unix(path: &Path) -> io::Result<UnixListener> {
-    // Linux `sockaddr_un.sun_path` is 108 bytes including trailing NUL.
-    const MAX_SUN_PATH: usize = 107;
+    // BUG-112: Derive `sun_path` max byte length from OS `sockaddr_un` (107 on
+    // Linux, 103 on macOS/BSD).
+    let max_sun_path = sys::max_sun_path();
+    if path.as_os_str().len() > max_sun_path {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "unix socket path {} exceeds OS sun_path limit of {max_sun_path} bytes",
+                path.display()
+            ),
+        ));
+    }
 
     if let Ok(meta) = std::fs::symlink_metadata(path) {
         if !meta.file_type().is_socket() {
@@ -1041,10 +1258,21 @@ pub fn bind_unix(path: &Path) -> io::Result<UnixListener> {
         let mut rnd = [0u8; 16];
         fill_csprng_bytes(&mut rnd)?;
         let long_tmp = parent.join(format!(".cs.{}", encode_hex(&rnd)));
-        let tmp_path = if long_tmp.as_os_str().len() <= MAX_SUN_PATH {
+        let tmp_path = if long_tmp.as_os_str().len() <= max_sun_path {
             long_tmp
         } else {
-            parent.join(format!(".s.{}", encode_hex(&rnd[..8])))
+            let short_tmp = parent.join(format!(".s.{}", encode_hex(&rnd[..8])));
+            if short_tmp.as_os_str().len() <= max_sun_path {
+                short_tmp
+            } else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "unix socket parent {} too long to create temporary bind path within {max_sun_path} bytes",
+                        parent.display()
+                    ),
+                ));
+            }
         };
         match UnixListener::bind(&tmp_path) {
             Ok(listener) => {
@@ -1124,9 +1352,64 @@ pub async fn bind_listeners_with_named_activated(
     )
 }
 
+/// Tracked bound TCP listener with its TLS mode and `IPV6_V6ONLY` socket option
+/// (`CRYPTO-06`, `BUG-24`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CoveredTcp {
+    pub(crate) addr: SocketAddr,
+    pub(crate) ssl: bool,
+    pub(crate) v6_only: bool,
+}
+
+/// Query `IPV6_V6ONLY` on a bound TCP socket fd (`false` for IPv4 sockets).
+#[must_use]
+pub(crate) fn query_v6_only(fd: RawFd, addr: SocketAddr) -> bool {
+    if addr.is_ipv4() {
+        return false;
+    }
+    sys::socket_ipv6_v6only(fd).unwrap_or(cfg!(not(target_os = "linux")))
+}
+
+/// Return `true` if a listener bound at `(cover, cover_v6_only)` already
+/// accepts TCP connections destined for `want` (`CRYPTO-06`, `BUG-24`).
+///
+/// Crucially, an IPv6 wildcard (`[::]:port`) covers IPv4 ONLY when
+/// `cover_v6_only == false` (dual-stack socket).
+#[must_use]
+pub(crate) fn tcp_addr_covered_by(
+    want: SocketAddr,
+    cover: SocketAddr,
+    cover_v6_only: bool,
+) -> bool {
+    let want = canonical_socket_addr(want);
+    let cover = canonical_socket_addr(cover);
+    if want == cover {
+        return true;
+    }
+    if cover.port() != want.port() || !cover.ip().is_unspecified() {
+        return false;
+    }
+    match (cover, want) {
+        (SocketAddr::V4(_), SocketAddr::V4(_)) | (SocketAddr::V6(_), SocketAddr::V6(_)) => true,
+        (SocketAddr::V6(_), SocketAddr::V4(_)) => !cover_v6_only,
+        (SocketAddr::V4(_), SocketAddr::V6(_)) => false,
+    }
+}
+
+/// Unlink a non-activated Unix socket path safely only if it is still a socket
+/// (`BUG-81`).
+pub(crate) fn unlink_unix_socket_if_socket(path: &Path) {
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_socket() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 /// Like [`bind_listeners_with_named_activated`], also returning the exact count
 /// of adopted systemd-activated listeners (excluding any skipped unsupported fds)
 /// so callers know which prefix of the returned `Vec` came from socket activation.
+#[allow(clippy::too_many_lines)]
 pub async fn bind_listeners_with_named_activated_counted(
     cfg: &Config,
     has_tls: bool,
@@ -1137,7 +1420,7 @@ pub async fn bind_listeners_with_named_activated_counted(
     validate_mtls_listeners(cfg, mtls_required)?;
     let mut out = Vec::new();
     let mut adopted_count = 0usize;
-    let mut covered_tcp: HashSet<SocketAddr> = HashSet::new();
+    let mut covered_tcp: Vec<CoveredTcp> = Vec::new();
     let mut covered_unix: HashSet<PathBuf> = HashSet::new();
 
     for item in activated {
@@ -1150,8 +1433,17 @@ pub async fn bind_listeners_with_named_activated_counted(
             log,
         )? {
             match &bl {
-                BoundListener::Tcp { addr, .. } => {
-                    covered_tcp.insert(*addr);
+                BoundListener::Tcp {
+                    listener,
+                    addr,
+                    ssl,
+                } => {
+                    let v6_only = query_v6_only(listener.as_raw_fd(), *addr);
+                    covered_tcp.push(CoveredTcp {
+                        addr: *addr,
+                        ssl: *ssl,
+                        v6_only,
+                    });
                 }
                 BoundListener::Unix { path: Some(p), .. } => {
                     covered_unix.insert(std::fs::canonicalize(p).unwrap_or_else(|_| p.clone()));
@@ -1163,22 +1455,59 @@ pub async fn bind_listeners_with_named_activated_counted(
         }
     }
 
+    let rollback_new_unix = |bound: &[BoundListener], skip: usize| {
+        for bl in bound.iter().skip(skip) {
+            if let BoundListener::Unix { path: Some(p), .. } = bl {
+                unlink_unix_socket_if_socket(p);
+            }
+        }
+    };
+
     // 2. Bind any configured listener not already covered by an activated fd.
     for ln in &cfg.cupsd.listeners {
         match &ln.addr {
             ListenAddr::Tcp(addr) => {
-                if tcp_already_covered(*addr, &covered_tcp) {
-                    continue;
-                }
+                // CRYPTO-06: Enforce TLS availability BEFORE checking wildcard coverage
+                // so a plaintext wildcard NEVER silently hides a broken `SSLListen`!
                 if ln.ssl && !has_tls {
+                    rollback_new_unix(&out, adopted_count);
                     return Err(io::Error::other(format!(
                         "SSLListen {addr} requires TLS but TLS is unavailable"
                     )));
                 }
+                match tcp_already_covered_checked(*addr, ln.ssl, &covered_tcp) {
+                    Ok(true) => continue,
+                    Ok(false) => {}
+                    Err(e) => {
+                        rollback_new_unix(&out, adopted_count);
+                        return Err(e);
+                    }
+                }
                 match TcpListener::bind(addr).await {
                     Ok(listener) => {
                         let bound_addr = listener.local_addr().unwrap_or(*addr);
-                        covered_tcp.insert(bound_addr);
+                        let v6_only = query_v6_only(listener.as_raw_fd(), bound_addr);
+                        // Verify the newly bound socket (with its real kernel `v6_only`)
+                        // does not overlap an existing listener of opposite TLS mode.
+                        if let Some(conflict) = covered_tcp.iter().find(|c| {
+                            c.ssl != ln.ssl
+                                && (tcp_addr_covered_by(c.addr, bound_addr, v6_only)
+                                    || tcp_addr_covered_by(bound_addr, c.addr, c.v6_only))
+                        }) {
+                            rollback_new_unix(&out, adopted_count);
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidInput,
+                                format!(
+                                    "TCP listener {bound_addr} (ssl={}) conflicts with already-bound listener {} (ssl={})",
+                                    ln.ssl, conflict.addr, conflict.ssl
+                                ),
+                            ));
+                        }
+                        covered_tcp.push(CoveredTcp {
+                            addr: bound_addr,
+                            ssl: ln.ssl,
+                            v6_only,
+                        });
                         log.err(
                             Level::Info,
                             format!(
@@ -1280,36 +1609,113 @@ fn fd_name_tls_hint(fd_name: Option<&str>) -> Option<bool> {
     None
 }
 
-/// Resolve whether an activated TCP fd at `addr` (with optional `LISTEN_FDNAMES`
-/// tag) is direct-TLS by matching exact `(ip, port)` or matching wildcard
-/// listeners, combined with `LISTEN_FDNAMES` provenance (CT-06).
+/// Resolve whether an activated TCP fd at `(addr, v6_only)` (with optional
+/// `LISTEN_FDNAMES` tag) is direct-TLS by matching exact `(ip, port)`,
+/// configured wildcards, and ALL configured listeners covered by an activated
+/// wildcard socket (`CT-06`, `CRYPTO-06`).
+#[allow(clippy::too_many_lines)]
 fn resolve_activated_tcp_ssl(
     addr: SocketAddr,
+    v6_only: bool,
     fd_name: Option<&str>,
     cfg: &Config,
 ) -> io::Result<bool> {
     let norm = canonical_socket_addr(addr);
-    let exact_match = cfg.cupsd.listeners.iter().find_map(|l| match l.addr {
-        ListenAddr::Tcp(ca) if canonical_socket_addr(ca) == norm => Some(l.ssl),
-        _ => None,
-    });
-    let wildcard_match = if exact_match.is_some() {
-        exact_match
-    } else {
-        cfg.cupsd.listeners.iter().find_map(|l| match l.addr {
-            ListenAddr::Tcp(ca)
-                if ca.port() == norm.port()
-                    && ca.ip().is_unspecified()
-                    && (ca.is_ipv4() == norm.is_ipv4() || ca.is_ipv6()) =>
-            {
-                Some(l.ssl)
+    let cfg_match = if norm.ip().is_unspecified() {
+        // CRYPTO-06: An activated wildcard socket (`[::]:port` or `0.0.0.0:port`)
+        // covers every matching configured TCP listener on the same port and family;
+        // if covered listeners disagree on `ssl`, fail closed!
+        let mut has_ssl = false;
+        let mut has_plain = false;
+        for l in &cfg.cupsd.listeners {
+            if let ListenAddr::Tcp(ca) = l.addr {
+                if tcp_addr_covered_by(ca, norm, v6_only) {
+                    if l.ssl {
+                        has_ssl = true;
+                    } else {
+                        has_plain = true;
+                    }
+                }
             }
-            _ => None,
-        })
+        }
+        if has_ssl && has_plain {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "activated wildcard socket {addr} covers conflicting plaintext and SSL listeners on port {}",
+                    norm.port()
+                ),
+            ));
+        }
+        if has_ssl {
+            Some(true)
+        } else if has_plain {
+            Some(false)
+        } else {
+            None
+        }
+    } else {
+        let mut exact_ssl = false;
+        let mut exact_plain = false;
+        for l in &cfg.cupsd.listeners {
+            if let ListenAddr::Tcp(ca) = l.addr {
+                if canonical_socket_addr(ca) == norm {
+                    if l.ssl {
+                        exact_ssl = true;
+                    } else {
+                        exact_plain = true;
+                    }
+                }
+            }
+        }
+        if exact_ssl && exact_plain {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("conflicting plaintext and SSL listeners configured for {addr}"),
+            ));
+        }
+        if exact_ssl {
+            Some(true)
+        } else if exact_plain {
+            Some(false)
+        } else {
+            let mut wc_ssl = false;
+            let mut wc_plain = false;
+            for l in &cfg.cupsd.listeners {
+                if let ListenAddr::Tcp(ca) = l.addr {
+                    if ca.port() == norm.port()
+                        && ca.ip().is_unspecified()
+                        && (ca.is_ipv4() == norm.is_ipv4() || ca.is_ipv6())
+                    {
+                        if l.ssl {
+                            wc_ssl = true;
+                        } else {
+                            wc_plain = true;
+                        }
+                    }
+                }
+            }
+            if wc_ssl && wc_plain {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "activated socket {addr} matches conflicting wildcard plaintext and SSL listeners on port {}",
+                        norm.port()
+                    ),
+                ));
+            }
+            if wc_ssl {
+                Some(true)
+            } else if wc_plain {
+                Some(false)
+            } else {
+                None
+            }
+        }
     };
 
     let hint = fd_name_tls_hint(fd_name);
-    match (hint, wildcard_match) {
+    match (hint, cfg_match) {
         (Some(h), Some(c)) if h != c => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!(
@@ -1362,8 +1768,9 @@ pub fn adopt_activated_fd_named(
         let std_l = std::net::TcpListener::from(fd);
         std_l.set_nonblocking(true)?;
         let addr = std_l.local_addr()?;
+        let v6_only = query_v6_only(std_l.as_raw_fd(), addr);
         let listener = TcpListener::from_std(std_l)?;
-        let ssl = resolve_activated_tcp_ssl(addr, fd_name, cfg)?;
+        let ssl = resolve_activated_tcp_ssl(addr, v6_only, fd_name, cfg)?;
         if mtls_required && !ssl {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -1395,26 +1802,60 @@ pub fn adopt_activated_fd_named(
     Ok(None)
 }
 
-fn tcp_already_covered(want: SocketAddr, covered: &HashSet<SocketAddr>) -> bool {
-    if covered.contains(&want) {
-        return true;
+/// Check whether `want` (with TLS mode `want_ssl`) is already covered by an
+/// existing listener in `covered`, failing closed (`Err(InvalidInput)`) if any
+/// overlapping listener has a conflicting `ssl` mode (`CRYPTO-06`).
+fn tcp_already_covered_checked(
+    want: SocketAddr,
+    want_ssl: bool,
+    covered: &[CoveredTcp],
+) -> io::Result<bool> {
+    let mut matched_same_ssl = false;
+    let assumed_v6_only = want.is_ipv6() && cfg!(not(target_os = "linux"));
+    for c in covered {
+        if tcp_addr_covered_by(want, c.addr, c.v6_only) {
+            if c.ssl != want_ssl {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "TCP listener {want} (ssl={want_ssl}) conflicts with covering listener {} (ssl={})",
+                        c.addr, c.ssl
+                    ),
+                ));
+            }
+            matched_same_ssl = true;
+        } else if want.ip().is_unspecified()
+            && tcp_addr_covered_by(c.addr, want, assumed_v6_only)
+            && c.ssl != want_ssl
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "wildcard TCP listener {want} (ssl={want_ssl}) conflicts with already-bound listener {} (ssl={})",
+                    c.addr, c.ssl
+                ),
+            ));
+        }
     }
-    covered.iter().any(|c| {
-        c.port() == want.port()
-            && ((c.ip().is_unspecified() && c.is_ipv4() == want.is_ipv4())
-                || (c.ip().is_unspecified() && c.is_ipv6()))
-    })
+    Ok(matched_same_ssl)
 }
 
-/// RAII concurrency guard enforcing `MaxClients`, `MaxClientsPerHost`, and
-/// live `yindle_active_clients` / graceful-drain wakeup.
+/// RAII concurrency guard enforcing `MaxClients` (via shared atomic CAS across
+/// `SIGHUP` reloads, `BUG-80`), `MaxClientsPerHost` (keyed by [`ThrottleSource`]
+/// with root `PeerUid(0)` exempt, `BUG-72`), and live `yindle_active_clients` /
+/// graceful-drain wakeup.
 pub struct ClientGuard {
     state: Arc<DaemonState>,
-    addr: IpAddr,
+    source: ThrottleSource,
     _permit: Option<OwnedSemaphorePermit>,
 }
 
-fn effective_per_host_limit(cfg: &Config, addr: IpAddr) -> usize {
+fn effective_per_host_limit(cfg: &Config, source: ThrottleSource) -> usize {
+    // BUG-72: Root (`uid == 0`) over Unix domain socket is always exempt from
+    // `MaxClientsPerHost` so local unprivileged users can never starve admin tools.
+    if source == ThrottleSource::PeerUid(0) {
+        return 0;
+    }
     let explicit = usize::try_from(cfg.cupsd.max_clients_per_host.max(0)).unwrap_or(0);
     if explicit > 0 {
         return explicit;
@@ -1422,7 +1863,7 @@ fn effective_per_host_limit(cfg: &Config, addr: IpAddr) -> usize {
     // AUTH-05: when `MaxClientsPerHost 0` (unset), still bound remote peers so
     // one host cannot exhaust all `MaxClients` slots while leaving local/loopback
     // clients unrestricted unless an explicit limit is configured.
-    if is_loopback_ip(addr) {
+    if source.is_local() {
         return 0;
     }
     let max_clients = usize::try_from(cfg.cupsd.max_clients.max(0)).unwrap_or(0);
@@ -1434,33 +1875,54 @@ fn effective_per_host_limit(cfg: &Config, addr: IpAddr) -> usize {
 }
 
 impl ClientGuard {
-    /// Attempt to admit a new client connection from `addr`.
+    /// Attempt to admit a new TCP client connection from `addr`.
     /// Returns `None` when `MaxClients` or `MaxClientsPerHost` is saturated.
     #[must_use]
     pub fn try_acquire(state: Arc<DaemonState>, addr: IpAddr) -> Option<Self> {
+        Self::try_acquire_source(state, ThrottleSource::Ip(canonical_source_prefix(addr)))
+    }
+
+    /// Attempt to admit a new client connection identified by [`ThrottleSource`]
+    /// (`PeerUid(uid)` for Unix sockets, `Ip(prefix)` for TCP; `BUG-72`, `BUG-80`).
+    #[must_use]
+    pub fn try_acquire_source(state: Arc<DaemonState>, source: ThrottleSource) -> Option<Self> {
+        // Optional explicit semaphore override (retained for tests / callers).
         let permit = match state.current_clients_sem() {
             Some(sem) => Some(sem.try_acquire_owned().ok()?),
             None => None,
         };
-        let key = canonical_source_prefix(addr);
         let cfg = state.current_cfg();
-        let per_host_limit = effective_per_host_limit(&cfg, key);
-        {
+        let max_clients = usize::try_from(cfg.cupsd.max_clients.max(0)).unwrap_or(0);
+        let per_host_limit = effective_per_host_limit(&cfg, source);
+
+        // BUG-80: Enforce `MaxClients` atomically against the single shared
+        // `active_clients` counter so `SIGHUP` reloads never reset or multiply
+        // the live connection budget!
+        state.metrics.try_inc_active_clients(max_clients)?;
+
+        let host_ok = {
             let mut map = state
                 .host_clients
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let entry = map.entry(key).or_insert(0);
+            let entry = map.entry(source).or_insert(0);
             if per_host_limit > 0 && *entry >= per_host_limit {
-                return None;
+                false
+            } else {
+                *entry += 1;
+                true
             }
-            *entry += 1;
+        };
+        if !host_ok {
+            if state.metrics.dec_active_clients() == 0 {
+                state.clients_drained.notify_waiters();
+            }
+            return None;
         }
-        state.metrics.inc_active_clients();
         state.scheduler.touch_activity();
         Some(Self {
             state,
-            addr: key,
+            source,
             _permit: permit,
         })
     }
@@ -1474,9 +1936,9 @@ impl Drop for ClientGuard {
                 .host_clients
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(cnt) = map.get_mut(&self.addr) {
+            if let Some(cnt) = map.get_mut(&self.source) {
                 if *cnt <= 1 {
-                    map.remove(&self.addr);
+                    map.remove(&self.source);
                 } else {
                     *cnt -= 1;
                 }
@@ -1500,6 +1962,8 @@ pub struct ConnContext {
     pub peer_uid: Option<u32>,
     /// Whether this connection is currently TLS-encrypted.
     pub encrypted: bool,
+    /// Verified mTLS leaf client certificate identity, when presented (`CRYPTO-23`).
+    pub peer_cert: Option<ClientCertIdentity>,
 }
 
 /// Accept loop for a TCP listener; exits cleanly when `shutdown_rx` becomes `true`.
@@ -1550,12 +2014,14 @@ pub async fn accept_tcp_loop_dynamic(
                             peer_host: local.then(|| "localhost".to_string()),
                             peer_uid: None,
                             encrypted: ssl_first_byte,
+                            peer_cert: None,
                         };
                         let st = Arc::clone(&state);
-                        tokio::spawn(async move {
+                        let handle = tokio::spawn(async move {
                             let _guard = guard;
                             serve_stream(stream, st, conn, ssl_first_byte).await;
                         });
+                        state.register_client_task(handle.abort_handle());
                     }
                     Err(e) => {
                         state.log.err(Level::Warn, format!("TCP accept error: {e}"));
@@ -1584,11 +2050,14 @@ pub async fn accept_unix_loop(
             res = listener.accept() => {
                 match res {
                     Ok((mut stream, _)) => {
-                        let Some(guard) = ClientGuard::try_acquire(Arc::clone(&state), lo) else {
+                        // BUG-72: Read `SO_PEERCRED` BEFORE acquiring `ClientGuard` so
+                        // each local UID gets its own bucket and root (`uid == 0`) is exempt!
+                        let peer_uid = sys::peer_cred(stream.as_raw_fd()).map(|(_, uid, _)| uid);
+                        let source = peer_uid.map_or(ThrottleSource::Ip(lo), ThrottleSource::PeerUid);
+                        let Some(guard) = ClientGuard::try_acquire_source(Arc::clone(&state), source) else {
                             let _ = reject_overloaded(&mut stream).await;
                             continue;
                         };
-                        let peer_uid = sys::peer_cred(stream.as_raw_fd()).map(|(_, uid, _)| uid);
                         let conn = ConnContext {
                             local: true,
                             port: 631,
@@ -1596,12 +2065,14 @@ pub async fn accept_unix_loop(
                             peer_host: Some("localhost".to_string()),
                             peer_uid,
                             encrypted: false,
+                            peer_cert: None,
                         };
                         let st = Arc::clone(&state);
-                        tokio::spawn(async move {
+                        let handle = tokio::spawn(async move {
                             let _guard = guard;
                             serve_stream(stream, st, conn, false).await;
                         });
+                        state.register_client_task(handle.abort_handle());
                     }
                     Err(e) => {
                         state.log.err(Level::Warn, format!("Unix accept error: {e}"));
@@ -1630,7 +2101,8 @@ fn is_loopback_ip(ip: IpAddr) -> bool {
 }
 
 /// Serve one client stream, handling first-byte TLS (`SSLListen`), bounded
-/// TLS handshake timeout, and RFC 2817 `Upgrade: TLS/1.2` with [`PrefixedStream`].
+/// TLS handshake timeout, mTLS peer-cert inspection (`CRYPTO-23`), shutdown
+/// wakeup (`BUG-81`), and RFC 2817 `Upgrade: TLS/1.x` with [`PrefixedStream`].
 pub async fn serve_stream<S>(
     mut stream: S,
     state: Arc<DaemonState>,
@@ -1639,37 +2111,75 @@ pub async fn serve_stream<S>(
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    let mut shutdown_rx = state.shutdown_tx.subscribe();
+    if *shutdown_rx.borrow() {
+        return;
+    }
+
     if ssl_first_byte {
         let Some(tls) = state.current_tls() else {
             return;
         };
         let acc = tls.acceptor();
-        let Ok(Ok(mut tls_stream)) =
-            tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acc.accept(stream)).await
-        else {
+        let tls_res = tokio::select! {
+            res = tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acc.accept(stream)) => res,
+            () = wait_for_shutdown(&mut shutdown_rx) => return,
+        };
+        let Ok(Ok(mut tls_stream)) = tls_res else {
             return;
         };
         conn.encrypted = true;
-        let _ = serve_http_loop(&mut tls_stream, &state, &conn).await;
+        conn.peer_cert = extract_peer_cert(&tls_stream, &state.log);
+        let _ = serve_http_loop_cancellable(&mut tls_stream, &state, &conn).await;
         return;
     }
 
-    match serve_http_loop(&mut stream, &state, &conn).await {
+    match serve_http_loop_cancellable(&mut stream, &state, &conn).await {
         Ok(ConnectionOutcome::UpgradeTls { leftover }) => {
+            if *shutdown_rx.borrow() {
+                return;
+            }
             let Some(tls) = state.current_tls() else {
                 return;
             };
             let prefixed = PrefixedStream::new(leftover, stream);
             let acc = tls.acceptor();
-            let Ok(Ok(mut tls_stream)) =
-                tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acc.accept(prefixed)).await
-            else {
+            let tls_res = tokio::select! {
+                res = tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acc.accept(prefixed)) => res,
+                () = wait_for_shutdown(&mut shutdown_rx) => return,
+            };
+            let Ok(Ok(mut tls_stream)) = tls_res else {
                 return;
             };
             conn.encrypted = true;
-            let _ = serve_http_loop(&mut tls_stream, &state, &conn).await;
+            conn.peer_cert = extract_peer_cert(&tls_stream, &state.log);
+            let _ = serve_http_loop_cancellable(&mut tls_stream, &state, &conn).await;
         }
         Ok(ConnectionOutcome::Closed) | Err(_) => {}
+    }
+}
+
+fn extract_peer_cert<S>(
+    tls_stream: &tokio_rustls::server::TlsStream<S>,
+    log: &LogManager,
+) -> Option<ClientCertIdentity> {
+    match cups_tls::inspect_peer_certificates(tls_stream.get_ref().1.peer_certificates()) {
+        Ok(id) => id,
+        Err(e) => {
+            log.err(
+                Level::Warn,
+                format!("Unable to inspect verified client certificate: {e}"),
+            );
+            None
+        }
+    }
+}
+
+async fn wait_for_shutdown(shutdown_rx: &mut watch::Receiver<bool>) {
+    while !*shutdown_rx.borrow() {
+        if shutdown_rx.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
     }
 }
 
@@ -1682,6 +2192,10 @@ struct AuthorizedRequest {
     auth_method: &'static str,
     http_ver: (u8, u8),
     force_close: bool,
+    /// When `Some`, plaintext IPP `Authorization` verification was deferred
+    /// until after IPP op decoding and `<Policy>` `Encryption Required` checks
+    /// (`CRYPTO-39`).
+    deferred_ipp_auth: Option<(AuthSchemePolicy, bool, AuthType)>,
 }
 
 fn mark_force_close(resp: &mut Response) {
@@ -1698,7 +2212,7 @@ fn mark_force_close(resp: &mut Response) {
     }
 }
 
-async fn serve_http_loop<S>(
+async fn serve_http_loop_cancellable<S>(
     stream: &mut S,
     state: &Arc<DaemonState>,
     conn: &ConnContext,
@@ -1706,20 +2220,68 @@ async fn serve_http_loop<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    let in_flight = Arc::new(AtomicBool::new(false));
+    let mut shutdown_rx = state.shutdown_tx.subscribe();
+    let mut http_fut =
+        std::pin::pin!(serve_http_loop(stream, state, conn, Arc::clone(&in_flight),));
+
+    let shutdown_idle = async {
+        wait_for_shutdown(&mut shutdown_rx).await;
+        if in_flight.load(Ordering::Acquire) {
+            // Let the in-flight handler finish sending its response with
+            // `Connection: close` so `http_fut` exits naturally; hard cutoff is
+            // enforced by `DaemonState::abort_all_client_tasks()` after drain.
+            std::future::pending::<()>().await;
+        }
+        // Brief grace so any response just returned from `finish_with_live_config`
+        // finishes flushing to the socket before closing an idle keep-alive loop.
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+
+    tokio::select! {
+        res = &mut http_fut => res,
+        () = shutdown_idle => Ok(ConnectionOutcome::Closed),
+    }
+}
+
+async fn serve_http_loop<S>(
+    stream: &mut S,
+    state: &Arc<DaemonState>,
+    conn: &ConnContext,
+    in_flight: Arc<AtomicBool>,
+) -> Result<ConnectionOutcome, httpd::ServeError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let conn_config_gen = state.config_generation();
     let httpd_cfg = state.current_httpd_cfg();
+    let pre_flight = Arc::clone(&in_flight);
+    let fin_flight = in_flight;
     httpd::serve_connection_with_precheck(
         stream,
         &httpd_cfg,
         |req| {
             let state = Arc::clone(state);
             let conn = conn.clone();
-            async move { precheck_with_live_config(&state, &conn, req, conn_config_gen).await }
+            let flag = Arc::clone(&pre_flight);
+            async move {
+                flag.store(true, Ordering::Release);
+                let dec = precheck_with_live_config(&state, &conn, req, conn_config_gen).await;
+                if matches!(dec, PrecheckDecision::Respond(_)) {
+                    flag.store(false, Ordering::Release);
+                }
+                dec
+            }
         },
         |req, auth| {
             let state = Arc::clone(state);
             let conn = conn.clone();
-            async move { finish_with_live_config(state, conn, req, auth).await }
+            let flag = Arc::clone(&fin_flight);
+            async move {
+                let resp = finish_with_live_config(state, conn, req, auth).await;
+                flag.store(false, Ordering::Release);
+                resp
+            }
         },
     )
     .await
@@ -1758,7 +2320,8 @@ async fn precheck_with_live_config(
         }
     }
 
-    let force_close = reloaded || !cur_httpd.keep_alive;
+    // BUG-81: Force `Connection: close` whenever the daemon is shutting down!
+    let force_close = reloaded || !cur_httpd.keep_alive || state.metrics.is_shutting_down();
     let policy = if reloaded {
         BodyPolicy {
             max_body: cur_httpd.max_body,
@@ -1786,7 +2349,7 @@ async fn finish_with_live_config(
     req: Request,
     auth: AuthorizedRequest,
 ) -> Response {
-    let force_close = auth.force_close;
+    let force_close = auth.force_close || state.metrics.is_shutting_down();
     let mut resp = dispatch_authorized_request(state, conn, req, auth).await;
     if force_close {
         mark_force_close(&mut resp);
@@ -1863,11 +2426,14 @@ async fn authenticate_request(
             return AuthResult::ConcurrencyLimited;
         };
         let auth = Arc::clone(authenticator);
-        let verified =
-            tokio::task::spawn_blocking(move || auth.authenticate_for(&creds, scheme_policy))
-                .await
-                .ok()
-                .flatten();
+        // CRYPTO-44: Forward client remote host (`PAM_RHOST`) into PAM authentication.
+        let rhost = conn.client_addr.to_string();
+        let verified = tokio::task::spawn_blocking(move || {
+            auth.authenticate_for_with_rhost(&creds, scheme_policy, Some(&rhost))
+        })
+        .await
+        .ok()
+        .flatten();
         return match verified {
             Some((user, groups)) => AuthResult::Authenticated {
                 user,
@@ -1998,6 +2564,17 @@ fn resolve_request_auth_policy(
     )
 }
 
+/// Format verified mTLS leaf certificate metadata for structured audit logs
+/// (`CRYPTO-23`).
+fn format_peer_cert_detail(cert: &ClientCertIdentity) -> String {
+    let mut parts = vec![format!("mtls_subject={}", cert.subject_dn)];
+    if !cert.subject_alt_names.is_empty() {
+        parts.push(format!("mtls_san={}", cert.subject_alt_names.join(",")));
+    }
+    parts.push(format!("mtls_sha256={}", cert.sha256_fingerprint));
+    parts.join(" ")
+}
+
 #[allow(clippy::too_many_arguments)]
 fn deny_response_with_log(
     state: &DaemonState,
@@ -2011,19 +2588,38 @@ fn deny_response_with_log(
     detail: &str,
 ) -> Response {
     let host_log = conn.client_addr.to_string();
+    let audit_actor: Cow<'_, str> = match actor {
+        Some(a) => Cow::Borrowed(a),
+        None => match conn.peer_cert {
+            Some(ref cert) => Cow::Owned(format!(
+                "mtls:{}",
+                cert.subject_cn.as_deref().unwrap_or(&cert.subject_dn)
+            )),
+            None => Cow::Borrowed("anonymous"),
+        },
+    };
+    let effective_method = if auth_method == "none" && conn.peer_cert.is_some() {
+        "mtls"
+    } else {
+        auth_method
+    };
+    let audit_detail: Cow<'_, str> = match conn.peer_cert {
+        Some(ref cert) => Cow::Owned(format!("{detail}; {}", format_peer_cert_detail(cert))),
+        None => Cow::Borrowed(detail),
+    };
     state.metrics.record_auth_failure(metric_reason);
     state
         .metrics
         .record_http_request(req.method.as_str(), status.0);
     state.log.audit(&AuditEvent {
         timestamp: None,
-        actor: actor.unwrap_or("anonymous"),
+        actor: &audit_actor,
         peer_ip: &host_log,
-        auth_method,
+        auth_method: effective_method,
         operation: req.method.as_str(),
         target: &req.uri,
         outcome: AuditOutcome::Denied,
-        detail,
+        detail: &audit_detail,
     });
     state.log.access(
         AccessCategory::Action,
@@ -2166,9 +2762,8 @@ async fn precheck_http_request(
             );
         }
         if state.current_tls().is_some() {
-            let mut resp = Response::status(StatusCode::SWITCHING_PROTOCOLS);
-            resp.headers.set("Connection", "Upgrade");
-            resp.headers.set("Upgrade", "TLS/1.2");
+            // CRYPTO-45: Emit config-aware TLS/1.2 or TLS/1.3 Upgrade token.
+            let resp = Response::switching_protocols_tls(tls_upgrade_token_for_cfg(&cfg));
             state.metrics.record_http_request("OPTIONS", 101);
             return PrecheckDecision::Respond(resp);
         }
@@ -2236,7 +2831,7 @@ async fn precheck_http_request(
             "TLS encryption required by <Location>",
         );
         resp.headers.set("Connection", "Upgrade");
-        resp.headers.set("Upgrade", "TLS/1.2");
+        resp.headers.set("Upgrade", tls_upgrade_token_for_cfg(&cfg));
         return PrecheckDecision::Respond(resp);
     }
 
@@ -2278,117 +2873,44 @@ async fn precheck_http_request(
         && matches!(clean_path, "/healthz" | "/readyz" | "/metrics");
     let is_ipp = req.method == Method::Post && is_ipp_content_type(req.content_type());
 
-    // 3. Authenticate (skip PAM/shadow on unauthenticated probe endpoints; enforce identity-scoped
-    //    throttling, concurrency limits, and strict AuthType scheme matching; NEVER fall back to
-    //    SO_PEERCRED on an invalid Authorization header!).
-    let (auth_user, auth_groups, auth_method) = if (is_probe && !loc_requires_auth)
+    // CRYPTO-39: On plaintext IPP requests where `<Location>` itself does not
+    // require auth (and host ACL already passed), defer verifying any
+    // `Authorization` header until `dispatch_ipp_async` decodes the IPP op and
+    // checks `<Policy>` `Encryption Required` so we return `426 Upgrade Required`
+    // BEFORE invoking PAM/shadow/Bearer verifiers or throttle buckets!
+    let defer_ipp_auth = !conn.encrypted
+        && is_ipp
+        && !loc_requires_auth
+        && host_ok
+        && req.headers.contains("authorization");
+    let deferred_ipp_auth = if defer_ipp_auth {
+        Some(resolve_request_auth_policy(loc, &cfg, is_ipp))
+    } else {
+        None
+    };
+
+    // 3. Authenticate (skip PAM/shadow on unauthenticated probe endpoints and
+    //    deferred plaintext IPP requests; enforce identity-scoped throttling,
+    //    concurrency limits, and strict AuthType scheme matching; NEVER fall
+    //    back to SO_PEERCRED on an invalid Authorization header!).
+    let (auth_user, auth_groups, auth_method) = if defer_ipp_auth
+        || (is_probe && !loc_requires_auth)
         || (!is_ipp && !loc_requires_auth && loc.auth_type == AuthType::None)
     {
         (None, Vec::new(), "none")
     } else {
-        let auth_hdr_identity = req
-            .headers
-            .get("authorization")
-            .map(extract_throttle_identity);
-        let throttle_source = ThrottleSource::from_conn(conn);
-        if let Some(ref identity) = auth_hdr_identity {
-            let check_res = {
-                let mut throttle = state
-                    .auth_throttle
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                throttle.check(throttle_source, identity, Instant::now())
-            };
-            if let Err(retry_after) = check_res {
-                let mut resp = deny_response_with_log(
-                    state,
-                    conn,
-                    &req,
-                    http_ver,
-                    None,
-                    "throttled",
-                    StatusCode::TOO_MANY_REQUESTS,
-                    "throttled",
-                    "Authentication attempts temporarily throttled",
-                );
-                resp.headers.set("Retry-After", retry_after.to_string());
-                return PrecheckDecision::Respond(resp);
-            }
-        }
-
-        let (scheme_policy, allow_peercred, challenge_type) =
-            resolve_request_auth_policy(loc, &cfg, is_ipp);
-        match authenticate_request(
-            &req,
+        match verify_request_credentials(
+            state,
             conn,
+            &req,
             &cfg,
-            &state.authenticator,
-            &state.auth_limiter,
-            scheme_policy,
-            allow_peercred,
+            http_ver,
+            resolve_request_auth_policy(loc, &cfg, is_ipp),
         )
         .await
         {
-            AuthResult::Anonymous => (None, Vec::new(), "none"),
-            AuthResult::Authenticated {
-                user,
-                groups,
-                method,
-            } => {
-                if let Some(ref identity) = auth_hdr_identity {
-                    let mut throttle = state
-                        .auth_throttle
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    throttle.record_success(throttle_source, identity, &user, Instant::now());
-                }
-                (Some(user), groups, method)
-            }
-            AuthResult::ConcurrencyLimited => {
-                let mut resp = deny_response_with_log(
-                    state,
-                    conn,
-                    &req,
-                    http_ver,
-                    None,
-                    "throttled",
-                    StatusCode::TOO_MANY_REQUESTS,
-                    "auth_concurrency_limited",
-                    "Too many concurrent authentication attempts",
-                );
-                resp.headers.set("Retry-After", "1");
-                return PrecheckDecision::Respond(resp);
-            }
-            AuthResult::InvalidAuthHeader { reason, detail } => {
-                let delay = if let Some(ref identity) = auth_hdr_identity {
-                    let mut throttle = state
-                        .auth_throttle
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    throttle.record_failure(
-                        throttle_source,
-                        identity,
-                        Instant::now(),
-                        AUTH_THROTTLE_MAX_SOURCES,
-                    )
-                } else {
-                    Duration::ZERO
-                };
-                if !delay.is_zero() {
-                    tokio::time::sleep(delay).await;
-                }
-                state.metrics.record_auth_failure(reason);
-                return PrecheckDecision::Respond(auth_challenge_or_fail_closed(
-                    state,
-                    conn,
-                    &req,
-                    http_ver,
-                    "invalid",
-                    challenge_type,
-                    cfg.cupsd.default_auth_type,
-                    detail,
-                ));
-            }
+            Ok(creds) => creds,
+            Err(resp) => return PrecheckDecision::Respond(resp),
         }
     };
 
@@ -2425,7 +2947,7 @@ async fn precheck_http_request(
                 "TLS encryption required by <Location>",
             );
             resp.headers.set("Connection", "Upgrade");
-            resp.headers.set("Upgrade", "TLS/1.2");
+            resp.headers.set("Upgrade", tls_upgrade_token_for_cfg(&cfg));
             return PrecheckDecision::Respond(resp);
         }
         AccessDecision::AuthRequired(required_auth) => {
@@ -2464,9 +2986,123 @@ async fn precheck_http_request(
             auth_method,
             http_ver,
             force_close,
+            deferred_ipp_auth,
         },
         policy,
     )
+}
+
+#[allow(clippy::too_many_lines)]
+async fn verify_request_credentials(
+    state: &Arc<DaemonState>,
+    conn: &ConnContext,
+    req: &Request,
+    cfg: &Config,
+    http_ver: (u8, u8),
+    (scheme_policy, allow_peercred, challenge_type): (AuthSchemePolicy, bool, AuthType),
+) -> Result<(Option<String>, Vec<String>, &'static str), Response> {
+    let auth_hdr_identity = req
+        .headers
+        .get("authorization")
+        .map(extract_throttle_identity);
+    let throttle_source = ThrottleSource::from_conn(conn);
+    if let Some(ref identity) = auth_hdr_identity {
+        let check_res = {
+            let mut throttle = state
+                .auth_throttle
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            throttle.check(throttle_source, identity, Instant::now())
+        };
+        if let Err(retry_after) = check_res {
+            let mut resp = deny_response_with_log(
+                state,
+                conn,
+                req,
+                http_ver,
+                None,
+                "throttled",
+                StatusCode::TOO_MANY_REQUESTS,
+                "throttled",
+                "Authentication attempts temporarily throttled",
+            );
+            resp.headers.set("Retry-After", retry_after.to_string());
+            return Err(resp);
+        }
+    }
+
+    match authenticate_request(
+        req,
+        conn,
+        cfg,
+        &state.authenticator,
+        &state.auth_limiter,
+        scheme_policy,
+        allow_peercred,
+    )
+    .await
+    {
+        AuthResult::Anonymous => Ok((None, Vec::new(), "none")),
+        AuthResult::Authenticated {
+            user,
+            groups,
+            method,
+        } => {
+            if let Some(ref identity) = auth_hdr_identity {
+                let mut throttle = state
+                    .auth_throttle
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                throttle.record_success(throttle_source, identity, &user, Instant::now());
+            }
+            Ok((Some(user), groups, method))
+        }
+        AuthResult::ConcurrencyLimited => {
+            let mut resp = deny_response_with_log(
+                state,
+                conn,
+                req,
+                http_ver,
+                None,
+                "throttled",
+                StatusCode::TOO_MANY_REQUESTS,
+                "auth_concurrency_limited",
+                "Too many concurrent authentication attempts",
+            );
+            resp.headers.set("Retry-After", "1");
+            Err(resp)
+        }
+        AuthResult::InvalidAuthHeader { reason, detail } => {
+            let delay = if let Some(ref identity) = auth_hdr_identity {
+                let mut throttle = state
+                    .auth_throttle
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                throttle.record_failure(
+                    throttle_source,
+                    identity,
+                    Instant::now(),
+                    AUTH_THROTTLE_MAX_SOURCES,
+                )
+            } else {
+                Duration::ZERO
+            };
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            state.metrics.record_auth_failure(reason);
+            Err(auth_challenge_or_fail_closed(
+                state,
+                conn,
+                req,
+                http_ver,
+                "invalid",
+                challenge_type,
+                cfg.cupsd.default_auth_type,
+                detail,
+            ))
+        }
+    }
 }
 
 /// Post-body request dispatcher invoked only after [`precheck_http_request`]
@@ -2484,6 +3120,7 @@ async fn dispatch_authorized_request(
         auth_groups,
         auth_method,
         http_ver,
+        deferred_ipp_auth,
         ..
     } = auth;
     let host_log = conn.client_addr.to_string();
@@ -2535,7 +3172,7 @@ async fn dispatch_authorized_request(
 
     // 5. IPP POST dispatch (`Content-Type: application/ipp`).
     if req.method == Method::Post && is_ipp_content_type(req.content_type()) {
-        return dispatch_ipp_async(
+        return dispatch_ipp_async_inner(
             &state,
             &cfg,
             &conn,
@@ -2543,6 +3180,7 @@ async fn dispatch_authorized_request(
             auth_user,
             auth_groups,
             auth_method,
+            deferred_ipp_auth,
             &host_log,
             http_ver,
         )
@@ -2606,7 +3244,53 @@ async fn dispatch_authorized_request(
         );
         let server_name = cfg.cupsd.server_name.clone().unwrap_or_else(local_hostname);
 
-        let body_bytes = read_request_body_async(&req).await.unwrap_or_default();
+        // BUG-22: Only read request body into memory for CGI `POST` routes,
+        // cap at `MAX_CGI_BODY_BYTES` (`413`), and propagate read errors as
+        // `500 Internal Server Error` (NEVER `.unwrap_or_default()`!).
+        let has_cgi_route = cgi::map_uri(&req.uri).is_some();
+        let body_bytes: Cow<'_, [u8]> = if req.method == Method::Post && has_cgi_route {
+            if req.body.byte_len() > MAX_CGI_BODY_BYTES {
+                state.metrics.record_http_request("POST", 413);
+                state.log.access(
+                    access_cat,
+                    &host_log,
+                    auth_user.as_deref(),
+                    "POST",
+                    &req.uri,
+                    http_ver,
+                    413,
+                    0,
+                    "-",
+                    "-",
+                );
+                return Response::status(StatusCode::TOO_LARGE).with_security_headers();
+            }
+            match read_cgi_body_async(&req).await {
+                Ok(b) => b,
+                Err(e) => {
+                    state.log.err(
+                        Level::Error,
+                        format!("Unable to read CGI POST body for {}: {e}", req.uri),
+                    );
+                    state.metrics.record_http_request("POST", 500);
+                    state.log.access(
+                        access_cat,
+                        &host_log,
+                        auth_user.as_deref(),
+                        "POST",
+                        &req.uri,
+                        http_ver,
+                        500,
+                        0,
+                        "-",
+                        "-",
+                    );
+                    return Response::status(StatusCode::INTERNAL).with_security_headers();
+                }
+            }
+        } else {
+            Cow::Borrowed(&[])
+        };
         let cgi_ctx = CgiContext {
             server_bin: &server_bin,
             server_root: &server_root,
@@ -2625,6 +3309,19 @@ async fn dispatch_authorized_request(
         } else if matches!(req.method, Method::Get | Method::Head) {
             let static_resp = web::static_get_async(&req.uri, &doc_root).await;
             if static_resp.status == StatusCode::NOT_FOUND {
+                let web_subject = Subject {
+                    user: auth_user.as_deref(),
+                    groups: &auth_groups,
+                    system_groups: &cfg.files.system_group_names,
+                    addr: conn.client_addr,
+                    host: conn.peer_host.as_deref().unwrap_or(""),
+                    encrypted: conn.encrypted,
+                };
+                let web_ctx = WebRequestContext {
+                    is_local: conn.local,
+                    subject: &web_subject,
+                    auth_scheme: AuthScheme::parse(auth_method),
+                };
                 web::render_builtin_ui(
                     &req.uri,
                     &cfg,
@@ -2632,8 +3329,7 @@ async fn dispatch_authorized_request(
                     &state.jobs,
                     &state.metrics,
                     &server_name,
-                    auth_user.as_deref(),
-                    &auth_groups,
+                    web_ctx,
                 )
                 .unwrap_or(static_resp)
             } else {
@@ -2687,16 +3383,258 @@ fn is_ipp_content_type(ct: Option<&str>) -> bool {
     })
 }
 
-async fn read_request_body_async(req: &Request) -> io::Result<Cow<'_, [u8]>> {
+/// Read a bounded CGI POST body without ever loading unbounded spooled files
+/// into RAM (`BUG-22`).
+async fn read_cgi_body_async(req: &Request) -> io::Result<Cow<'_, [u8]>> {
     if let Some(path) = req.body.spooled_path() {
-        let bytes = tokio::fs::read(path).await?;
+        let path = path.to_path_buf();
+        let bytes = tokio::task::spawn_blocking(move || {
+            sys::read_file_nofollow_bounded(&path, MAX_CGI_BODY_BYTES)
+        })
+        .await
+        .map_err(|e| io::Error::other(format!("cgi body read task failed: {e}")))??;
         Ok(Cow::Owned(bytes))
     } else {
         Ok(Cow::Borrowed(req.body.as_bytes()))
     }
 }
 
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+enum DecodedIppPayload<'a> {
+    InMemory {
+        msg: ipp_codec::IppMessage,
+        document: &'a [u8],
+    },
+    Spooled {
+        msg: ipp_codec::IppMessage,
+        file: std::fs::File,
+        offset: u64,
+        len: u64,
+    },
+}
+
+enum DecodeIppError {
+    Io(io::Error),
+    Malformed,
+}
+
+/// Decode the IPP attribute prefix of `req`, streaming disk-spooled payloads
+/// directly via [`ops::DocumentInput::File`] without reloading the document
+/// bytes into heap RAM (`BUG-22`).
+async fn decode_ipp_from_request(req: &Request) -> Result<DecodedIppPayload<'_>, DecodeIppError> {
+    if let Some(path) = req.body.spooled_path() {
+        let path = path.to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            let mut file = sys::open_readonly_nofollow(&path).map_err(DecodeIppError::Io)?;
+            let total_len = file.metadata().map_err(DecodeIppError::Io)?.len();
+            let mut buf = Vec::new();
+            let mut target: usize = (64 * 1024).min(MAX_IPP_HEADER_BYTES);
+            let mut eof = false;
+            loop {
+                while buf.len() < target {
+                    let prev_len = buf.len();
+                    let chunk_size = (target - prev_len).min(64 * 1024);
+                    buf.resize(prev_len + chunk_size, 0);
+                    match file.read(&mut buf[prev_len..]) {
+                        Ok(0) => {
+                            buf.truncate(prev_len);
+                            eof = true;
+                            break;
+                        }
+                        Ok(n) => {
+                            buf.truncate(prev_len + n);
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+                            buf.truncate(prev_len);
+                        }
+                        Err(e) => return Err(DecodeIppError::Io(e)),
+                    }
+                }
+                match ipp_codec::decode_with_limits(&buf, &DecodeLimits::default()) {
+                    Ok((msg, consumed)) => {
+                        let offset = consumed as u64;
+                        let len = total_len.saturating_sub(offset);
+                        return Ok(DecodedIppPayload::Spooled {
+                            msg,
+                            file,
+                            offset,
+                            len,
+                        });
+                    }
+                    Err(ipp_codec::CodecError::Truncated { .. })
+                        if !eof && buf.len() < MAX_IPP_HEADER_BYTES =>
+                    {
+                        target = (target.saturating_mul(2)).min(MAX_IPP_HEADER_BYTES);
+                    }
+                    Err(_) => return Err(DecodeIppError::Malformed),
+                }
+            }
+        })
+        .await
+        .map_err(|e| DecodeIppError::Io(io::Error::other(format!("ipp decode task failed: {e}"))))?
+    } else {
+        let raw = req.body.as_bytes();
+        let (msg, consumed) = ipp_codec::decode_with_limits(raw, &DecodeLimits::default())
+            .map_err(|_| DecodeIppError::Malformed)?;
+        Ok(DecodedIppPayload::InMemory {
+            msg,
+            document: &raw[consumed..],
+        })
+    }
+}
+
+/// Extract the destination printer/class name from an IPP request's `printer-uri`
+/// or `job-uri`/`job-id` for pre-auth `<Policy>` TLS checks (`CRYPTO-39`).
+fn resolve_ipp_policy_name(
+    cfg: &Config,
+    registry: &RwLock<Registry>,
+    jobs: &RwLock<Jobs>,
+    msg: &ipp_codec::IppMessage,
+) -> String {
+    let default_pol = cfg
+        .cupsd
+        .default_policy
+        .as_deref()
+        .unwrap_or("default")
+        .to_string();
+    let Some(op_group) = msg.group(tags::OPERATION) else {
+        return default_pol;
+    };
+
+    let mut dest_name: Option<String> = None;
+    if let Some(attr) = op_group.attributes.iter().find(|a| a.name == "printer-uri") {
+        if let Some(Value::Uri(uri)) = attr.values.first() {
+            let s = uri.as_str();
+            let path = s
+                .find("://")
+                .and_then(|i| s[i + 3..].find('/').map(|j| &s[i + 3 + j..]))
+                .unwrap_or(s.as_ref());
+            let clean = path.split(['?', '#']).next().unwrap_or(path);
+            if let Some(rest) = clean
+                .strip_prefix("/printers/")
+                .or_else(|| clean.strip_prefix("/classes/"))
+            {
+                let name = rest.trim_matches('/');
+                if !name.is_empty() && !name.contains('/') {
+                    dest_name = Some(name.to_string());
+                }
+            }
+        }
+    }
+
+    if dest_name.is_none() {
+        let job_id_opt = op_group
+            .attributes
+            .iter()
+            .find(|a| a.name == "job-id")
+            .and_then(|a| a.values.first())
+            .and_then(|v| match v {
+                Value::Integer(id) => Some(*id),
+                _ => None,
+            })
+            .or_else(|| {
+                op_group
+                    .attributes
+                    .iter()
+                    .find(|a| a.name == "job-uri")
+                    .and_then(|a| a.values.first())
+                    .and_then(|v| match v {
+                        Value::Uri(uri) => {
+                            let s = uri.as_str();
+                            let tail = s.rsplit('/').next()?;
+                            tail.parse::<i32>().ok()
+                        }
+                        _ => None,
+                    })
+            });
+        if let Some(jid) = job_id_opt {
+            let jg = jobs
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(j) = jg.get(jid) {
+                dest_name = Some(j.dest.clone());
+            }
+        }
+    }
+
+    if let Some(dest) = dest_name {
+        let reg = registry
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(p) = reg.find(&dest) {
+            if let Some(ref pol) = p.op_policy {
+                if !pol.is_empty() {
+                    return pol.clone();
+                }
+            }
+        }
+    }
+    default_pol
+}
+
+/// Return `true` if the target `<Policy>` `<Limit>` for `msg` requires TLS
+/// (`Encryption Required|Always`) for `conn` before evaluating plaintext
+/// `Authorization` credentials (`CRYPTO-39`).
+fn ipp_policy_requires_tls(
+    cfg: &Config,
+    registry: &RwLock<Registry>,
+    jobs: &RwLock<Jobs>,
+    conn: &ConnContext,
+    msg: &ipp_codec::IppMessage,
+) -> bool {
+    if conn.encrypted {
+        return false;
+    }
+    let policy_name = resolve_ipp_policy_name(cfg, registry, jobs, msg);
+    let subj = Subject {
+        user: None,
+        groups: &[],
+        system_groups: &cfg.files.system_group_names,
+        addr: conn.client_addr,
+        host: conn.peer_host.as_deref().unwrap_or(""),
+        encrypted: false,
+    };
+    authz::check_op(
+        &cfg.cupsd.policies,
+        Some(&policy_name),
+        u32::from(msg.code),
+        &subj,
+        None,
+    ) == AccessDecision::UpgradeRequired
+}
+
+fn build_ipp_error_response(req_msg: &ipp_codec::IppMessage, code: u16, message: &str) -> Vec<u8> {
+    let mut resp = ipp_codec::IppMessage::new(code);
+    resp.version = req_msg.version;
+    resp.request_id = req_msg.request_id;
+    resp.push(
+        tags::OPERATION,
+        ipp_codec::Attribute::new(
+            "attributes-charset",
+            tags::CHARSET,
+            vec![Value::Charset(ipp_codec::Text::from("utf-8"))],
+        ),
+    );
+    resp.push(
+        tags::OPERATION,
+        ipp_codec::Attribute::new(
+            "attributes-natural-language",
+            tags::LANGUAGE,
+            vec![Value::NaturalLanguage(ipp_codec::Text::from("en"))],
+        ),
+    );
+    resp.push(
+        tags::OPERATION,
+        ipp_codec::Attribute::new(
+            "status-message",
+            tags::TEXT,
+            vec![Value::Text(ipp_codec::Text::from(message))],
+        ),
+    );
+    ipp_codec::encode(&resp).unwrap_or_default()
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 async fn dispatch_ipp_async(
     state: &Arc<DaemonState>,
     cfg: &Config,
@@ -2708,30 +3646,142 @@ async fn dispatch_ipp_async(
     host_log: &str,
     http_ver: (u8, u8),
 ) -> Response {
-    let Ok(raw_body) = read_request_body_async(req).await else {
-        state.metrics.record_http_request("POST", 500);
-        return Response::status(StatusCode::INTERNAL);
+    dispatch_ipp_async_inner(
+        state,
+        cfg,
+        conn,
+        req,
+        auth_user,
+        auth_groups,
+        auth_method,
+        None,
+        host_log,
+        http_ver,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+async fn dispatch_ipp_async_inner(
+    state: &Arc<DaemonState>,
+    cfg: &Config,
+    conn: &ConnContext,
+    req: &Request,
+    mut auth_user: Option<String>,
+    mut auth_groups: Vec<String>,
+    mut auth_method: &'static str,
+    deferred_ipp_auth: Option<(AuthSchemePolicy, bool, AuthType)>,
+    host_log: &str,
+    http_ver: (u8, u8),
+) -> Response {
+    let decoded = match decode_ipp_from_request(req).await {
+        Ok(d) => d,
+        Err(DecodeIppError::Io(e)) => {
+            state.log.err(
+                Level::Error,
+                format!("Unable to read IPP request body: {e}"),
+            );
+            state.metrics.record_http_request("POST", 500);
+            return Response::status(StatusCode::INTERNAL);
+        }
+        Err(DecodeIppError::Malformed) => {
+            state.metrics.record_http_request("POST", 400);
+            state.log.access(
+                AccessCategory::Action,
+                host_log,
+                auth_user.as_deref(),
+                "POST",
+                &req.uri,
+                http_ver,
+                400,
+                0,
+                "-",
+                "-",
+            );
+            return Response::status(StatusCode::BAD_REQUEST);
+        }
     };
 
-    let Ok((msg, consumed)) = ipp_codec::decode_with_limits(&raw_body, &DecodeLimits::default())
-    else {
-        state.metrics.record_http_request("POST", 400);
-        state.log.access(
-            AccessCategory::Action,
-            host_log,
-            auth_user.as_deref(),
-            "POST",
-            &req.uri,
-            http_ver,
-            400,
-            0,
-            "-",
-            "-",
+    let (msg, doc_input) = match decoded {
+        DecodedIppPayload::InMemory { msg, document } => (msg, ops::DocumentInput::Bytes(document)),
+        DecodedIppPayload::Spooled {
+            msg,
+            file,
+            offset,
+            len,
+        } => (msg, ops::DocumentInput::File { file, offset, len }),
+    };
+
+    let op_name = op::name(msg.code);
+
+    // CRYPTO-03: Reject administrative IPP operations sent to non-`/admin` HTTP
+    // paths (e.g., `POST /` or `POST /printers/<name>`) BEFORE running deferred
+    // auth or invoking `ops`, preventing `<Location /admin>` ACL/TLS/AuthType bypass.
+    if ops::is_admin_operation(msg.code) && !ops::is_admin_request_path(&req.uri) {
+        let encoded = build_ipp_error_response(
+            &msg,
+            status::ERROR_FORBIDDEN,
+            "Administrative IPP operations must target /admin or /admin/.",
         );
-        return Response::status(StatusCode::BAD_REQUEST);
-    };
+        let status_name = status::name(status::ERROR_FORBIDDEN);
+        state.metrics.record_ipp_request(op_name, status_name);
+        let mut resp = deny_response_with_log(
+            state,
+            conn,
+            req,
+            http_ver,
+            auth_user.as_deref(),
+            auth_method,
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Administrative IPP operation rejected on non-/admin HTTP path",
+        );
+        resp.headers.set("Content-Type", "application/ipp");
+        resp.body = encoded;
+        return resp;
+    }
 
-    let document = &raw_body[consumed..];
+    // CRYPTO-39: Enforce `<Policy>` `Encryption Required|Always` BEFORE
+    // verifying deferred plaintext `Authorization` credentials!
+    if let Some(auth_policy) = deferred_ipp_auth {
+        if ipp_policy_requires_tls(cfg, &state.registry, &state.jobs, conn, &msg) {
+            let encoded = build_ipp_error_response(
+                &msg,
+                status::ERROR_CUPS_UPGRADE_REQUIRED,
+                "TLS encryption required by policy.",
+            );
+            let status_name = status::name(status::ERROR_CUPS_UPGRADE_REQUIRED);
+            state.metrics.record_ipp_request(op_name, status_name);
+            state.metrics.record_auth_failure("upgrade_required");
+            state.metrics.record_http_request("POST", 426);
+            let mut r = Response::ipp(StatusCode::UPGRADE_REQUIRED, encoded);
+            r.headers.set("Connection", "Upgrade");
+            r.headers.set("Upgrade", tls_upgrade_token_for_cfg(cfg));
+            r.headers.set("X-Content-Type-Options", "nosniff");
+            state.log.access(
+                classify_ipp_op(msg.code),
+                host_log,
+                None,
+                "POST",
+                &req.uri,
+                http_ver,
+                426,
+                r.body.len() as u64,
+                op_name,
+                status_name,
+            );
+            return r;
+        }
+        match verify_request_credentials(state, conn, req, cfg, http_ver, auth_policy).await {
+            Ok((u, g, m)) => {
+                auth_user = u;
+                auth_groups = g;
+                auth_method = m;
+            }
+            Err(resp) => return resp,
+        }
+    }
+
     let mime = state.current_mime();
     let server_root = state.current_server_root();
 
@@ -2743,7 +3793,8 @@ async fn dispatch_ipp_async(
         mime.as_ref(),
         state.subs.as_ref(),
         state.dnssd.as_ref(),
-    );
+    )
+    .with_request_path(req.uri.clone());
     ctx.is_local = conn.local;
     ctx.is_encrypted = conn.encrypted;
     // Validated HTTP `Host:` is used ONLY for response URIs, NEVER for authz ACLs!
@@ -2753,32 +3804,80 @@ async fn dispatch_ipp_async(
         .map_or_else(local_hostname, extract_host_only);
     // Verified peer host for authz host masks (NEVER HTTP `Host:`).
     ctx.peer_host.clone_from(&conn.peer_host);
-    ctx.document = document;
+    ctx.document = match &doc_input {
+        ops::DocumentInput::Bytes(b) => b,
+        ops::DocumentInput::File { .. } => &[],
+    };
+    // BUG-73: Bind IPP gzip decompression ceiling to `MaxRequestSize`.
+    if cfg.cupsd.max_request_size > 0 {
+        ctx.max_decompressed_size =
+            usize::try_from(cfg.cupsd.max_request_size).unwrap_or(usize::MAX);
+    }
     ctx.server_root = server_root;
     ctx.client_addr = conn.client_addr;
     ctx.username.clone_from(&auth_user);
     ctx.user_groups = auth_groups;
     ctx.auth_method = Some(auth_method.to_string());
 
-    // Wire Wave-2b daemon hooks: cancel_job, audit, event (D-Bus + DNS-SD + scheduler wakeup).
+    // Wire daemon hooks: cancel_job, persist_error, audit (with mTLS cert identity),
+    // and event (D-Bus with JobPrivateValues redaction + DNS-SD + scheduler wakeup).
     ctx.on_cancel_job = Some(state.scheduler.cancel_hook());
 
+    let log_for_persist = Arc::clone(&state.log);
+    let sched_for_persist = Arc::clone(&state.scheduler);
+    ctx.on_persist_error = Some(Arc::new(move |target, err| {
+        log_for_persist.err(Level::Error, format!("Unable to persist {target}: {err}"));
+        sched_for_persist.mark_dirty();
+    }));
+
     let log_for_audit = Arc::clone(&state.log);
+    let peer_cert_detail = conn.peer_cert.as_ref().map(format_peer_cert_detail);
+    let mtls_actor = conn
+        .peer_cert
+        .as_ref()
+        .map(|c| format!("mtls:{}", c.subject_cn.as_deref().unwrap_or(&c.subject_dn)));
+    let audit_auth_method = if auth_method == "none" && conn.peer_cert.is_some() {
+        "mtls"
+    } else {
+        auth_method
+    };
     ctx.on_audit = Some(Arc::new(move |rec| {
-        log_for_audit.audit_from_ops(rec, auth_method);
+        if let Some(ref cert_meta) = peer_cert_detail {
+            let enriched = ops::AuditRecord {
+                actor: rec.actor.clone().or_else(|| mtls_actor.clone()),
+                client: rec.client.clone(),
+                operation: rec.operation.clone(),
+                target: rec.target.clone(),
+                outcome: rec.outcome.clone(),
+                detail: if rec.detail.is_empty() {
+                    cert_meta.clone()
+                } else {
+                    format!("{}; {cert_meta}", rec.detail)
+                },
+            };
+            log_for_audit.audit_from_ops(&enriched, audit_auth_method);
+        } else {
+            log_for_audit.audit_from_ops(rec, audit_auth_method);
+        }
     }));
 
     let dbus_for_event = Arc::clone(&state.dbus);
     let sched_for_event = Arc::clone(&state.scheduler);
+    let cfg_for_event = Arc::clone(&state.cfg);
+    let reg_for_event = Arc::clone(&state.registry);
     ctx.on_event = Some(Arc::new(move |sig| {
-        emit_dbus_event(&dbus_for_event, sig);
+        let cur_cfg = Arc::clone(
+            &cfg_for_event
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        emit_dbus_event_for_config(&dbus_for_event, sig, &cur_cfg, &reg_for_event);
         sched_for_event.mark_dirty();
         sched_for_event.notify();
     }));
 
-    let outcome = ops::dispatch_async(&msg, &ctx).await;
+    let outcome = ops::dispatch_async_with_document(&msg, &ctx, doc_input).await;
 
-    let op_name = op::name(msg.code);
     let status_name = status::name(outcome.response.code);
     state.metrics.record_ipp_request(op_name, status_name);
 
@@ -2796,7 +3895,7 @@ async fn dispatch_ipp_async(
         state.metrics.record_auth_failure("upgrade_required");
         let mut r = Response::ipp(StatusCode::UPGRADE_REQUIRED, encoded);
         r.headers.set("Connection", "Upgrade");
-        r.headers.set("Upgrade", "TLS/1.2");
+        r.headers.set("Upgrade", tls_upgrade_token_for_cfg(cfg));
         (426u16, r)
     } else if outcome.need_auth {
         let req_auth = outcome.auth_type.unwrap_or(AuthType::Default);
@@ -2925,10 +4024,14 @@ mod tests {
     fn tmp_dir(tag: &str) -> PathBuf {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
-        let p = std::env::temp_dir().join(format!(
-            "yindle-cupsd-srv-{}-{tag}-{id}",
-            std::process::id()
-        ));
+        let base = std::env::temp_dir();
+        let root = if base.as_os_str().len() > 40 && Path::new("/tmp").is_dir() {
+            PathBuf::from("/tmp")
+        } else {
+            base
+        };
+        let short_tag: String = tag.chars().take(12).collect();
+        let p = root.join(format!("ys-{}-{short_tag}-{id}", std::process::id()));
         let _ = std::fs::remove_dir_all(&p);
         std::fs::create_dir_all(&p).unwrap();
         p
@@ -2984,7 +4087,6 @@ mod tests {
         let cfg_lock = Arc::new(RwLock::new(Arc::new(cfg.clone())));
         let root_lock = Arc::new(RwLock::new(dir.to_path_buf()));
         let (tls, client_ca_active) = init_tls_with_info(&cfg, dir, &log).unwrap();
-        let clients_sem = build_clients_semaphore(&cfg);
         let scheduler = Scheduler::new(
             Arc::clone(&cfg_lock),
             Arc::clone(&registry),
@@ -3001,6 +4103,7 @@ mod tests {
             Authenticator::new(AuthBackend::ShadowOnly).with_token_verifier(Arc::new(StaticBearer)),
         );
 
+        let (shutdown_tx, _shutdown_rx) = watch::channel(false);
         Arc::new(DaemonState {
             cfg: cfg_lock,
             httpd_cfg: Arc::new(RwLock::new(httpd_cfg)),
@@ -3020,9 +4123,11 @@ mod tests {
             dbus,
             scheduler,
             server_root: root_lock,
-            clients_sem: Arc::new(RwLock::new(clients_sem)),
+            clients_sem: Arc::new(RwLock::new(None)),
             host_clients: Arc::new(Mutex::new(HashMap::new())),
             clients_drained: Arc::new(Notify::new()),
+            shutdown_tx,
+            client_tasks: Arc::new(Mutex::new(Vec::new())),
         })
     }
 
@@ -3077,6 +4182,7 @@ DefaultAuthType Basic
             peer_host: Some("localhost".into()),
             peer_uid: Some(0), // Simulate Unix socket peercred for root!
             encrypted: false,
+            peer_cert: None,
         };
 
         // 1. Invalid Authorization header MUST return 401 and MUST NOT fall back to SO_PEERCRED!
@@ -3578,6 +4684,7 @@ DefaultAuthType Basic
             peer_host: Some("localhost".into()),
             peer_uid: None,
             encrypted: false,
+            peer_cert: None,
         };
         let post = |body: Vec<u8>, auth: Option<&str>| {
             let mut hdrs = vec![("Content-Type", "application/ipp")];
@@ -3842,17 +4949,22 @@ DefaultAuthType Basic
             .unwrap();
         assert_eq!(err.kind(), io::ErrorKind::AddrNotAvailable);
 
-        // tcp_already_covered wildcard semantics.
-        let mut covered = HashSet::new();
-        covered.insert("0.0.0.0:631".parse::<SocketAddr>().unwrap());
-        assert!(tcp_already_covered(
-            "127.0.0.1:631".parse().unwrap(),
-            &covered
-        ));
-        assert!(!tcp_already_covered(
-            "127.0.0.1:632".parse().unwrap(),
-            &covered
-        ));
+        // tcp_already_covered_checked wildcard & TLS-conflict semantics (`CRYPTO-06`).
+        let covered = vec![CoveredTcp {
+            addr: "0.0.0.0:631".parse().unwrap(),
+            ssl: false,
+            v6_only: false,
+        }];
+        assert!(
+            tcp_already_covered_checked("127.0.0.1:631".parse().unwrap(), false, &covered).unwrap()
+        );
+        assert!(
+            !tcp_already_covered_checked("127.0.0.1:632".parse().unwrap(), false, &covered)
+                .unwrap()
+        );
+        assert!(
+            tcp_already_covered_checked("127.0.0.1:631".parse().unwrap(), true, &covered).is_err()
+        );
 
         // TLS option variants and valid mTLS CA discovery (`CA:TRUE` for TLS-03 compatibility).
         let mut ca_params = rcgen::CertificateParams::new(vec!["test-client-ca".into()]).unwrap();
@@ -3927,6 +5039,7 @@ DefaultAuthType Basic
             peer_host: Some("localhost".into()),
             peer_uid: None,
             encrypted: false,
+            peer_cert: None,
         };
         let remote_plain = ConnContext {
             local: false,
@@ -3935,6 +5048,7 @@ DefaultAuthType Basic
             peer_host: None,
             peer_uid: None,
             encrypted: false,
+            peer_cert: None,
         };
 
         // 1. M-1: Plaintext `/admin-gate` returns 426 BEFORE parsing/verifying credentials
@@ -4051,6 +5165,7 @@ DefaultAuthType Basic
             peer_host: Some("localhost".into()),
             peer_uid: None,
             encrypted: true,
+            peer_cert: None,
         };
         for _ in 0..(AUTH_LOCKOUT_THRESHOLD - 1) {
             let r = dispatch_http_request(
@@ -4136,6 +5251,7 @@ DefaultAuthType Negotiate
             peer_host: Some("localhost".into()),
             peer_uid: Some(0),
             encrypted: false,
+            peer_cert: None,
         };
         let tls_conn = ConnContext {
             encrypted: true,
@@ -4240,6 +5356,7 @@ DefaultAuthType Negotiate
             peer_uid: None,
             encrypted: true,
             port: 631,
+            peer_cert: None,
         };
         let r_any_ok = dispatch_http_request(
             Arc::clone(&state),
@@ -4512,6 +5629,7 @@ DefaultAuthType Basic
             peer_host: Some("localhost".into()),
             peer_uid: Some(0),
             encrypted: true,
+            peer_cert: None,
         };
         let tls_no_peer_conn = ConnContext {
             peer_uid: None,
@@ -4563,7 +5681,7 @@ DefaultAuthType Basic
             tls_no_peer_conn.clone(),
             make_req(
                 Method::Post,
-                "/printers/p1",
+                "/admin/",
                 &[
                     ("Content-Type", "application/ipp"),
                     ("Authorization", "Bearer good-token"),
@@ -4584,7 +5702,7 @@ DefaultAuthType Basic
             tls_peer_conn.clone(),
             make_req(
                 Method::Post,
-                "/printers/p1",
+                "/admin/",
                 &[("Content-Type", "application/ipp")],
                 pause_body.clone(),
             ),
@@ -4627,7 +5745,7 @@ DefaultAuthType Basic
             &tls_no_peer_conn,
             &make_req(
                 Method::Post,
-                "/printers/p1",
+                "/admin/",
                 &[("Content-Type", "application/ipp")],
                 pause_body,
             ),
@@ -4692,7 +5810,7 @@ DefaultAuthType Basic
             let r_neg = dispatch_http_request(
                 Arc::clone(&state),
                 conn,
-                make_req(Method::Post, "/printers/p1", &hdrs, resume_body.clone()),
+                make_req(Method::Post, "/admin/", &hdrs, resume_body.clone()),
             )
             .await;
             assert!(r_neg.headers.get("www-authenticate").is_none());
@@ -4809,6 +5927,7 @@ DefaultAuthType Auto
             peer_host: None,
             peer_uid: None,
             encrypted: true,
+            peer_cert: None,
         };
 
         // 1. AUTH-01 (Bearer interleaving): 4 bad Bearer + 1 valid Bearer + 1 bad Bearer
@@ -4978,6 +6097,7 @@ DefaultAuthType Auto
             peer_host: Some("localhost".into()),
             peer_uid: Some(1001),
             encrypted: true,
+            peer_cert: None,
         };
         let unix_u2 = ConnContext {
             peer_uid: Some(1002),
@@ -5098,6 +6218,7 @@ DefaultAuthType Auto
             peer_host: None,
             peer_uid: None,
             encrypted: true,
+            peer_cert: None,
         };
         let resp = dispatch_http_request(
             Arc::clone(&state),
@@ -5143,6 +6264,7 @@ DefaultAuthType Auto
             peer_host: Some("localhost".into()),
             peer_uid: None,
             encrypted: false,
+            peer_cert: None,
         };
         for _ in 0..(AUTH_LOCKOUT_THRESHOLD + 2) {
             let r = dispatch_http_request(
@@ -5420,6 +6542,7 @@ MaxRequestSize 4096
             peer_host: Some("localhost".into()),
             peer_uid: None,
             encrypted: false,
+            peer_cert: None,
         };
         let r_big = dispatch_with_live_config(
             Arc::clone(&state),
@@ -5474,6 +6597,7 @@ WebInterface No
             peer_host: Some("localhost".into()),
             peer_uid: None,
             encrypted: false,
+            peer_cert: None,
         };
 
         // 1. Under `WebInterface No`: `/healthz` still succeeds, while `/metrics` enforces `<Location /metrics>` auth!
@@ -5535,7 +6659,12 @@ WebInterface No
         let r_post_on = dispatch_http_request(
             Arc::clone(&state),
             peer_ctx,
-            make_req(Method::Post, "/admin/web-on-post", &[], b"a=1".to_vec()),
+            make_req(
+                Method::Post,
+                "/admin/web-on-post",
+                &[("Origin", "http://localhost:631")],
+                b"a=1".to_vec(),
+            ),
         )
         .await;
         assert_eq!(r_post_on.status, StatusCode::OK);
@@ -5726,6 +6855,393 @@ WebInterface No
             "{logged}"
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[allow(clippy::too_many_lines)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn bucket9_server_security_and_bug_regression_suite() {
+        let dir = tmp_dir("b9_srv");
+        let conf = "\
+ServerName print.example.local
+ServerAlias alias1.local
+ServerAlias *.wildcard.ignored
+DefaultAuthType Basic
+SSLOptions MinTLS1.3
+MaxClients 2
+MaxClientsPerHost 1
+MaxRequestSize 2048
+WebInterface Yes
+<Location />
+  Order allow,deny
+  Allow from 127.0.0.1
+</Location>
+<Location /admin>
+  AuthType Bearer
+  Require user @SYSTEM
+  Encryption Required
+  Order allow,deny
+  Allow from 127.0.0.1
+</Location>
+<Policy default>
+  <Limit Print-Job>
+    Encryption Required
+    AuthType Basic
+    Require valid-user
+    Order deny,allow
+  </Limit>
+  <Limit Pause-Printer>
+    AuthType Bearer
+    Require user @SYSTEM
+    Order deny,allow
+  </Limit>
+  <Limit All>
+    Order deny,allow
+  </Limit>
+</Policy>
+";
+        let state = test_state(&dir, conf);
+        state
+            .registry
+            .write()
+            .unwrap()
+            .add(printer::Printer::new("p1", "ipp://127.0.0.1/ipp/print"));
+
+        let plain_conn = ConnContext {
+            local: true,
+            port: 631,
+            client_addr: "127.0.0.1".parse().unwrap(),
+            peer_host: Some("localhost".into()),
+            peer_uid: None,
+            encrypted: false,
+            peer_cert: None,
+        };
+        let tls_conn = ConnContext {
+            encrypted: true,
+            ..plain_conn.clone()
+        };
+
+        // 1. CRYPTO-03: Administrative IPP op sent to `POST /` or `POST /printers/p1`
+        //    is rejected with HTTP 403 + IPP `ERROR_FORBIDDEN`, while `POST /admin/` works!
+        let pause_body = build_ipp_body(op::PAUSE_PRINTER, Some("ipp://localhost:631/printers/p1"));
+        for (bad_path, expect_ipp_body) in [
+            ("/", true),
+            ("/printers/p1", true),
+            ("/%61dmin", false),
+            ("/admin/../printers/p1", false),
+        ] {
+            let r = dispatch_http_request(
+                Arc::clone(&state),
+                tls_conn.clone(),
+                make_req(
+                    Method::Post,
+                    bad_path,
+                    &[
+                        ("Content-Type", "application/ipp"),
+                        ("Authorization", "Bearer good-token"),
+                    ],
+                    pause_body.clone(),
+                ),
+            )
+            .await;
+            assert_eq!(r.status, StatusCode::FORBIDDEN, "path={bad_path}");
+            if expect_ipp_body || !r.body.is_empty() {
+                let (ipp_r, _) = ipp_codec::decode(&r.body).unwrap();
+                assert_eq!(ipp_r.code, status::ERROR_FORBIDDEN, "path={bad_path}");
+            }
+        }
+        let r_admin = dispatch_http_request(
+            Arc::clone(&state),
+            tls_conn.clone(),
+            make_req(
+                Method::Post,
+                "/admin/",
+                &[
+                    ("Content-Type", "application/ipp"),
+                    ("Authorization", "Bearer good-token"),
+                ],
+                pause_body,
+            ),
+        )
+        .await;
+        assert_eq!(r_admin.status, StatusCode::OK);
+        let (ipp_ok, _) = ipp_codec::decode(&r_admin.body).unwrap();
+        assert_eq!(ipp_ok.code, status::OK);
+
+        // 2. CRYPTO-39 + CRYPTO-45: Plaintext IPP `POST /` with invalid Basic creds
+        //    targeting `<Policy>` `Encryption Required` (`Print-Job`) returns `426`
+        //    with `Upgrade: TLS/1.3` (matching `MinTLS1.3`) BEFORE checking/throttling auth!
+        let print_body = build_ipp_body(op::PRINT_JOB, Some("ipp://localhost:631/printers/p1"));
+        for _ in 0..(AUTH_LOCKOUT_THRESHOLD + 2) {
+            let r426 = dispatch_http_request(
+                Arc::clone(&state),
+                plain_conn.clone(),
+                make_req(
+                    Method::Post,
+                    "/printers/p1",
+                    &[
+                        ("Content-Type", "application/ipp"),
+                        ("Authorization", "Basic bm9ib2R5Ondyb25n"),
+                    ],
+                    print_body.clone(),
+                ),
+            )
+            .await;
+            assert_eq!(r426.status, StatusCode::UPGRADE_REQUIRED);
+            assert_eq!(r426.headers.get("upgrade"), Some("TLS/1.3"));
+        }
+        // Throttle table MUST remain empty because creds were never verified over plaintext!
+        assert!(state
+            .auth_throttle
+            .lock()
+            .unwrap()
+            .source_identity
+            .is_empty());
+
+        // OPTIONS * under `SSLOptions MinTLS1.3` also emits `Upgrade: TLS/1.3`.
+        let mut opt_up = make_req(
+            Method::Options,
+            "*",
+            &[("Connection", "Upgrade"), ("Upgrade", "TLS/1.3")],
+            vec![],
+        );
+        opt_up.wants_tls_upgrade = true;
+        let r101 = dispatch_http_request(Arc::clone(&state), plain_conn.clone(), opt_up).await;
+        assert_eq!(r101.status, StatusCode::SWITCHING_PROTOCOLS);
+        assert_eq!(r101.headers.get("upgrade"), Some("TLS/1.3"));
+
+        // 3. CRYPTO-38: Self-signed SANs include CN, loopback, and explicit non-wildcard ServerAlias.
+        let sans = self_signed_sans_for_cfg(&state.current_cfg(), "print.example.local");
+        assert!(
+            sans.contains(&"print.example.local".to_string()),
+            "{sans:?}"
+        );
+        assert!(sans.contains(&"localhost".to_string()), "{sans:?}");
+        assert!(sans.contains(&"127.0.0.1".to_string()), "{sans:?}");
+        assert!(sans.contains(&"::1".to_string()), "{sans:?}");
+        assert!(sans.contains(&"alias1.local".to_string()), "{sans:?}");
+        assert!(!sans.iter().any(|s| s.contains('*')), "{sans:?}");
+
+        // 4. CRYPTO-06: Wildcard vs SSLListen conflict fails closed & IPV6_V6ONLY respected.
+        let v6_only_any: SocketAddr = "[::]:631".parse().unwrap();
+        let v4_lo: SocketAddr = "127.0.0.1:631".parse().unwrap();
+        let v6_lo: SocketAddr = "[::1]:631".parse().unwrap();
+        assert!(!tcp_addr_covered_by(v4_lo, v6_only_any, true));
+        assert!(tcp_addr_covered_by(v4_lo, v6_only_any, false));
+        assert!(tcp_addr_covered_by(v6_lo, v6_only_any, true));
+
+        let mut conflict_cfg = (*state.current_cfg()).clone();
+        conflict_cfg.cupsd.listeners = vec![
+            cups_config::Listener {
+                addr: ListenAddr::Tcp("0.0.0.0:0".parse().unwrap()),
+                ssl: false,
+            },
+            cups_config::Listener {
+                addr: ListenAddr::Tcp("127.0.0.1:631".parse().unwrap()),
+                ssl: true,
+            },
+        ];
+        // Activated wildcard `0.0.0.0:631` covering specific `SSLListen 127.0.0.1:631` resolves to TLS!
+        assert!(resolve_activated_tcp_ssl(
+            "0.0.0.0:631".parse().unwrap(),
+            false,
+            None,
+            &conflict_cfg
+        )
+        .unwrap());
+        // Adding plaintext `127.0.0.2:631` on same port creates conflict -> Err!
+        conflict_cfg.cupsd.listeners.push(cups_config::Listener {
+            addr: ListenAddr::Tcp("127.0.0.2:631".parse().unwrap()),
+            ssl: false,
+        });
+        assert!(resolve_activated_tcp_ssl(
+            "0.0.0.0:631".parse().unwrap(),
+            false,
+            None,
+            &conflict_cfg
+        )
+        .is_err());
+
+        // Live bind conflict: plaintext wildcard followed by SSLListen on same bound port -> Err!
+        let probe_l = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+        let port_c = probe_l.local_addr().unwrap().port();
+        drop(probe_l);
+        let mut live_conflict = (*state.current_cfg()).clone();
+        live_conflict.cupsd.listeners = vec![
+            cups_config::Listener {
+                addr: ListenAddr::Tcp(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port_c)),
+                ssl: false,
+            },
+            cups_config::Listener {
+                addr: ListenAddr::Tcp(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port_c)),
+                ssl: true,
+            },
+        ];
+        let bind_err = bind_listeners_with_named_activated_counted(
+            &live_conflict,
+            true,
+            false,
+            &state.log,
+            Vec::new(),
+        )
+        .await
+        .err()
+        .unwrap();
+        assert_eq!(bind_err.kind(), io::ErrorKind::InvalidInput);
+
+        // 5. CRYPTO-27: `CfgTlsVersion::Ssl3` rejected; `Encryption Required` fails closed without certs!
+        let ssl_empty = dir.join("ssl_empty");
+        std::fs::create_dir_all(&ssl_empty).unwrap();
+        let bad_ssl3 = TlsOptions {
+            max_version: CfgTlsVersion::Ssl3,
+            ..TlsOptions::default()
+        };
+        assert!(build_tls_config(&bad_ssl3, &ssl_empty).is_err());
+
+        let mut req_tls_cfg = (*state.current_cfg()).clone();
+        req_tls_cfg.cupsd.listeners.clear(); // No SSLListen, only `<Location /admin> Encryption Required`!
+        req_tls_cfg.files.create_self_signed_certs = false;
+        req_tls_cfg.files.server_keychain = Some(ssl_empty.to_string_lossy().into_owned());
+        assert!(config_requires_tls(&req_tls_cfg));
+        assert!(init_tls_with_mtls(&req_tls_cfg, &dir, &state.log, Ok(None)).is_err());
+
+        // 6. CRYPTO-23: CRL without CA fails closed; peer cert identity recorded in audit log!
+        let bad_crl = dir.join("bad.crl");
+        std::fs::write(&bad_crl, b"not-crl").unwrap();
+        assert!(build_tls_config_with_mtls_and_crl(
+            &TlsOptions::default(),
+            &ssl_empty,
+            None,
+            Some(bad_crl.clone()),
+            false,
+            false,
+        )
+        .is_err());
+
+        let mtls_conn = ConnContext {
+            peer_cert: Some(ClientCertIdentity {
+                subject_cn: Some("svc-printer".into()),
+                subject_dn: "CN=svc-printer".into(),
+                subject_alt_names: vec!["DNS:svc.local".into()],
+                sha256_fingerprint: "deadbeef".into(),
+                serial_hex: "01".into(),
+                validity: cups_tls::CertValidity {
+                    not_before: std::time::SystemTime::UNIX_EPOCH,
+                    not_after: std::time::SystemTime::now() + Duration::from_secs(86_400),
+                },
+            }),
+            ..tls_conn.clone()
+        };
+        let _ = deny_response_with_log(
+            &state,
+            &mtls_conn,
+            &make_req(Method::Get, "/secret", &[], vec![]),
+            (1, 1),
+            None,
+            "none",
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "denied",
+        );
+        let audit_log = std::fs::read_to_string(dir.join("logs").join("audit_log")).unwrap();
+        assert!(audit_log.contains("actor=mtls:svc-printer"), "{audit_log}");
+        assert!(audit_log.contains("auth_method=mtls"), "{audit_log}");
+        assert!(
+            audit_log.contains("mtls_subject%3DCN%3Dsvc-printer"),
+            "{audit_log}"
+        );
+        assert!(audit_log.contains("mtls_sha256%3Ddeadbeef"), "{audit_log}");
+
+        // 7. BUG-72: Unix peer-UID isolation & root (`uid == 0`) exemption from `MaxClientsPerHost=1`!
+        //    (Increase MaxClients temporarily to 10 while keeping MaxClientsPerHost = 1.)
+        {
+            let mut c = (*state.current_cfg()).clone();
+            c.cupsd.max_clients = 10;
+            c.cupsd.max_clients_per_host = 1;
+            *state.cfg.write().unwrap() = Arc::new(c);
+        }
+        let g_u1 =
+            ClientGuard::try_acquire_source(Arc::clone(&state), ThrottleSource::PeerUid(1001))
+                .expect("uid 1001 slot 1");
+        assert!(
+            ClientGuard::try_acquire_source(Arc::clone(&state), ThrottleSource::PeerUid(1001))
+                .is_none(),
+            "uid 1001 second slot blocked by MaxClientsPerHost=1"
+        );
+        // Different local UID and root (multiple!) MUST STILL SUCCEED!
+        let g_u2 =
+            ClientGuard::try_acquire_source(Arc::clone(&state), ThrottleSource::PeerUid(1002))
+                .expect("uid 1002 independent bucket");
+        let g_root1 =
+            ClientGuard::try_acquire_source(Arc::clone(&state), ThrottleSource::PeerUid(0))
+                .expect("root slot 1");
+        let g_root2 =
+            ClientGuard::try_acquire_source(Arc::clone(&state), ThrottleSource::PeerUid(0))
+                .expect("root slot 2 exempt from MaxClientsPerHost");
+        drop((g_u1, g_u2, g_root1, g_root2));
+
+        // 8. BUG-73: `max_body` saturates instead of becoming `None`, and `BUG-112` `bind_unix`
+        //    enforces OS `max_sun_path()`.
+        let mut huge_cfg = (*state.current_cfg()).clone();
+        huge_cfg.cupsd.max_request_size = u64::MAX;
+        assert!(build_server_config(&huge_cfg).max_body.is_some());
+
+        let too_long = PathBuf::from(format!("/tmp/{}.sock", "a".repeat(sys::max_sun_path() + 5)));
+        let sun_err = bind_unix(&too_long).err().unwrap();
+        assert_eq!(sun_err.kind(), io::ErrorKind::InvalidInput);
+
+        // 9. BUG-22: Disk-spooled IPP `Print-Job` streams directly via `DocumentInput::File`!
+        {
+            let mut c = (*state.current_cfg()).clone();
+            c.cupsd.max_request_size = 64 * 1024;
+            c.cupsd.policies = vec![cups_config::default_policy()];
+            *state.cfg.write().unwrap() = Arc::new(c.clone());
+            let mut hcfg = build_server_config(&c);
+            hcfg.spool_threshold = Some(256); // force spooling to disk!
+            *state.httpd_cfg.write().unwrap() = Arc::new(hcfg);
+            let _ = state.bump_config_generation();
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = watch::channel(false);
+        let srv = tokio::spawn(accept_tcp_loop(listener, false, Arc::clone(&state), rx));
+
+        let mut pj = ipp_request(op::PRINT_JOB, Some("p1"));
+        pj.group_mut(tags::OPERATION)
+            .attributes
+            .push(Attribute::new(
+                "document-format",
+                tags::MIMETYPE,
+                vec![Value::MimeMediaType(Text::from("application/octet-stream"))],
+            ));
+        let mut pj_wire = ipp_codec::encode(&pj).unwrap();
+        let doc_payload = vec![b'Z'; 4096];
+        pj_wire.extend_from_slice(&doc_payload);
+
+        let mut req_raw = format!(
+            "POST /printers/p1 HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/ipp\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            pj_wire.len()
+        )
+        .into_bytes();
+        req_raw.extend_from_slice(&pj_wire);
+
+        let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let resp_str = http_roundtrip(&mut s, &req_raw).await;
+        assert!(
+            resp_str.starts_with("HTTP/1.1 200 OK"),
+            "{}",
+            &resp_str[..resp_str.len().min(200)]
+        );
+        // Verify spooled document bytes arrived intact in the job data file!
+        let job_id = *state.jobs.read().unwrap().by_id.keys().next().unwrap();
+        let saved_doc = std::fs::read(job::Job::data_path(&dir.join("spool"), job_id, 1)).unwrap();
+        assert_eq!(saved_doc, doc_payload);
+
+        tx.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), srv)
+            .await
+            .unwrap()
+            .unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

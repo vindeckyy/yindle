@@ -32,7 +32,10 @@ pub use fs::{
     read_file_nofollow_bounded, rename_noreplace, try_lock_exclusive, FlockGuard, TempDir,
 };
 #[cfg(unix)]
-pub use net::{local_interfaces, peer_cred, set_socket_timeouts, socket_family, LocalInterface};
+pub use net::{
+    local_interfaces, max_sun_path, peer_cred, set_socket_timeouts, socket_family,
+    socket_ipv6_v6only, LocalInterface,
+};
 #[cfg(unix)]
 pub use nss::{
     check_password, check_password_with_identity, constant_time_eq, crypt_r_hash, gid_of,

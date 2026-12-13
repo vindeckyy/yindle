@@ -13,16 +13,29 @@
 
 use std::fmt::Write as _;
 use std::io::Read as _;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 use std::sync::RwLock;
 
+use authz::{AuthScheme, Subject};
 use cups_config::Config;
 use httpd::{Response, StatusCode};
+use ipp_codec::ops::op;
 use job::Jobs;
-use printer::{pstate, redact_device_uri, Registry};
+use printer::{pstate, redact_device_uri, Printer, Registry};
 
 use crate::cli::VERSION;
 use crate::metrics::Metrics;
+
+/// Caller identity and connection context for built-in Web UI authorization (`CRYPTO-19`).
+#[derive(Debug, Clone, Copy)]
+pub struct WebRequestContext<'a> {
+    /// Whether the connection originated from a local interface/Unix socket (`!p.shared` hidden otherwise).
+    pub is_local: bool,
+    /// Full authorization subject (authenticated user, groups, system groups, peer IP/host, TLS).
+    pub subject: &'a Subject<'a>,
+    /// Verified authentication scheme (`Basic`, `Bearer`, `PeerCred`, or `None`).
+    pub auth_scheme: AuthScheme,
+}
 
 /// Maximum static asset size served from `DocumentRoot` (16 MiB).
 pub const MAX_STATIC_FILE_BYTES: u64 = 16 * 1024 * 1024;
@@ -64,7 +77,20 @@ pub async fn static_get_async(uri: &str, doc_root: &Path) -> Response {
 
     let rel = path_part.trim_start_matches('/');
     let rel_target = if rel.is_empty() { "index.html" } else { rel };
-    let candidate = canon_root.join(rel_target);
+    let mut expected_rel = PathBuf::new();
+    for comp in Path::new(rel_target).components() {
+        match comp {
+            Component::Normal(seg) => expected_rel.push(seg),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Response::status(StatusCode::FORBIDDEN).with_security_headers();
+            }
+        }
+    }
+    if expected_rel.as_os_str().is_empty() {
+        return Response::status(StatusCode::FORBIDDEN).with_security_headers();
+    }
+    let candidate = canon_root.join(&expected_rel);
 
     let canon_file = match tokio::fs::canonicalize(&candidate).await {
         Ok(p) => p,
@@ -74,7 +100,13 @@ pub async fn static_get_async(uri: &str, doc_root: &Path) -> Response {
         Err(_) => return Response::status(StatusCode::FORBIDDEN).with_security_headers(),
     };
 
-    if !canon_file.starts_with(&canon_root) {
+    // Enforce containment AND byte-for-byte relative path match so case-insensitive
+    // filesystems (e.g. macOS APFS) cannot map `/Admin/file` to `<DocumentRoot>/admin/file`
+    // bypassing `<Location /admin>` (`CRYPTO-43`).
+    let Ok(actual_rel) = canon_file.strip_prefix(&canon_root) else {
+        return Response::status(StatusCode::FORBIDDEN).with_security_headers();
+    };
+    if actual_rel.as_os_str().as_encoded_bytes() != expected_rel.as_os_str().as_encoded_bytes() {
         return Response::status(StatusCode::FORBIDDEN).with_security_headers();
     }
 
@@ -91,7 +123,13 @@ pub async fn static_get_async(uri: &str, doc_root: &Path) -> Response {
 }
 
 fn read_static_file_nofol(canon_file: &Path) -> Result<Vec<u8>, StatusCode> {
-    let file = match sys::open_readonly_nofollow(canon_file) {
+    // Open with O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC via `open_no_symlinks`
+    // so FIFOs inside DocumentRoot never block Tokio blocking workers and no path
+    // component symlink can be followed (`BUG-79`).
+    let file = match sys::open_no_symlinks(
+        canon_file,
+        libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+    ) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(StatusCode::NOT_FOUND),
         Err(_) => return Err(StatusCode::FORBIDDEN),
@@ -100,6 +138,9 @@ fn read_static_file_nofol(canon_file: &Path) -> Result<Vec<u8>, StatusCode> {
         return Err(StatusCode::FORBIDDEN);
     };
     if !meta.is_file() {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    if sys::clear_nonblock(&file).is_err() {
         return Err(StatusCode::FORBIDDEN);
     }
     if meta.len() > MAX_STATIC_FILE_BYTES {
@@ -156,12 +197,87 @@ pub fn escape_html(input: &str) -> String {
     out
 }
 
+fn is_web_system_admin(cfg: &Config, auth_user: Option<&str>, auth_groups: &[String]) -> bool {
+    auth_user.is_some()
+        && auth_groups
+            .iter()
+            .any(|g| cfg.files.system_group_names.iter().any(|sg| sg == g))
+}
+
+fn printer_visible_to_web_caller(
+    cfg: &Config,
+    p: &Printer,
+    web_ctx: &WebRequestContext<'_>,
+) -> bool {
+    if !web_ctx.is_local && !p.shared {
+        return false;
+    }
+    if p.users.is_empty() || is_web_system_admin(cfg, web_ctx.subject.user, web_ctx.subject.groups)
+    {
+        return true;
+    }
+    let Some(auth_user) = web_ctx.subject.user else {
+        if p.deny_users {
+            return false;
+        }
+        return p
+            .users
+            .iter()
+            .any(|u| u.eq_ignore_ascii_case("@ALL") || u.eq_ignore_ascii_case("all"));
+    };
+    let listed = p.users.iter().any(|entry| {
+        if entry.eq_ignore_ascii_case("@ALL") || entry.eq_ignore_ascii_case("all") {
+            return true;
+        }
+        if let Some(group) = entry.strip_prefix('@') {
+            return !group.is_empty() && web_ctx.subject.groups.iter().any(|g| g == group);
+        }
+        entry.eq_ignore_ascii_case(auth_user)
+    });
+    if p.deny_users {
+        !listed
+    } else {
+        listed
+    }
+}
+
+fn can_view_job_in_web_ui(
+    cfg: &Config,
+    reg: &Registry,
+    j: &job::Job,
+    default_policy: &str,
+    web_ctx: &WebRequestContext<'_>,
+) -> bool {
+    let policy_name = if let Some(p) = reg.find(&j.dest) {
+        if !printer_visible_to_web_caller(cfg, p, web_ctx) {
+            return false;
+        }
+        p.op_policy
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(default_policy)
+    } else {
+        default_policy
+    };
+    authz::check_op_for_auth(
+        &cfg.cupsd.policies,
+        Some(policy_name),
+        u32::from(op::GET_JOBS),
+        web_ctx.subject,
+        Some(&j.username),
+        web_ctx.auth_scheme,
+        cfg.cupsd.default_auth_type,
+    )
+    .is_allowed()
+}
+
 /// Render the built-in read-only HTML status Web UI fallback when `WebInterface Yes`
 /// and neither a CGI binary nor a static file exists in `DocumentRoot`.
 ///
 /// Handles `/`, `/index.html`, `/printers`, `/printers/<name>`, `/classes`,
-/// `/classes/<name>`, and `/jobs`. Enforces `JobPrivateAccess`/`JobPrivateValues`
-/// redaction on `/jobs` matching IPP `Get-Jobs`. Returns `None` for non-UI paths.
+/// `/classes/<name>`, and `/jobs`. Enforces `Shared No`, `AllowUser`/`DenyUser`,
+/// per-destination `<Policy>` `Get-Jobs` authorization, and
+/// `JobPrivateAccess`/`JobPrivateValues` redaction matching IPP (`CRYPTO-19`).
 #[must_use]
 #[allow(clippy::too_many_arguments)]
 pub fn render_builtin_ui(
@@ -171,8 +287,7 @@ pub fn render_builtin_ui(
     jobs: &RwLock<Jobs>,
     metrics: &Metrics,
     server_name: &str,
-    auth_user: Option<&str>,
-    auth_groups: &[String],
+    web_ctx: WebRequestContext<'_>,
 ) -> Option<Response> {
     let (path_raw, query) = uri.split_once('?').map_or((uri, ""), |(p, q)| (p, q));
     let path = path_raw.split('#').next().unwrap_or(path_raw);
@@ -180,25 +295,17 @@ pub fn render_builtin_ui(
     let norm = if trimmed.is_empty() { "/" } else { trimmed };
 
     let html = match norm {
-        "/" | "/index.html" => render_home(registry, jobs, metrics, server_name),
-        "/printers" => render_printers_list(registry, server_name, false),
-        "/classes" => render_printers_list(registry, server_name, true),
-        "/jobs" => render_jobs_list(
-            cfg,
-            registry,
-            jobs,
-            server_name,
-            query,
-            auth_user,
-            auth_groups,
-        ),
+        "/" | "/index.html" => render_home(cfg, registry, jobs, metrics, server_name, &web_ctx),
+        "/printers" => render_printers_list(cfg, registry, server_name, false, &web_ctx),
+        "/classes" => render_printers_list(cfg, registry, server_name, true, &web_ctx),
+        "/jobs" => render_jobs_list(cfg, registry, jobs, server_name, query, &web_ctx),
         other if other.starts_with("/printers/") => {
             let name = &other["/printers/".len()..];
-            render_printer_detail(registry, jobs, server_name, name, false)?
+            render_printer_detail(cfg, registry, jobs, server_name, name, false, &web_ctx)?
         }
         other if other.starts_with("/classes/") => {
             let name = &other["/classes/".len()..];
-            render_printer_detail(registry, jobs, server_name, name, true)?
+            render_printer_detail(cfg, registry, jobs, server_name, name, true, &web_ctx)?
         }
         _ => return None,
     };
@@ -255,24 +362,55 @@ fn state_label(state: i32) -> &'static str {
 }
 
 fn render_home(
+    cfg: &Config,
     registry: &RwLock<Registry>,
     jobs: &RwLock<Jobs>,
     metrics: &Metrics,
     server_name: &str,
+    web_ctx: &WebRequestContext<'_>,
 ) -> String {
-    let (printer_count, class_count, default_name) = {
+    let default_policy = cfg
+        .cupsd
+        .default_policy
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("default");
+    let (printer_count, class_count, default_name, active_jobs, total_jobs) = {
         let reg = registry
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let classes = reg.printers.values().filter(|p| p.is_class()).count();
-        let printers = reg.printers.len().saturating_sub(classes);
-        (printers, classes, reg.default.clone())
-    };
-    let (active_jobs, total_jobs) = {
+        let mut printers = 0usize;
+        let mut classes = 0usize;
+        for p in reg.printers.values() {
+            if !printer_visible_to_web_caller(cfg, p, web_ctx) {
+                continue;
+            }
+            if p.is_class() {
+                classes += 1;
+            } else {
+                printers += 1;
+            }
+        }
+        let default_name = reg.default.as_deref().and_then(|name| {
+            reg.find(name)
+                .filter(|p| printer_visible_to_web_caller(cfg, p, web_ctx))
+                .map(|_| name.to_string())
+        });
         let jg = jobs
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        (jg.active().count(), jg.by_id.len())
+        let mut active = 0usize;
+        let mut total = 0usize;
+        for j in jg.by_id.values() {
+            if !can_view_job_in_web_ui(cfg, &reg, j, default_policy, web_ctx) {
+                continue;
+            }
+            total += 1;
+            if !j.state.is_final() {
+                active += 1;
+            }
+        }
+        (printers, classes, default_name, active, total)
     };
     let def = default_name
         .as_deref()
@@ -294,9 +432,11 @@ fn render_home(
 }
 
 fn render_printers_list(
+    cfg: &Config,
     registry: &RwLock<Registry>,
     server_name: &str,
     classes_only: bool,
+    web_ctx: &WebRequestContext<'_>,
 ) -> String {
     let heading = if classes_only { "Classes" } else { "Printers" };
     let prefix = if classes_only {
@@ -315,7 +455,7 @@ fn render_printers_list(
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut count = 0usize;
     for p in reg.printers.values() {
-        if p.is_class() != classes_only {
+        if p.is_class() != classes_only || !printer_visible_to_web_caller(cfg, p, web_ctx) {
             continue;
         }
         count += 1;
@@ -346,11 +486,13 @@ fn render_printers_list(
 }
 
 fn render_printer_detail(
+    cfg: &Config,
     registry: &RwLock<Registry>,
     jobs: &RwLock<Jobs>,
     server_name: &str,
     name: &str,
     expect_class: bool,
+    web_ctx: &WebRequestContext<'_>,
 ) -> Option<String> {
     let p = {
         let reg = registry
@@ -358,7 +500,7 @@ fn render_printer_detail(
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         reg.printers.get(name)?.clone()
     };
-    if p.is_class() != expect_class {
+    if p.is_class() != expect_class || !printer_visible_to_web_caller(cfg, &p, web_ctx) {
         return None;
     }
     let esc_name = escape_html(&p.name);
@@ -423,11 +565,9 @@ pub fn should_redact_web_job_attr(
     auth_user: Option<&str>,
     auth_groups: &[String],
 ) -> bool {
-    let is_system_admin = auth_user == Some("root")
-        || (auth_user.is_some()
-            && auth_groups
-                .iter()
-                .any(|g| cfg.files.system_group_names.iter().any(|sg| sg == g)));
+    // CRYPTO-19: never hardcode `auth_user == Some("root")` — honor SystemGroup only!
+    let is_system_admin = is_web_system_admin(cfg, auth_user, auth_groups);
+    let is_owner = auth_user.is_some_and(|u| u.eq_ignore_ascii_case(job_owner));
 
     let pol = cfg
         .cupsd
@@ -438,7 +578,7 @@ pub fn should_redact_web_job_attr(
 
     let Some(pol) = pol else {
         // Fail closed when policy is absent (only owner or @SYSTEM sees private values).
-        if auth_user == Some(job_owner) || is_system_admin {
+        if is_owner || is_system_admin {
             return false;
         }
         return DEFAULT_JOB_PRIVATE_VALUES
@@ -460,19 +600,25 @@ pub fn should_redact_web_job_attr(
             continue;
         }
         if tok.eq_ignore_ascii_case("default") {
-            if auth_user == Some(job_owner) || is_system_admin {
+            if is_owner || is_system_admin {
                 return false;
             }
             continue;
         }
-        if tok == "@OWNER" {
-            if auth_user == Some(job_owner) {
+        if tok.eq_ignore_ascii_case("@OWNER") {
+            if is_owner {
                 return false;
             }
             continue;
         }
-        if tok == "@SYSTEM" {
+        if tok.eq_ignore_ascii_case("@SYSTEM") {
             if is_system_admin {
+                return false;
+            }
+            continue;
+        }
+        if tok.eq_ignore_ascii_case("valid-user") {
+            if auth_user.is_some() {
                 return false;
             }
             continue;
@@ -483,7 +629,7 @@ pub fn should_redact_web_job_attr(
             }
             continue;
         }
-        if auth_user == Some(tok) {
+        if auth_user.is_some_and(|u| u.eq_ignore_ascii_case(tok)) {
             return false;
         }
     }
@@ -527,9 +673,10 @@ fn render_jobs_list(
     jobs: &RwLock<Jobs>,
     server_name: &str,
     query: &str,
-    auth_user: Option<&str>,
-    auth_groups: &[String],
+    web_ctx: &WebRequestContext<'_>,
 ) -> String {
+    let auth_user = web_ctx.subject.user;
+    let auth_groups = web_ctx.subject.groups;
     let show_all = query.contains("which_jobs=all");
     let show_completed = query.contains("which_jobs=completed");
     let mut body = String::from(
@@ -560,7 +707,7 @@ fn render_jobs_list(
         } else {
             !j.state.is_final()
         };
-        if !include {
+        if !include || !can_view_job_in_web_ui(cfg, &reg, j, default_policy, web_ctx) {
             continue;
         }
         count += 1;
@@ -741,9 +888,68 @@ mod tests {
 
         let m = Metrics::default();
         let sys_groups = vec!["lpadmin".to_string()];
+        let user_groups = vec!["users".to_string()];
+        let mk_ctx = |user: Option<&'static str>, groups: &'static [String], is_local: bool| {
+            // Note: helper built below inline with borrowed lifetimes.
+            (user, groups, is_local)
+        };
+        let _ = mk_ctx;
+        let local_ip: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+        let anon_subj = Subject {
+            user: None,
+            groups: &[],
+            system_groups: &cfg.files.system_group_names,
+            addr: local_ip,
+            host: "localhost",
+            encrypted: false,
+        };
+        let anon_ctx = WebRequestContext {
+            is_local: true,
+            subject: &anon_subj,
+            auth_scheme: AuthScheme::None,
+        };
+        let charlie_subj = Subject {
+            user: Some("charlie"),
+            groups: &user_groups,
+            system_groups: &cfg.files.system_group_names,
+            addr: local_ip,
+            host: "localhost",
+            encrypted: false,
+        };
+        let charlie_ctx = WebRequestContext {
+            is_local: true,
+            subject: &charlie_subj,
+            auth_scheme: AuthScheme::Basic,
+        };
+        let owner_subj = Subject {
+            user: Some("<b>alice</b>"),
+            groups: &[],
+            system_groups: &cfg.files.system_group_names,
+            addr: local_ip,
+            host: "localhost",
+            encrypted: false,
+        };
+        let owner_ctx = WebRequestContext {
+            is_local: true,
+            subject: &owner_subj,
+            auth_scheme: AuthScheme::Basic,
+        };
+        let admin_subj = Subject {
+            user: Some("admin"),
+            groups: &sys_groups,
+            system_groups: &cfg.files.system_group_names,
+            addr: local_ip,
+            host: "localhost",
+            encrypted: false,
+        };
+        let admin_ctx = WebRequestContext {
+            is_local: true,
+            subject: &admin_subj,
+            auth_scheme: AuthScheme::Basic,
+        };
 
         // Home
-        let home = render_builtin_ui("/", &cfg, &reg, &jobs, &m, "print<host>", None, &[]).unwrap();
+        let home = render_builtin_ui("/", &cfg, &reg, &jobs, &m, "print<host>", anon_ctx).unwrap();
         assert_eq!(home.status, StatusCode::OK);
         let home_s = String::from_utf8(home.body).unwrap();
         assert!(home_s.contains("Printers: 1"));
@@ -751,27 +957,26 @@ mod tests {
         assert!(home_s.contains("print&lt;host&gt;"));
 
         // Printers list & detail (XSS escaped + credentials redacted!)
-        let plist =
-            render_builtin_ui("/printers", &cfg, &reg, &jobs, &m, "srv", None, &[]).unwrap();
+        let plist = render_builtin_ui("/printers", &cfg, &reg, &jobs, &m, "srv", anon_ctx).unwrap();
         let plist_s = String::from_utf8(plist.body).unwrap();
         assert!(plist_s.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
         assert!(!plist_s.contains("<script>"));
 
         let pdet =
-            render_builtin_ui("/printers/office", &cfg, &reg, &jobs, &m, "srv", None, &[]).unwrap();
+            render_builtin_ui("/printers/office", &cfg, &reg, &jobs, &m, "srv", anon_ctx).unwrap();
         let pdet_s = String::from_utf8(pdet.body).unwrap();
         assert!(pdet_s.contains("***@10.0.0.5"));
         assert!(!pdet_s.contains("supersecret"));
         // Requesting class under /printers/ returns None
         assert!(
-            render_builtin_ui("/printers/pool", &cfg, &reg, &jobs, &m, "srv", None, &[]).is_none()
+            render_builtin_ui("/printers/pool", &cfg, &reg, &jobs, &m, "srv", anon_ctx).is_none()
         );
 
         // Classes list & detail
-        let clist = render_builtin_ui("/classes", &cfg, &reg, &jobs, &m, "srv", None, &[]).unwrap();
+        let clist = render_builtin_ui("/classes", &cfg, &reg, &jobs, &m, "srv", anon_ctx).unwrap();
         assert!(String::from_utf8(clist.body).unwrap().contains("pool"));
         let cdet =
-            render_builtin_ui("/classes/pool", &cfg, &reg, &jobs, &m, "srv", None, &[]).unwrap();
+            render_builtin_ui("/classes/pool", &cfg, &reg, &jobs, &m, "srv", anon_ctx).unwrap();
         assert!(String::from_utf8(cdet.body).unwrap().contains("office"));
 
         // Privacy enforcement on `/jobs`:
@@ -783,8 +988,7 @@ mod tests {
             &jobs,
             &m,
             "srv",
-            None,
-            &[],
+            anon_ctx,
         )
         .unwrap();
         let j_anon_s = String::from_utf8(j_anon.body).unwrap();
@@ -796,17 +1000,8 @@ mod tests {
         assert!(!j_anon_s.contains("<td>bob</td>"));
 
         // 2. Non-owner authenticated user (`charlie`) MUST also see "Withheld"!
-        let j_other = render_builtin_ui(
-            "/jobs",
-            &cfg,
-            &reg,
-            &jobs,
-            &m,
-            "srv",
-            Some("charlie"),
-            &["users".into()],
-        )
-        .unwrap();
+        let j_other =
+            render_builtin_ui("/jobs", &cfg, &reg, &jobs, &m, "srv", charlie_ctx).unwrap();
         let j_other_s = String::from_utf8(j_other.body).unwrap();
         assert!(j_other_s.contains("<td>Withheld</td><td>Withheld</td>"));
         assert!(!j_other_s.contains("Doc &lt;1&gt;"));
@@ -819,8 +1014,7 @@ mod tests {
             &jobs,
             &m,
             "srv",
-            Some("<b>alice</b>"),
-            &[],
+            owner_ctx,
         )
         .unwrap();
         let j_owner_s = String::from_utf8(j_owner.body).unwrap();
@@ -829,17 +1023,7 @@ mod tests {
         assert!(!j_owner_s.contains("<td>bob</td>"));
 
         // 4. `@SYSTEM` admin sees all jobs' real titles & usernames (including active/completed filters)!
-        let j_act = render_builtin_ui(
-            "/jobs",
-            &cfg,
-            &reg,
-            &jobs,
-            &m,
-            "srv",
-            Some("admin"),
-            &sys_groups,
-        )
-        .unwrap();
+        let j_act = render_builtin_ui("/jobs", &cfg, &reg, &jobs, &m, "srv", admin_ctx).unwrap();
         let j_act_s = String::from_utf8(j_act.body).unwrap();
         assert!(j_act_s.contains("Doc &lt;1&gt;"));
         assert!(!j_act_s.contains("<td>2</td>"));
@@ -851,8 +1035,7 @@ mod tests {
             &jobs,
             &m,
             "srv",
-            Some("admin"),
-            &sys_groups,
+            admin_ctx,
         )
         .unwrap();
         let j_comp_s = String::from_utf8(j_comp.body).unwrap();
@@ -862,7 +1045,7 @@ mod tests {
 
         // Unknown route -> None
         assert!(
-            render_builtin_ui("/does-not-exist", &cfg, &reg, &jobs, &m, "srv", None, &[]).is_none()
+            render_builtin_ui("/does-not-exist", &cfg, &reg, &jobs, &m, "srv", anon_ctx).is_none()
         );
 
         // Empty tables render cleanly
@@ -876,8 +1059,7 @@ mod tests {
                 &empty_jobs,
                 &m,
                 "srv",
-                None,
-                &[]
+                anon_ctx
             )
             .unwrap()
             .body
@@ -885,7 +1067,7 @@ mod tests {
         .unwrap()
         .contains("No printers configured"));
         assert!(String::from_utf8(
-            render_builtin_ui("/jobs", &cfg, &empty_reg, &empty_jobs, &m, "srv", None, &[])
+            render_builtin_ui("/jobs", &cfg, &empty_reg, &empty_jobs, &m, "srv", anon_ctx)
                 .unwrap()
                 .body
         )
@@ -902,7 +1084,8 @@ mod tests {
         };
         cfg.files.system_group_names = vec!["lpadmin".into()];
 
-        // Missing policy fails closed for anonymous/non-owner, allows owner & root.
+        // Missing policy fails closed for anonymous/non-owner AND for `"root"` lacking SystemGroup (`CRYPTO-19`),
+        // allowing owner and real `@SYSTEM` members.
         assert!(should_redact_web_job_attr(
             &cfg,
             "missing",
@@ -919,13 +1102,21 @@ mod tests {
             Some("alice"),
             &[]
         ));
-        assert!(!should_redact_web_job_attr(
+        assert!(should_redact_web_job_attr(
             &cfg,
             "missing",
             "alice",
             "job-name",
             Some("root"),
             &[]
+        ));
+        assert!(!should_redact_web_job_attr(
+            &cfg,
+            "missing",
+            "alice",
+            "job-name",
+            Some("root"),
+            &["lpadmin".into()]
         ));
 
         // Custom policies covering `all`, `none`, `default`, `@group`, named user, and JobPrivateValues variants.
@@ -1022,5 +1213,152 @@ mod tests {
             None,
             &[]
         ));
+    }
+
+    #[allow(clippy::too_many_lines)]
+    #[tokio::test]
+    async fn crypto19_crypto30_crypto43_bug79_web_acl_shared_case_and_fifo() {
+        let mut cfg = Config {
+            cupsd: cups_config::CupsdConfig::defaults(),
+            files: cups_config::CupsFilesConfig::defaults(),
+        };
+        cfg.files.system_group_names = vec!["lpadmin".into()];
+        let mut pol = cups_config::default_policy();
+        pol.job_access = vec!["@owner".into(), "@system".into(), "Carol".into()];
+        cfg.cupsd.policies.push(pol);
+
+        let reg = RwLock::new(Registry::default());
+        {
+            let mut r = reg.write().unwrap();
+            let mut pub_p = Printer::new("pub_q", "ipp://10.0.0.1/ipp");
+            pub_p.shared = true;
+            pub_p.users = vec!["alice".into()];
+            pub_p.deny_users = false;
+            r.add(pub_p);
+
+            let mut priv_p = Printer::new("priv_q", "ipp://10.0.0.2/ipp");
+            priv_p.shared = false;
+            r.add(priv_p);
+
+            let mut denied_p = Printer::new("denied_q", "ipp://10.0.0.3/ipp");
+            denied_p.shared = true;
+            denied_p.users = vec!["bob".into()];
+            denied_p.deny_users = true;
+            r.add(denied_p);
+        }
+        let jobs = RwLock::new(Jobs::default());
+        {
+            let mut jg = jobs.write().unwrap();
+            let mut j1 = Job::new(1, "priv_q", "alice");
+            j1.title = "SecretPrivJob".into();
+            jg.by_id.insert(1, j1);
+            let mut j2 = Job::new(2, "pub_q", "alice");
+            j2.title = "PublicQueueJob".into();
+            jg.by_id.insert(2, j2);
+        }
+        let m = Metrics::new(0);
+
+        // CRYPTO-19: Remote user `bob` cannot see `Shared No` (`priv_q`), cannot see
+        // `AllowUser alice` (`pub_q`), and cannot see `DenyUser bob` (`denied_q`).
+        let bob_groups: Vec<String> = vec![];
+        let bob_subj = Subject {
+            user: Some("bob"),
+            groups: &bob_groups,
+            system_groups: &cfg.files.system_group_names,
+            addr: "203.0.113.5".parse().unwrap(),
+            host: "",
+            encrypted: true,
+        };
+        let remote_bob = WebRequestContext {
+            is_local: false,
+            subject: &bob_subj,
+            auth_scheme: AuthScheme::Basic,
+        };
+        let list_bob =
+            render_builtin_ui("/printers", &cfg, &reg, &jobs, &m, "srv", remote_bob).unwrap();
+        let list_bob_s = String::from_utf8(list_bob.body).unwrap();
+        assert!(!list_bob_s.contains("priv_q"), "{list_bob_s}");
+        assert!(!list_bob_s.contains("pub_q"), "{list_bob_s}");
+        assert!(!list_bob_s.contains("denied_q"), "{list_bob_s}");
+        assert!(
+            render_builtin_ui("/printers/priv_q", &cfg, &reg, &jobs, &m, "srv", remote_bob)
+                .is_none()
+        );
+        // Jobs for invisible queues are also filtered out of `/jobs`!
+        let jobs_bob = render_builtin_ui(
+            "/jobs?which_jobs=all",
+            &cfg,
+            &reg,
+            &jobs,
+            &m,
+            "srv",
+            remote_bob,
+        )
+        .unwrap();
+        let jobs_bob_s = String::from_utf8(jobs_bob.body).unwrap();
+        assert!(!jobs_bob_s.contains("priv_q"), "{jobs_bob_s}");
+        assert!(!jobs_bob_s.contains("pub_q"), "{jobs_bob_s}");
+
+        // CRYPTO-19 + CRYPTO-30: `root` without `@SYSTEM` group membership MUST NOT bypass
+        // redaction, while lowercase `@owner`, `@system`, and case-insensitive `carol` match!
+        assert!(should_redact_web_job_attr(
+            &cfg,
+            "default",
+            "alice",
+            "job-name",
+            Some("root"),
+            &[]
+        ));
+        assert!(!should_redact_web_job_attr(
+            &cfg,
+            "default",
+            "alice",
+            "job-name",
+            Some("ALICE"),
+            &[]
+        ));
+        assert!(!should_redact_web_job_attr(
+            &cfg,
+            "default",
+            "alice",
+            "job-name",
+            Some("carol"),
+            &[]
+        ));
+        assert!(!should_redact_web_job_attr(
+            &cfg,
+            "default",
+            "alice",
+            "job-name",
+            Some("ops"),
+            &["lpadmin".into()]
+        ));
+
+        // CRYPTO-43: Case-mismatch static request MUST fail closed (never serve `hello.txt` for `/HELLO.txt`).
+        let root = tmp_dir("web_c43_b79");
+        std::fs::write(root.join("hello.txt"), b"ok").unwrap();
+        assert_eq!(
+            static_get_async("/hello.txt", &root).await.status,
+            StatusCode::OK
+        );
+        let mismatch = static_get_async("/HELLO.txt", &root).await;
+        assert_ne!(mismatch.status, StatusCode::OK);
+
+        // BUG-79: FIFO inside DocumentRoot fails fast without blocking (`O_NONBLOCK`).
+        let fifo = root.join("trap.fifo");
+        let mk = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(mk.success());
+        let fifo_resp = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            static_get_async("/trap.fifo", &root),
+        )
+        .await
+        .expect("FIFO static_get_async must not block!");
+        assert_ne!(fifo_resp.status, StatusCode::OK);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

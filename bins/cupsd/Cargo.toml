@@ -27,7 +27,7 @@ pipeline = { path = "../../crates/pipeline" }
 printer = { path = "../../crates/printer" }
 sys = { path = "../../crates/sys", package = "yindle-sys" }
 tokio = { version = "1", features = ["net", "rt-multi-thread", "macros", "signal", "fs", "io-util", "time", "sync", "process"] }
-tokio-rustls = "0.26.6"
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs", "logging", "tls12"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
