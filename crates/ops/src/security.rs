@@ -1498,9 +1498,210 @@ mod tests {
     fn is_admin_request_path_rejects_dotdot_segments() {
         assert!(is_admin_request_path("/admin"));
         assert!(is_admin_request_path("/admin/"));
+        assert!(!is_admin_request_path("admin"));
+        assert!(!is_admin_request_path("/admin\\foo"));
+        assert!(!is_admin_request_path("/admin\n"));
+        assert!(!is_admin_request_path("/%61dmin"));
         assert!(!is_admin_request_path("/printers/../admin"));
         assert!(!is_admin_request_path("/printers/../admin/"));
         assert!(!is_admin_request_path("/admin/sub/.."));
         assert!(!is_admin_request_path("/../admin"));
+    }
+
+    #[test]
+    fn file_device_path_extraction_and_regex_engine_coverage() {
+        // extract_file_device_path variants & rejections
+        assert_eq!(extract_file_device_path("http://host/foo"), None);
+        assert_eq!(
+            extract_file_device_path("file://localhost/dev/ttyS0?opt=1").as_deref(),
+            Some("/dev/ttyS0")
+        );
+        assert_eq!(
+            extract_file_device_path("file:/dev/./ttyS0").as_deref(),
+            Some("/dev/ttyS0")
+        );
+        assert_eq!(extract_file_device_path("file:relative/path"), None);
+        assert_eq!(
+            extract_file_device_path("file:///tmp/test%41.out").as_deref(),
+            Some("/tmp/testA.out")
+        );
+        assert_eq!(extract_file_device_path("file:///tmp/%2fescape"), None);
+        assert_eq!(extract_file_device_path("file:///tmp/%00nul"), None);
+        assert_eq!(extract_file_device_path("file:///tmp/%ZZbad"), None);
+        assert_eq!(extract_file_device_path("file:///tmp/../etc/passwd"), None);
+
+        // Regex parser & NFA engine: alternation, groups, *, +, ?, ., ^, $, classes, escapes
+        assert!(file_device_regex_matches(
+            "^/dev/(tty|lp)[0-9]+$",
+            "/dev/lp12"
+        ));
+        assert!(file_device_regex_matches(
+            "^/dev/(tty|lp|usb)[^0-9]?\\..*$",
+            "/dev/usbX.out"
+        ));
+        assert!(file_device_regex_matches(
+            "^/tmp/[a-zA-Z0-9._-]+$",
+            "/tmp/job_1-2.ps"
+        ));
+        assert!(file_device_regex_matches("^/tmp/[\\-a-\\z]+$", "/tmp/-ab"));
+        assert!(!file_device_regex_matches("^/dev/tty[^0-9]+$", "/dev/tty0"));
+        assert!(file_device_regex_matches("^/tmp/(a|b|c)*d?$", "/tmp/abca"));
+        assert!(file_device_regex_matches("^/tmp/()$", "/tmp/"));
+
+        // Malformed / over-limit patterns fail closed cleanly
+        assert!(!file_device_regex_matches(
+            "((((((((((((((((((a))))))))))))))))))",
+            "a"
+        ));
+        assert!(!file_device_regex_matches("a**", "aa"));
+        assert!(!file_device_regex_matches("a{1,2}", "a"));
+        assert!(!file_device_regex_matches("*abc", "abc"));
+        assert!(!file_device_regex_matches("(abc", "abc"));
+        assert!(!file_device_regex_matches("abc)", "abc"));
+        assert!(!file_device_regex_matches("[abc", "a"));
+        assert!(!file_device_regex_matches("[z-a]", "m"));
+        assert!(!file_device_regex_matches("a\\", "a"));
+        let huge = "a".repeat(FILE_REGEX_MAX_STATES + 50);
+        assert!(!file_device_regex_matches(&huge, &huge));
+        // Triggers compile_fd_ast state budget overflow (under AST node cap but >512 NFA states)
+        let alt_many = (0..180).map(|_| "a").collect::<Vec<_>>().join("|");
+        assert!(!file_device_regex_matches(&alt_many, "a"));
+
+        // file_device_pattern_allows policy forms
+        assert!(!file_device_pattern_allows("", "file:///dev/ttyS0"));
+        assert!(!file_device_pattern_allows("No", "file:///dev/ttyS0"));
+        assert!(!file_device_pattern_allows("yes", "file:relative"));
+        assert!(file_device_pattern_allows(".*", "file:///tmp/anything"));
+        assert!(file_device_pattern_allows("yes", "file:///dev/ttyUSB0"));
+        assert!(!file_device_pattern_allows("yes", "file:///etc/passwd"));
+        assert!(file_device_pattern_allows(
+            "/tmp/print",
+            "file:///tmp/print1"
+        ));
+        assert!(!file_device_pattern_allows(
+            "bad-no-slash",
+            "file:///tmp/print1"
+        ));
+    }
+
+    #[test]
+    fn private_access_auth_scheme_and_quota_helpers_edge_cases() {
+        let mut cupsd = CupsdConfig::defaults();
+        let mut pol = cups_config::default_policy();
+        pol.job_access = vec!["all".into()];
+        cupsd.policies.push(pol.clone());
+        let mut neg_pol = cups_config::default_policy();
+        neg_pol.name = "neg".into();
+        for op_loc in &mut neg_pol.ops {
+            op_loc.loc.order = cups_config::OrderType::Allow;
+            op_loc.loc.auth_type = AuthType::Negotiate;
+            op_loc.loc.auth_level = AuthLevel::User;
+            op_loc.loc.names.clear();
+        }
+        cupsd.policies.push(neg_pol);
+
+        let cfg = Config {
+            cupsd,
+            files: CupsFilesConfig::defaults(),
+        };
+        let reg = RwLock::new(Registry::default());
+        let jobs = RwLock::new(Jobs::default());
+        let mime = MimeDb::default();
+        let subs = RwLock::new(Subscriptions::new());
+        let dnssd = RwLock::new(None);
+        let mut ctx = Ctx::new(&reg, &cfg, 631, &jobs, &mime, &subs, &dnssd);
+
+        // is_job_name_public with missing policy vs job_access = ["all"]
+        assert!(!is_job_name_public(&[], "missing"));
+        assert!(is_job_name_public(ctx.policy_defs, "default"));
+
+        // has_private_access with "valid-user"
+        assert!(!has_private_access(&ctx, &["valid-user".into()], "alice"));
+        ctx.username = Some("bob".into());
+        assert!(has_private_access(&ctx, &["valid-user".into()], "alice"));
+
+        // evaluate_op_decision legacy (username Some, auth_method None) with Negotiate -> Forbidden
+        assert_eq!(
+            evaluate_op_decision(&ctx, "neg", op::PRINT_JOB, Some("bob")),
+            AccessDecision::Forbidden
+        );
+
+        // enforce_printer_user_allowed under DefaultAuthType::None blocks non-admin with ACL
+        ctx.default_auth_type = AuthType::None;
+        let mut p = Printer::new("acl_p", "ipp://p/ipp");
+        p.users.push("bob".into());
+        let mut outcome = DispatchOutcome::new(IppMessage::new(0));
+        assert!(!enforce_printer_user_allowed(
+            &ctx,
+            &mut outcome,
+            &p,
+            op::PRINT_JOB
+        ));
+        assert_eq!(outcome.response.code, status::ERROR_FORBIDDEN);
+
+        // validate_device_uri_for_ctx with file: disabled vs mismatched pattern
+        ctx.file_device = Some("No".into());
+        assert!(validate_device_uri_for_ctx("file:///dev/ttyS0", &ctx).is_err());
+        ctx.file_device = Some("^/dev/tty[0-9]+$".into());
+        assert!(validate_device_uri_for_ctx("file:///dev/tty1", &ctx).is_ok());
+        assert!(validate_device_uri_for_ctx("file:///tmp/bad", &ctx).is_err());
+
+        // Quota helpers with quota_period > 0 and move destination checks
+        let mut target = Printer::new("dest2", "ipp://p2/ipp");
+        target.quota_period = 3600;
+        target.k_limit = 2;
+        target.page_limit = 5;
+
+        let mut jtable = Jobs::default();
+        let mut j1 = job::Job::new(1, "dest2", "alice");
+        j1.title = "j1".into();
+        j1.copies = 2;
+        j1.files.push(job::JobFile {
+            num: 1,
+            filetype: "text/plain".into(),
+            size: 1024,
+            name: "f1".into(),
+            format: "text/plain".into(),
+        });
+        let j1_id = j1.id;
+        jtable.by_id.insert(j1_id, j1);
+
+        let mut j2 = job::Job::new(2, "src1", "alice");
+        j2.title = "j2".into();
+        j2.copies = 1;
+        j2.files.push(job::JobFile {
+            num: 1,
+            filetype: "text/plain".into(),
+            size: 2048,
+            name: "f2".into(),
+            format: "text/plain".into(),
+        });
+        let j2_id = j2.id;
+        jtable.by_id.insert(j2_id, j2);
+
+        // check_document_k_quota_locked ok vs exceeded
+        assert!(check_document_k_quota_locked(&jtable, &target, "alice", 512).is_ok());
+        assert!(check_document_k_quota_locked(&jtable, &target, "alice", 4096).is_err());
+
+        // check_job_page_limit_increase_locked ok vs exceeded
+        assert!(check_job_page_limit_increase_locked(&jtable, &target, "alice", 1).is_ok());
+        assert!(check_job_page_limit_increase_locked(&jtable, &target, "alice", 10).is_err());
+
+        // check_move_destination_quotas_locked: already on target -> Ok
+        assert!(check_move_destination_quotas_locked(&ctx, &jtable, &target, &[j1_id]).is_ok());
+        // max_jobs_per_printer exceeded
+        ctx.max_jobs_per_printer = 1;
+        assert!(check_move_destination_quotas_locked(&ctx, &jtable, &target, &[j2_id]).is_err());
+        ctx.max_jobs_per_printer = 0;
+        // k_limit exceeded on move
+        assert!(check_move_destination_quotas_locked(&ctx, &jtable, &target, &[j2_id]).is_err());
+        // raise k_limit so page_limit passes
+        target.k_limit = 100;
+        assert!(check_move_destination_quotas_locked(&ctx, &jtable, &target, &[j2_id]).is_ok());
+        // check_job_limits_and_quotas_locked k_limit exceeded
+        target.k_limit = 1;
+        assert!(
+            check_job_limits_and_quotas_locked(&ctx, &jtable, &target, "alice", 2048, 1).is_err()
+        );
     }
 }

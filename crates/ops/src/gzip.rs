@@ -466,3 +466,32 @@ pub fn crc32(data: &[u8]) -> u32 {
     }
     !crc
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn huffman_and_bitreader_internal_error_and_buffered_paths() {
+        // Code length > 15 rejected.
+        assert!(matches!(
+            HuffTable::from_lengths(&[16]),
+            Err(GzipError::Corrupt(_))
+        ));
+
+        // Incomplete Huffman table rejecting all-1s 15-bit code hits invalid huffman code.
+        let tbl = HuffTable::from_lengths(&[1]).expect("single 1-bit symbol");
+        let ones = [0xffu8; 4];
+        let mut br = BitReader::new(&ones);
+        assert!(matches!(tbl.decode(&mut br), Err(GzipError::Corrupt(_))));
+
+        // BitReader::read_aligned_bytes draining buffered whole bytes first.
+        let raw = [0xAAu8, 0xBB, 0xCC, 0xDD];
+        let mut br2 = BitReader::new(&raw);
+        br2.bitbuf = 0x0011_2233;
+        br2.bitcnt = 16;
+        let mut out = Vec::new();
+        br2.read_aligned_bytes(4, &mut out).unwrap();
+        assert_eq!(out, vec![0x33, 0x22, 0xAA, 0xBB]);
+    }
+}

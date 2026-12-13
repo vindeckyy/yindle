@@ -1212,3 +1212,59 @@ pub async fn get_notifications_async(
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cups_config::{Config, CupsFilesConfig, CupsdConfig};
+    use events::Subscriptions;
+    use job::Jobs;
+    use mime_db::MimeDb;
+    use printer::Registry;
+    use std::sync::RwLock;
+
+    #[test]
+    fn create_subscription_omitted_uri_and_batch_rollback_on_limit() {
+        let mut cupsd = CupsdConfig::defaults();
+        cupsd.policies.push(cups_config::default_policy());
+        let cfg = Config {
+            cupsd,
+            files: CupsFilesConfig::defaults(),
+        };
+        let registry = RwLock::new(Registry::default());
+        let jobs = RwLock::new(Jobs::default());
+        let mime = MimeDb::default();
+        let subs = RwLock::new(Subscriptions::new());
+        let dnssd = RwLock::new(None);
+        let mut ctx = Ctx::new(&registry, &cfg, 631, &jobs, &mime, &subs, &dnssd);
+        ctx.username = Some("alice".into());
+
+        // Direct create_subscription with uri_attr = None creates server-wide subscription.
+        let mut req = IppMessage::new(op::CREATE_PRINTER_SUBSCRIPTIONS);
+        req.push(
+            tags::SUBSCRIPTION,
+            Attribute::new(
+                "notify-pull-method",
+                tags::KEYWORD,
+                vec![Value::Keyword("ippget".into())],
+            ),
+        );
+        req.push(
+            tags::SUBSCRIPTION,
+            Attribute::new(
+                "notify-events",
+                tags::KEYWORD,
+                vec![Value::Keyword("all".into())],
+            ),
+        );
+        let mut out = DispatchOutcome::new(IppMessage::new(0));
+        create_subscription(&req, &mut out, &ctx, None);
+        assert_eq!(out.response.code, status::OK);
+
+        // Direct create_subscription with uri_attr = None denied when policy missing.
+        ctx.default_policy = Some("missing".into());
+        let mut out_denied = DispatchOutcome::new(IppMessage::new(0));
+        create_subscription(&req, &mut out_denied, &ctx, None);
+        assert_eq!(out_denied.response.code, status::ERROR_FORBIDDEN);
+    }
+}
