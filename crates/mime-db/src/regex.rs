@@ -1,11 +1,13 @@
 //! Linear-time Thompson NFA ERE engine for `mime.types` `regex(off, "pat")` rules.
 //!
-//! Supports `^`, `$`, `.`, `[...]` / `[^...]` (with ranges and escapes),
-//! `(...)` grouping, `|` alternation, `*`/`+`/`?` quantifiers, and `\` escapes.
+//! Supports `^`, `$`, `.`, `[...]` / `[^...]` (with ranges, escapes, and POSIX
+//! character classes like `[:space:]`), `(...)` grouping, `|` alternation,
+//! `*`/`+`/`?`/`{m,n}` quantifiers, and `\` escapes.
 //! Guaranteed O(|pattern| * |text|) execution — immune to catastrophic backtracking.
 
 const MAX_STATES: usize = 2048;
 const MAX_DEPTH: usize = 32;
+const MAX_AST_NODES: usize = MAX_STATES * 2;
 
 #[derive(Debug, Clone)]
 enum Inst {
@@ -40,6 +42,40 @@ enum Ast {
     Quest(Box<Ast>),
 }
 
+impl Drop for Ast {
+    fn drop(&mut self) {
+        let mut stack = Vec::new();
+        let take_children = |node: &mut Ast, stack: &mut Vec<Ast>| match node {
+            Ast::Seq(items) | Ast::Alt(items) => {
+                stack.extend(std::mem::take(items));
+            }
+            Ast::Star(inner) | Ast::Plus(inner) | Ast::Quest(inner) => {
+                let child = std::mem::replace(inner.as_mut(), Ast::Empty);
+                stack.push(child);
+            }
+            Ast::Empty | Ast::Char(_) | Ast::Any | Ast::Class { .. } | Ast::Start | Ast::End => {}
+        };
+        take_children(self, &mut stack);
+        while let Some(mut node) = stack.pop() {
+            take_children(&mut node, &mut stack);
+        }
+    }
+}
+
+fn count_ast_nodes(ast: &Ast) -> usize {
+    let mut total = 0usize;
+    let mut stack = vec![ast];
+    while let Some(node) = stack.pop() {
+        total = total.saturating_add(1);
+        match node {
+            Ast::Seq(items) | Ast::Alt(items) => stack.extend(items.iter()),
+            Ast::Star(inner) | Ast::Plus(inner) | Ast::Quest(inner) => stack.push(inner),
+            Ast::Empty | Ast::Char(_) | Ast::Any | Ast::Class { .. } | Ast::Start | Ast::End => {}
+        }
+    }
+    total
+}
+
 /// Match ERE `pat` against `text` (POSIX `regexec` semantics: unanchored unless
 /// `^` is present). Malformed or overly complex patterns fail closed (`false`).
 #[must_use]
@@ -48,10 +84,14 @@ pub(crate) fn regex_match(pat: &str, text: &str) -> bool {
     let mut parser = Parser {
         chars: &chars,
         pos: 0,
+        nodes: 0,
     };
     let Some(ast) = parser.parse_alt(0) else {
         return false;
     };
+    if parser.pos != chars.len() {
+        return false;
+    }
     let mut prog = Vec::new();
     // Unanchored prefix: `.*?` — `Start` (`^`) naturally restricts matching to pos 0.
     prog.push(Inst::Split(3, 1));
@@ -74,12 +114,28 @@ enum AtomParse {
     Error,
 }
 
+enum PosixClassParse {
+    NotPosix,
+    Valid(&'static [(char, char)]),
+    Invalid,
+}
+
 struct Parser<'a> {
     chars: &'a [char],
     pos: usize,
+    nodes: usize,
 }
 
 impl Parser<'_> {
+    fn bump_nodes(&mut self, delta: usize) -> Option<()> {
+        let next = self.nodes.checked_add(delta)?;
+        if next > MAX_AST_NODES {
+            return None;
+        }
+        self.nodes = next;
+        Some(())
+    }
+
     fn peek(&self) -> Option<char> {
         self.chars.get(self.pos).copied()
     }
@@ -102,6 +158,7 @@ impl Parser<'_> {
         Some(if branches.len() == 1 {
             branches.pop().unwrap_or(Ast::Empty)
         } else {
+            self.bump_nodes(1)?;
             Ast::Alt(branches)
         })
     }
@@ -117,21 +174,36 @@ impl Parser<'_> {
                 AtomParse::Skip => continue,
                 AtomParse::Error => return None,
             };
-            while let Some(q) = self.peek() {
+            if let Some(q) = self.peek() {
                 match q {
                     '*' => {
                         self.next();
+                        self.bump_nodes(1)?;
                         atom = Ast::Star(Box::new(atom));
                     }
                     '+' => {
                         self.next();
+                        self.bump_nodes(1)?;
                         atom = Ast::Plus(Box::new(atom));
                     }
                     '?' => {
                         self.next();
+                        self.bump_nodes(1)?;
                         atom = Ast::Quest(Box::new(atom));
                     }
-                    _ => break,
+                    '{' => {
+                        if matches!(atom, Ast::Start | Ast::End) {
+                            return None;
+                        }
+                        let (min, max) = self.parse_bound()?;
+                        atom = self.apply_bound(atom, min, max)?;
+                    }
+                    _ => {}
+                }
+                // Reject consecutive/stacked quantifiers (`a**`, `a+*`, `a{2}*`, etc.)
+                // per POSIX ERE, preventing unbounded Box<Ast> chaining.
+                if matches!(self.peek(), Some('*' | '+' | '?' | '{')) {
+                    return None;
                 }
             }
             items.push(atom);
@@ -139,14 +211,109 @@ impl Parser<'_> {
         Some(match items.len() {
             0 => Ast::Empty,
             1 => items.pop().unwrap_or(Ast::Empty),
-            _ => Ast::Seq(items),
+            _ => {
+                self.bump_nodes(1)?;
+                Ast::Seq(items)
+            }
         })
+    }
+
+    fn parse_uint(&mut self) -> Option<usize> {
+        let mut val = 0usize;
+        let mut saw_digit = false;
+        while let Some(c) = self.peek() {
+            if let Some(d) = c.to_digit(10) {
+                self.next();
+                saw_digit = true;
+                val = val.checked_mul(10)?.checked_add(d as usize)?;
+                if val > MAX_STATES {
+                    return None;
+                }
+            } else {
+                break;
+            }
+        }
+        saw_digit.then_some(val)
+    }
+
+    fn parse_bound(&mut self) -> Option<(usize, Option<usize>)> {
+        if self.next() != Some('{') {
+            return None;
+        }
+        let min = self.parse_uint()?;
+        match self.next()? {
+            '}' => Some((min, Some(min))),
+            ',' => {
+                if self.peek() == Some('}') {
+                    self.next();
+                    Some((min, None))
+                } else {
+                    let max = self.parse_uint()?;
+                    if self.next() != Some('}') || max < min {
+                        return None;
+                    }
+                    Some((min, Some(max)))
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn apply_bound(&mut self, atom: Ast, min: usize, max: Option<usize>) -> Option<Ast> {
+        let atom_nodes = count_ast_nodes(&atom);
+        match (min, max) {
+            (0, Some(0)) => Some(Ast::Empty),
+            (0, Some(1)) => {
+                self.bump_nodes(1)?;
+                Some(Ast::Quest(Box::new(atom)))
+            }
+            (1, Some(1)) => Some(atom),
+            (0, None) => {
+                self.bump_nodes(1)?;
+                Some(Ast::Star(Box::new(atom)))
+            }
+            (1, None) => {
+                self.bump_nodes(1)?;
+                Some(Ast::Plus(Box::new(atom)))
+            }
+            (m, None) => {
+                let extra_copies = m.saturating_sub(1);
+                self.bump_nodes(extra_copies.checked_mul(atom_nodes)?.checked_add(2)?)?;
+                let mut seq = Vec::with_capacity(m);
+                for _ in 0..extra_copies {
+                    seq.push(atom.clone());
+                }
+                seq.push(Ast::Plus(Box::new(atom)));
+                Some(Ast::Seq(seq))
+            }
+            (m, Some(n)) => {
+                let opt = n - m;
+                let extra_copies = n.saturating_sub(1);
+                let overhead = opt.checked_add(1)?;
+                self.bump_nodes(
+                    extra_copies
+                        .checked_mul(atom_nodes)?
+                        .checked_add(overhead)?,
+                )?;
+                let mut seq = Vec::with_capacity(n);
+                for _ in 0..m {
+                    seq.push(atom.clone());
+                }
+                for _ in 0..opt {
+                    seq.push(Ast::Quest(Box::new(atom.clone())));
+                }
+                Some(Ast::Seq(seq))
+            }
+        }
     }
 
     fn parse_atom(&mut self, depth: usize) -> AtomParse {
         let Some(c) = self.next() else {
             return AtomParse::Error;
         };
+        if self.bump_nodes(1).is_none() {
+            return AtomParse::Error;
+        }
         match c {
             '^' => AtomParse::Node(Ast::Start),
             '$' => AtomParse::Node(Ast::End),
@@ -155,22 +322,53 @@ impl Parser<'_> {
                 let Some(inner) = self.parse_alt(depth + 1) else {
                     return AtomParse::Error;
                 };
-                if self.peek() == Some(')') {
-                    self.next();
+                if self.peek() != Some(')') {
+                    return AtomParse::Error;
                 }
+                self.next();
                 AtomParse::Node(inner)
             }
-            '[' => AtomParse::Node(self.parse_class()),
-            '\\' => {
-                let esc = self.next().map_or('\\', unescape_char);
-                AtomParse::Node(Ast::Char(esc))
-            }
+            '[' => match self.parse_class() {
+                Some(cls) => AtomParse::Node(cls),
+                None => AtomParse::Error,
+            },
+            '\\' => match self.next() {
+                Some(esc) => AtomParse::Node(Ast::Char(unescape_char(esc))),
+                None => AtomParse::Error,
+            },
+            '{' => AtomParse::Error,
             '*' | '+' | '?' => AtomParse::Skip,
             lit => AtomParse::Node(Ast::Char(lit)),
         }
     }
 
-    fn parse_class(&mut self) -> Ast {
+    fn try_parse_posix_class(&mut self) -> PosixClassParse {
+        // Called right after consuming '[' when `self.peek() == Some(':')`.
+        // Look ahead for `:<name>:]` where `<name>` is ASCII alphabetic.
+        let mut scan = self.pos + 1;
+        while let Some(&ch) = self.chars.get(scan) {
+            if ch.is_ascii_alphabetic() {
+                scan += 1;
+            } else {
+                break;
+            }
+        }
+        if scan > self.pos + 1
+            && self.chars.get(scan) == Some(&':')
+            && self.chars.get(scan + 1) == Some(&']')
+        {
+            let name: String = self.chars[self.pos + 1..scan].iter().collect();
+            self.pos = scan + 2;
+            match posix_class_ranges(&name) {
+                Some(ranges) => PosixClassParse::Valid(ranges),
+                None => PosixClassParse::Invalid,
+            }
+        } else {
+            PosixClassParse::NotPosix
+        }
+    }
+
+    fn parse_class(&mut self) -> Option<Ast> {
         let neg = if self.peek() == Some('^') {
             self.next();
             true
@@ -179,35 +377,65 @@ impl Parser<'_> {
         };
         let mut ranges = Vec::new();
         let mut first = true;
+        let mut closed = false;
         while let Some(c) = self.next() {
             if c == ']' && !first {
+                closed = true;
                 break;
             }
             first = false;
+            if c == '[' && self.peek() == Some(':') {
+                match self.try_parse_posix_class() {
+                    PosixClassParse::Valid(posix) => {
+                        ranges.extend_from_slice(posix);
+                        continue;
+                    }
+                    PosixClassParse::Invalid => return None,
+                    PosixClassParse::NotPosix => {}
+                }
+            }
             let start = if c == '\\' {
-                self.next().map_or('\\', unescape_char)
+                unescape_char(self.next()?)
             } else {
                 c
             };
             if self.peek() == Some('-') && self.chars.get(self.pos + 1).is_some_and(|&n| n != ']') {
                 self.next(); // consume '-'
-                if let Some(raw_end) = self.next() {
-                    let end = if raw_end == '\\' {
-                        self.next().map_or('\\', unescape_char)
-                    } else {
-                        raw_end
-                    };
-                    if start <= end {
-                        ranges.push((start, end));
-                    } else {
-                        ranges.push((end, start));
-                    }
-                    continue;
+                let raw_end = self.next()?;
+                let end = if raw_end == '\\' {
+                    unescape_char(self.next()?)
+                } else {
+                    raw_end
+                };
+                if start <= end {
+                    ranges.push((start, end));
+                } else {
+                    ranges.push((end, start));
                 }
+                continue;
             }
             ranges.push((start, start));
         }
-        Ast::Class { ranges, neg }
+        closed.then_some(Ast::Class { ranges, neg })
+    }
+}
+
+fn posix_class_ranges(name: &str) -> Option<&'static [(char, char)]> {
+    match name {
+        "alnum" => Some(&[('0', '9'), ('A', 'Z'), ('a', 'z')]),
+        "alpha" => Some(&[('A', 'Z'), ('a', 'z')]),
+        "ascii" => Some(&[('\x00', '\x7f')]),
+        "blank" => Some(&[(' ', ' '), ('\t', '\t')]),
+        "cntrl" => Some(&[('\x00', '\x1f'), ('\x7f', '\x7f')]),
+        "digit" => Some(&[('0', '9')]),
+        "graph" => Some(&[('!', '~')]),
+        "lower" => Some(&[('a', 'z')]),
+        "print" => Some(&[(' ', '~')]),
+        "punct" => Some(&[('!', '/'), (':', '@'), ('[', '`'), ('{', '~')]),
+        "space" => Some(&[('\t', '\r'), (' ', ' ')]),
+        "upper" => Some(&[('A', 'Z')]),
+        "xdigit" => Some(&[('0', '9'), ('A', 'F'), ('a', 'f')]),
+        _ => None,
     }
 }
 
@@ -384,4 +612,85 @@ fn run_nfa(prog: &[Inst], text: &str) -> bool {
     }
 
     cur.iter().any(|&pc| matches!(prog[pc], Inst::Match))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn iterative_drop_handles_deep_ast_chain() {
+        let mut node = Ast::Char('a');
+        for _ in 0..100_000 {
+            node = Ast::Star(Box::new(node));
+        }
+        drop(node);
+    }
+
+    #[test]
+    fn rejects_chained_quantifiers_and_unclosed_delimiters() {
+        let chain = format!("a{}", "*".repeat(60_000));
+        assert!(!regex_match(&chain, "aaaa"));
+        assert!(!regex_match("a**", "aa"));
+        assert!(!regex_match("a++", "aa"));
+        assert!(!regex_match("a??", "a"));
+        assert!(!regex_match("a+*", "a"));
+        assert!(!regex_match("a{2}*", "aa"));
+        assert!(!regex_match("a*{2}", "aa"));
+        assert!(!regex_match("a{1}{2}", "aa"));
+        assert!(!regex_match("^(abc", "abc"));
+        assert!(!regex_match("^[abc", "a"));
+        assert!(!regex_match("^abc\\", "abc\\"));
+        assert!(!regex_match("^{2}", "{2}"));
+    }
+
+    #[test]
+    fn posix_classes_and_bounded_intervals() {
+        assert!(regex_match("^[[:space:]]*%PDF", " \t\n%PDF-1.7"));
+        assert!(regex_match("^[[:space:]]*%PDF", "%PDF-1.7"));
+        assert!(!regex_match("^[[:space:]]*%PDF", ":]%PDF"));
+        assert!(!regex_match("^[[:space:]]*%PDF", "s]%PDF"));
+
+        assert!(regex_match("^[[:digit:]]+$", "0123456789"));
+        assert!(!regex_match("^[[:digit:]]+$", "12a"));
+        assert!(regex_match("^[^[:digit:]]+$", "abc"));
+        assert!(!regex_match("^[^[:digit:]]+$", "a1c"));
+        assert!(regex_match("^[[:xdigit:]]+$", "deadBEEF09"));
+        assert!(regex_match("^[[:alpha:]]+$", "AbCd"));
+        assert!(regex_match("^[[:alnum:]_]+$", "foo_42"));
+        assert!(regex_match("^[[:upper:]][[:lower:]]+$", "Hello"));
+        assert!(regex_match("^[[:blank:]]+$", " \t"));
+        assert!(!regex_match("^[[:blank:]]+$", "\n"));
+        assert!(regex_match("^[[:punct:]]+$", "!@#$%"));
+        assert!(regex_match("^[[:print:]]+$", "hello 123!"));
+        // Unknown POSIX class fails closed.
+        assert!(!regex_match("^[[:bogus:]]$", "a"));
+
+        // Bounded intervals {m}, {m,}, {m,n}.
+        assert!(regex_match("^[0-9]{4}$", "2026"));
+        assert!(!regex_match("^[0-9]{4}$", "1{4}"));
+        assert!(!regex_match("^[0-9]{4}$", "202"));
+        assert!(!regex_match("^[0-9]{4}$", "20260"));
+        assert!(regex_match("^a{2,4}$", "aa"));
+        assert!(regex_match("^a{2,4}$", "aaa"));
+        assert!(regex_match("^a{2,4}$", "aaaa"));
+        assert!(!regex_match("^a{2,4}$", "a"));
+        assert!(!regex_match("^a{2,4}$", "aaaaa"));
+        assert!(regex_match("^a{2,}$", "aa"));
+        assert!(regex_match("^a{2,}$", "aaaaaa"));
+        assert!(!regex_match("^a{2,}$", "a"));
+        assert!(regex_match("^a{0}b$", "b"));
+        assert!(!regex_match("^a{0}b$", "ab"));
+        assert!(regex_match("^a{0,2}b$", "b"));
+        assert!(regex_match("^a{0,2}b$", "aab"));
+        assert!(!regex_match("^a{0,2}b$", "aaab"));
+
+        // Inverted, malformed, or explosive intervals fail closed cleanly.
+        assert!(!regex_match("^a{4,2}$", "aaa"));
+        assert!(!regex_match("^a{bad}$", "a{bad}"));
+        assert!(!regex_match("^a{100000}$", "a"));
+        assert!(!regex_match("^((((a{10}){10}){10}){10})$", "aaaa"));
+        // Escaped braces match literally.
+        assert!(regex_match("^a\\{4\\}$", "a{4}"));
+    }
 }

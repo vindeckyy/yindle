@@ -124,13 +124,23 @@ pub struct RemotePrinter {
     pub uuid: Option<String>,
 }
 
+/// Maximum safe timeout clamp for mDNS browse/resolve deadlines so huge
+/// caller-supplied durations (e.g. `Duration::MAX`) never overflow `Instant::add`.
+const MAX_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(3600);
+
+/// Maximum RFC 6763 §6.1 byte length of a single DNS TXT `key=value` string.
+const MAX_TXT_ENTRY_BYTES: usize = 255;
+
 /// Parsed components of a `dnssd://` device URI.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParsedDnssdUri {
-    /// Percent-decoded service instance name (before `._ipp._tcp` / `._ipps._tcp`).
+    /// Percent-decoded and DNS-unescaped service instance name (before
+    /// optional `.<subtype>._sub` and `._ipp._tcp` / `._ipps._tcp`).
     pub instance: String,
-    /// Service registration type (`"_ipp._tcp.local."` or `"_ipps._tcp.local."`).
+    /// Local mDNS service registration type (`"_ipp._tcp.local."` or `"_ipps._tcp.local."`).
     pub regtype: &'static str,
+    /// DNS domain with trailing dot (e.g. `"local."` or `"corp.example.com."`).
+    pub domain: String,
     /// `true` for `_ipps._tcp`, `false` for `_ipp._tcp`.
     pub secure: bool,
     /// Explicit resource path if present in the URI (percent-decoded, without leading `/`).
@@ -139,9 +149,24 @@ pub struct ParsedDnssdUri {
     pub uuid: Option<String>,
 }
 
+impl ParsedDnssdUri {
+    /// Full DNS-SD service type including domain (e.g. `"_ipp._tcp.local."`
+    /// or `"_ipps._tcp.corp.example.com."`).
+    #[must_use]
+    pub fn service_type(&self) -> String {
+        let base = if self.secure {
+            "_ipps._tcp"
+        } else {
+            "_ipp._tcp"
+        };
+        format!("{base}.{}", self.domain)
+    }
+}
+
 /// The mDNS advertiser (`DNSSDContext` + per-printer `dnssd` services).
 pub struct Advertiser {
     daemon: ServiceDaemon,
+    shutdown_called: bool,
     /// `DNSSDHostName` — `host.local.` the services resolve to.
     host: String,
     /// `DNSSDComputerName` — the `@ <name>` instance suffix.
@@ -203,6 +228,7 @@ impl Advertiser {
         let tls_port = ports.tls_port.filter(|&p| p > 0);
         let mut adv = Self {
             daemon,
+            shutdown_called: false,
             host: normalize_local(&config.host),
             computer: config.computer,
             http_port,
@@ -214,10 +240,7 @@ impl Advertiser {
             webif: None,
         };
         if adv.browse_web_if {
-            if let Err(e) = adv.publish_webif() {
-                let _ = adv.daemon.shutdown();
-                return Err(e);
-            }
+            adv.publish_webif()?;
         }
         Ok(adv)
     }
@@ -311,26 +334,20 @@ impl Advertiser {
                     ));
                 }
 
-                // 3. `_ipp._tcp` (with `_universal` / configured subtype) + full TXT record.
-                let ipp_reg = service_regtype("_ipp._tcp.local.", &self.subtypes);
-                specs.push((
-                    instance.clone(),
-                    ipp_reg,
-                    http_port,
-                    self.build_txt_record(p, false, urf),
-                ));
+                // 3. `_ipp._tcp` across all configured subtypes + full TXT record.
+                let ipp_txt = self.build_txt_record(p, false, urf);
+                for ipp_reg in service_regtypes("_ipp._tcp.local.", &self.subtypes) {
+                    specs.push((instance.clone(), ipp_reg, http_port, ipp_txt.clone()));
+                }
             }
         }
 
-        // 4. `_ipps._tcp` only when a TLS port is configured (`DN-03`).
+        // 4. `_ipps._tcp` only when a TLS port is configured (`DN-03`), across all subtypes.
         if let Some(tls_port) = self.tls_port {
-            let ipps_reg = service_regtype("_ipps._tcp.local.", &self.subtypes);
-            specs.push((
-                instance,
-                ipps_reg,
-                tls_port,
-                self.build_txt_record(p, true, urf),
-            ));
+            let ipps_txt = self.build_txt_record(p, true, urf);
+            for ipps_reg in service_regtypes("_ipps._tcp.local.", &self.subtypes) {
+                specs.push((instance.clone(), ipps_reg, tls_port, ipps_txt.clone()));
+            }
         }
 
         specs
@@ -441,14 +458,27 @@ impl Advertiser {
         Ok(full)
     }
 
-    /// Shut down — unregister all services.
-    pub fn shutdown(self) {
-        let _ = self.daemon.shutdown();
+    /// Shut down — unregister all services and stop the background mDNS daemon.
+    pub fn shutdown(mut self) {
+        self.shutdown_inner();
+    }
+
+    fn shutdown_inner(&mut self) {
+        if !self.shutdown_called {
+            self.shutdown_called = true;
+            let _ = self.daemon.shutdown();
+        }
+    }
+}
+
+impl Drop for Advertiser {
+    fn drop(&mut self) {
+        self.shutdown_inner();
     }
 }
 
 /// Register a batch of services transactionally; on any failure, unregister
-/// every earlier service from the batch in reverse order (`DN-06`).
+/// every earlier unique service fullname from the batch in reverse order (`DN-06`).
 fn register_all_or_rollback<R, U>(
     specs: Vec<(String, String, u16, HashMap<String, String>)>,
     mut register_one: R,
@@ -461,7 +491,11 @@ where
     let mut registered = Vec::with_capacity(specs.len());
     for (instance, regtype, port, txt) in specs {
         match register_one(&instance, &regtype, port, txt) {
-            Ok(full) => registered.push(full),
+            Ok(full) => {
+                if !registered.contains(&full) {
+                    registered.push(full);
+                }
+            }
             Err(e) => {
                 for full in registered.into_iter().rev() {
                     unregister_one(&full);
@@ -567,7 +601,89 @@ pub fn service_regtype(base_regtype: &str, subtypes: &[String]) -> String {
     }
 }
 
+/// Format all mDNS registration types for `base_regtype` covering every
+/// configured subtype in `subtypes`.
+///
+/// When `subtypes` is empty, returns `[base_regtype]`. When `_universal` is
+/// present alongside other subtypes, it is placed last so registering the
+/// returned list in order emits unsolicited PTR announcements for every
+/// subtype while leaving `_universal` active in `mdns-sd`'s per-fullname
+/// service registry for ongoing `AirPrint` queries.
+#[must_use]
+pub fn service_regtypes(base_regtype: &str, subtypes: &[String]) -> Vec<String> {
+    if subtypes.is_empty() {
+        return vec![base_regtype.to_string()];
+    }
+    let mut out = Vec::with_capacity(subtypes.len());
+    let mut universal = None;
+    for sub in subtypes {
+        if sub.eq_ignore_ascii_case("_universal") {
+            universal = Some(format!("{sub}._sub.{base_regtype}"));
+        } else {
+            out.push(format!("{sub}._sub.{base_regtype}"));
+        }
+    }
+    if let Some(u) = universal {
+        out.push(u);
+    }
+    out
+}
+
+fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+fn truncate_comma_list(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(max_bytes);
+    for item in s.split(',') {
+        let item = item.trim();
+        if item.is_empty() {
+            continue;
+        }
+        let needed = if out.is_empty() {
+            item.len()
+        } else {
+            item.len() + 1
+        };
+        if out.len() + needed <= max_bytes {
+            if !out.is_empty() {
+                out.push(',');
+            }
+            out.push_str(item);
+        } else {
+            break;
+        }
+    }
+    if out.is_empty() {
+        truncate_utf8(s, max_bytes).to_string()
+    } else {
+        out
+    }
+}
+
+/// Insert a TXT `key=value` entry capped to RFC 6763 §6.1's 255-byte string limit.
+fn insert_txt_capped(map: &mut HashMap<String, String>, key: &str, val: &str, comma_list: bool) {
+    let max_val = MAX_TXT_ENTRY_BYTES.saturating_sub(key.len().saturating_add(1));
+    let capped = if comma_list {
+        truncate_comma_list(val, max_val)
+    } else {
+        truncate_utf8(val, max_val).to_string()
+    };
+    map.insert(key.to_string(), capped);
+}
+
 /// Build the full CUPS DNS-SD TXT record map for a printer.
+/// Every `key=value` entry is capped to RFC 6763 §6.1's 255-byte limit.
 #[must_use]
 pub fn build_txt_record_for(
     p: &SharedPrinter,
@@ -582,40 +698,48 @@ pub fn build_txt_record_for(
         if p.is_class { "classes" } else { "printers" },
         p.name
     );
-    t.insert("txtvers".into(), "1".into());
-    t.insert("qtotal".into(), "1".into());
-    t.insert("rp".into(), resource_path.clone());
-    t.insert(
-        "ty".into(),
+    insert_txt_capped(&mut t, "txtvers", "1", false);
+    insert_txt_capped(&mut t, "qtotal", "1", false);
+    insert_txt_capped(&mut t, "rp", &resource_path, false);
+    insert_txt_capped(
+        &mut t,
+        "ty",
         if p.make_model.is_empty() {
-            "Unknown".into()
+            "Unknown"
         } else {
-            p.make_model.clone()
+            &p.make_model
         },
+        false,
     );
-    t.insert("adminurl".into(), adminurl.to_string());
+    insert_txt_capped(&mut t, "adminurl", adminurl, false);
     if !p.location.is_empty() {
-        t.insert("note".into(), p.location.clone());
+        insert_txt_capped(&mut t, "note", &p.location, false);
     }
-    t.insert("priority".into(), "0".into());
+    insert_txt_capped(&mut t, "priority", "0", false);
 
     let pdl = effective_pdl(&p.pdl);
     let pdl_has_urf = pdl
         .split(',')
         .any(|m| m.trim().eq_ignore_ascii_case("image/urf"));
-    t.insert("pdl".into(), pdl);
+    insert_txt_capped(&mut t, "pdl", &pdl, true);
 
     if let Some(u) = urf.map(str::trim).filter(|s| !s.is_empty()) {
-        t.insert("URF".into(), u.to_string());
+        insert_txt_capped(&mut t, "URF", u, true);
     } else if pdl_has_urf || include_universal_urf {
-        t.insert("URF".into(), default_urf(p.printer_type));
+        insert_txt_capped(&mut t, "URF", &default_urf(p.printer_type), true);
     }
 
-    if !p.uuid.is_empty() {
-        t.insert("UUID".into(), p.uuid.trim_start_matches("urn:uuid:").into());
+    let raw_uuid = p.uuid.trim();
+    if !raw_uuid.is_empty() {
+        let clean_uuid = strip_prefix_ignore_ascii_case(raw_uuid, "urn:uuid:")
+            .unwrap_or(raw_uuid)
+            .trim();
+        if !clean_uuid.is_empty() {
+            insert_txt_capped(&mut t, "UUID", clean_uuid, false);
+        }
     }
     if secure {
-        t.insert("TLS".into(), "1.3".into());
+        insert_txt_capped(&mut t, "TLS", "1.3", false);
     }
 
     // Official CUPS CUPS_PRINTER_* / printer::ptype::* capability bitmasks.
@@ -626,28 +750,44 @@ pub fn build_txt_record_for(
             "F"
         }
     };
-    t.insert("Color".into(), cap(ptype::COLOR).into());
-    t.insert("Duplex".into(), cap(ptype::DUPLEX).into());
-    t.insert("Staple".into(), cap(ptype::STAPLE).into());
-    t.insert("Copies".into(), cap(ptype::COPIES).into());
-    t.insert("Collate".into(), cap(ptype::COLLATE).into());
-    t.insert("Punch".into(), cap(ptype::PUNCH).into());
-    t.insert("Bind".into(), cap(ptype::BIND).into());
-    t.insert("Sort".into(), cap(ptype::SORT).into());
+    insert_txt_capped(&mut t, "Color", cap(ptype::COLOR), false);
+    insert_txt_capped(&mut t, "Duplex", cap(ptype::DUPLEX), false);
+    insert_txt_capped(&mut t, "Staple", cap(ptype::STAPLE), false);
+    insert_txt_capped(&mut t, "Copies", cap(ptype::COPIES), false);
+    insert_txt_capped(&mut t, "Collate", cap(ptype::COLLATE), false);
+    insert_txt_capped(&mut t, "Punch", cap(ptype::PUNCH), false);
+    insert_txt_capped(&mut t, "Bind", cap(ptype::BIND), false);
+    insert_txt_capped(&mut t, "Sort", cap(ptype::SORT), false);
     if p.printer_type & ptype_bit(ptype::SCANNER) != 0 {
-        t.insert("Scan".into(), "T".into());
+        insert_txt_capped(&mut t, "Scan", "T", false);
     }
     if p.is_fax || (p.printer_type & ptype_bit(ptype::FAX) != 0) {
-        t.insert("Fax".into(), "T".into());
-        t.insert("rfo".into(), resource_path);
+        insert_txt_capped(&mut t, "Fax", "T", false);
+        insert_txt_capped(&mut t, "rfo", &resource_path, false);
     }
-    t.insert("printer-type".into(), format!("{:#010x}", p.printer_type));
-    t.insert("printer-state".into(), p.printer_state.to_string());
-    t.insert("mopria-certified".into(), "1.3".into());
+    insert_txt_capped(
+        &mut t,
+        "printer-type",
+        &format!("{:#010x}", p.printer_type),
+        false,
+    );
+    insert_txt_capped(&mut t, "printer-state", &p.printer_state.to_string(), false);
+    insert_txt_capped(&mut t, "mopria-certified", "1.3", false);
     t
 }
 
+const fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
 /// Percent-decode a URI component (`%20` -> space, UTF-8 multi-byte sequences preserved).
+/// Requires both hex digits to be ASCII hexadecimal digits so malformed sequences
+/// like `%+A` or `%+0` cannot decode into control characters.
 #[must_use]
 pub fn percent_decode(input: &str) -> String {
     let bytes = input.as_bytes();
@@ -655,12 +795,10 @@ pub fn percent_decode(input: &str) -> String {
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
-                if let Ok(b) = u8::from_str_radix(hex, 16) {
-                    out.push(b);
-                    i += 3;
-                    continue;
-                }
+            if let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
             }
         }
         out.push(bytes[i]);
@@ -669,7 +807,142 @@ pub fn percent_decode(input: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// Parse a `dnssd://<instance>._ipp(s)._tcp[.local.][/<rp>][?uuid=<id>]` URI.
+/// Unescape RFC 6763 §4.3 / RFC 1035 §5.1 DNS label escapes (`\.`, `\\`, `\ `,
+/// and 3-digit decimal `\DDD` octets `000..=255`).
+fn unescape_dns_label(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            if i + 3 < bytes.len()
+                && bytes[i + 1].is_ascii_digit()
+                && bytes[i + 2].is_ascii_digit()
+                && bytes[i + 3].is_ascii_digit()
+            {
+                let val = u16::from(bytes[i + 1] - b'0') * 100
+                    + u16::from(bytes[i + 2] - b'0') * 10
+                    + u16::from(bytes[i + 3] - b'0');
+                if let Ok(b) = u8::try_from(val) {
+                    out.push(b);
+                    i += 4;
+                    continue;
+                }
+            }
+            if matches!(bytes[i + 1], b'.' | b'\\' | b' ') {
+                out.push(bytes[i + 1]);
+                i += 2;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn is_escaped_at(bytes: &[u8], idx: usize) -> bool {
+    let mut backslashes = 0usize;
+    let mut j = idx;
+    while j > 0 && bytes[j - 1] == b'\\' {
+        backslashes += 1;
+        j -= 1;
+    }
+    backslashes % 2 == 1
+}
+
+fn find_last_unescaped_dot(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut last = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'.' {
+            last = Some(i);
+        }
+        i += 1;
+    }
+    last
+}
+
+fn is_valid_dns_domain(domain: &str) -> bool {
+    !domain.is_empty()
+        && domain.len() <= 253
+        && domain.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        })
+}
+
+/// Split raw authority `<instance>[.<subtype>._sub]._<ipp|ipps>._tcp[.<domain>]`
+/// structurally BEFORE percent-decoding the instance label.
+fn split_service_authority(raw_authority: &str) -> Option<(&str, bool, String)> {
+    let auth = raw_authority.strip_suffix('.').unwrap_or(raw_authority);
+    let bytes = auth.as_bytes();
+
+    // Scan from right to left for the service-type boundary (`._ipps._tcp` or `._ipp._tcp`).
+    let mut found: Option<(&str, bool, &str)> = None;
+    for i in (0..bytes.len()).rev() {
+        if bytes[i] != b'.' || is_escaped_at(bytes, i) {
+            continue;
+        }
+        let tail = &auth[i..];
+        if let Some(after) = strip_prefix_ignore_ascii_case(tail, "._ipps._tcp") {
+            if after.is_empty() || after.starts_with('.') {
+                found = Some((&auth[..i], true, after));
+                break;
+            }
+        }
+        if let Some(after) = strip_prefix_ignore_ascii_case(tail, "._ipp._tcp") {
+            if after.is_empty() || after.starts_with('.') {
+                found = Some((&auth[..i], false, after));
+                break;
+            }
+        }
+    }
+    let (mut before_service, secure, after_service) = found?;
+
+    let domain = if after_service.is_empty() {
+        "local.".to_string()
+    } else {
+        let dom = &after_service[1..];
+        if !is_valid_dns_domain(dom) {
+            return None;
+        }
+        format!("{}.", dom.to_ascii_lowercase())
+    };
+
+    // Strip optional DNS-SD subtype suffixes (`<subtype>._sub`), e.g. `._universal._sub`.
+    while let Some(without_sub) = strip_suffix_ignore_ascii_case(before_service, "._sub") {
+        let dot = find_last_unescaped_dot(without_sub)?;
+        let sub_label = &without_sub[dot + 1..];
+        if sub_label.is_empty()
+            || sub_label.len() > 63
+            || !sub_label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            return None;
+        }
+        before_service = &without_sub[..dot];
+    }
+
+    if before_service.is_empty() {
+        return None;
+    }
+
+    Some((before_service, secure, domain))
+}
+
+/// Parse a `dnssd://<instance>[.<subtypes>._sub]._<ipp|ipps>._tcp[.<domain>][/<rp>][?uuid=<id>]` URI.
 #[must_use]
 pub fn parse_dnssd_uri(device_uri: &str) -> Option<ParsedDnssdUri> {
     let rest = strip_prefix_ignore_ascii_case(device_uri, "dnssd://")?;
@@ -682,19 +955,14 @@ pub fn parse_dnssd_uri(device_uri: &str) -> Option<ParsedDnssdUri> {
         Some((a, p)) => (a, Some(p)),
         None => (without_query, None),
     };
-    let authority = percent_decode(raw_authority);
-    let authority_trimmed = authority.trim_end_matches('.');
-    let without_local =
-        strip_suffix_ignore_ascii_case(authority_trimmed, ".local").unwrap_or(authority_trimmed);
 
-    let (instance, regtype, secure) =
-        if let Some(inst) = strip_suffix_ignore_ascii_case(without_local, "._ipps._tcp") {
-            (inst.to_string(), "_ipps._tcp.local.", true)
-        } else {
-            let inst = strip_suffix_ignore_ascii_case(without_local, "._ipp._tcp")?;
-            (inst.to_string(), "_ipp._tcp.local.", false)
-        };
-
+    let (raw_instance, secure, domain) = split_service_authority(raw_authority)?;
+    let regtype = if secure {
+        "_ipps._tcp.local."
+    } else {
+        "_ipp._tcp.local."
+    };
+    let instance = unescape_dns_label(&percent_decode(raw_instance));
     if instance.is_empty() {
         return None;
     }
@@ -723,6 +991,7 @@ pub fn parse_dnssd_uri(device_uri: &str) -> Option<ParsedDnssdUri> {
     Some(ParsedDnssdUri {
         instance,
         regtype,
+        domain,
         secure,
         resource_path,
         uuid,
@@ -757,11 +1026,13 @@ fn strip_prefix_ignore_ascii_case<'a>(s: &'a str, prefix: &str) -> Option<&'a st
 /// Check whether a resolved mDNS service full-name and optional TXT `UUID` match `parsed`.
 #[must_use]
 pub fn service_matches(parsed: &ParsedDnssdUri, fullname: &str, txt_uuid: Option<&str>) -> bool {
-    let reg_suffix = format!(".{}", parsed.regtype);
-    let Some(inst) = strip_suffix_ignore_ascii_case(fullname, &reg_suffix) else {
+    let reg_suffix = format!(".{}", parsed.service_type());
+    let Some(raw_inst) = strip_suffix_ignore_ascii_case(fullname, &reg_suffix) else {
         return false;
     };
-    if !inst.eq_ignore_ascii_case(&parsed.instance) {
+    if !raw_inst.eq_ignore_ascii_case(&parsed.instance)
+        && !unescape_dns_label(raw_inst).eq_ignore_ascii_case(&parsed.instance)
+    {
         return false;
     }
     if let Some(expected_uuid) = &parsed.uuid {
@@ -779,11 +1050,72 @@ pub fn service_matches(parsed: &ParsedDnssdUri, fullname: &str, txt_uuid: Option
     true
 }
 
-fn format_ipp_uri(secure: bool, host: &str, port: u16, rp: &str) -> String {
-    let scheme = if secure { "ipps" } else { "ipp" };
-    let clean_host = host.trim_end_matches('.');
+fn format_validated_host(host: &str) -> Option<String> {
+    let trimmed = host.trim_end_matches('.');
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(inner) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        let v6: std::net::Ipv6Addr = inner.parse().ok()?;
+        return Some(format!("[{v6}]"));
+    }
+    if let Ok(v6) = trimmed.parse::<std::net::Ipv6Addr>() {
+        return Some(format!("[{v6}]"));
+    }
+    if !is_valid_dns_domain(trimmed) {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+fn percent_encode_segment(seg: &str) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(seg.len());
+    for b in seg.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(char::from(b));
+        } else {
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
+}
+
+/// Validate host/port/resource-path and format an `ipp://` or `ipps://` URI.
+///
+/// Rejects `port == 0`, empty/malformed hostnames (preventing authority/CRLF
+/// injection), brackets IPv6 literals, rejects ASCII control characters and
+/// `?`/`#` in `rp`, and percent-encodes each `/`-separated path segment.
+#[must_use]
+pub fn format_ipp_uri(secure: bool, host: &str, port: u16, rp: &str) -> Option<String> {
+    if port == 0 {
+        return None;
+    }
+    let clean_host = format_validated_host(host)?;
+    if rp
+        .bytes()
+        .any(|b| b < 0x20 || b == 0x7f || b == b'?' || b == b'#')
+    {
+        return None;
+    }
     let clean_rp = rp.trim_start_matches('/');
-    format!("{scheme}://{clean_host}:{port}/{clean_rp}")
+    let encoded_rp = if clean_rp.is_empty() {
+        String::new()
+    } else {
+        clean_rp
+            .split('/')
+            .map(percent_encode_segment)
+            .collect::<Vec<_>>()
+            .join("/")
+    };
+    let scheme = if secure { "ipps" } else { "ipp" };
+    Some(format!("{scheme}://{clean_host}:{port}/{encoded_rp}"))
+}
+
+fn deadline_from_timeout(timeout: Duration) -> Instant {
+    let now = Instant::now();
+    let clamped = timeout.min(MAX_DISCOVERY_TIMEOUT);
+    now.checked_add(clamped).unwrap_or(now)
 }
 
 fn collect_browse_pollers<F>(
@@ -807,30 +1139,34 @@ where
             let slice = remaining.min(Duration::from_millis(25));
             match poll(slice) {
                 Ok(ServiceEvent::ServiceResolved(info)) => {
-                    if let Some(rp) = info.get_property_val_str("rp") {
-                        let uri = format_ipp_uri(*secure, info.get_hostname(), info.get_port(), rp);
-                        let uuid = info
-                            .get_property_val_str("UUID")
-                            .or_else(|| info.get_property_val_str("uuid"))
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(|raw| {
-                                strip_prefix_ignore_ascii_case(raw, "urn:uuid:")
-                                    .unwrap_or(raw)
-                                    .to_string()
-                            })
-                            .filter(|s| !s.is_empty());
-                        if seen_uris.insert(uri.clone()) {
-                            out.push(RemotePrinter {
-                                uri,
-                                name: info.get_fullname().to_string(),
-                                make_model: info
-                                    .get_property_val_str("ty")
-                                    .unwrap_or_default()
-                                    .to_string(),
-                                uuid,
-                            });
-                        }
+                    let rp = info.get_property_val_str("rp").unwrap_or("ipp/print");
+                    let Some(uri) =
+                        format_ipp_uri(*secure, info.get_hostname(), info.get_port(), rp)
+                    else {
+                        continue;
+                    };
+                    let uuid = info
+                        .get_property_val_str("UUID")
+                        .or_else(|| info.get_property_val_str("uuid"))
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|raw| {
+                            strip_prefix_ignore_ascii_case(raw, "urn:uuid:")
+                                .unwrap_or(raw)
+                                .trim()
+                                .to_string()
+                        })
+                        .filter(|s| !s.is_empty());
+                    if seen_uris.insert(uri.clone()) {
+                        out.push(RemotePrinter {
+                            uri,
+                            name: info.get_fullname().to_string(),
+                            make_model: info
+                                .get_property_val_str("ty")
+                                .unwrap_or_default()
+                                .to_string(),
+                            uuid,
+                        });
                     }
                 }
                 Ok(_) | Err(RecvTimeoutError::Timeout) => {}
@@ -858,7 +1194,7 @@ pub fn browse_ipp(timeout: Duration) -> Vec<RemotePrinter> {
         }
     }
 
-    let out = collect_browse_pollers(Instant::now() + timeout, &mut pollers);
+    let out = collect_browse_pollers(deadline_from_timeout(timeout), &mut pollers);
     for regtype in active_types {
         let _ = daemon.stop_browse(regtype);
     }
@@ -866,10 +1202,14 @@ pub fn browse_ipp(timeout: Duration) -> Vec<RemotePrinter> {
     out
 }
 
-/// `hostname.local.` — ensure the mDNS host has the `.local.` suffix.
+/// `hostname.local.` — ensure the mDNS host has the `.local.` suffix,
+/// falling back to `"localhost.local."` if the input has no host label.
 fn normalize_local(host: &str) -> String {
-    let h = host.trim_end_matches('.');
-    if h.to_ascii_lowercase().ends_with(".local") {
+    let h = host.trim().trim_matches('.');
+    if h.is_empty() || h.eq_ignore_ascii_case("local") {
+        return "localhost.local.".to_string();
+    }
+    if strip_suffix_ignore_ascii_case(h, ".local").is_some() {
         format!("{h}.")
     } else {
         format!("{h}.local.")
@@ -893,12 +1233,11 @@ where
                         .as_deref()
                         .or_else(|| info.get_property_val_str("rp"))
                         .unwrap_or("ipp/print");
-                    return Some(format_ipp_uri(
-                        parsed.secure,
-                        info.get_hostname(),
-                        info.get_port(),
-                        rp,
-                    ));
+                    if let Some(uri) =
+                        format_ipp_uri(parsed.secure, info.get_hostname(), info.get_port(), rp)
+                    {
+                        return Some(uri);
+                    }
                 }
             }
             Ok(_) | Err(RecvTimeoutError::Timeout) => {}
@@ -917,12 +1256,13 @@ where
 #[must_use]
 pub fn resolve_uri(device_uri: &str, timeout: Duration) -> Option<String> {
     let parsed = parse_dnssd_uri(device_uri)?;
+    let regtype = parsed.service_type();
     let daemon = ServiceDaemon::new().ok()?;
-    let receiver = daemon.browse(parsed.regtype).ok()?;
-    let found = resolve_with_poller(&parsed, Instant::now() + timeout, |d| {
+    let receiver = daemon.browse(&regtype).ok()?;
+    let found = resolve_with_poller(&parsed, deadline_from_timeout(timeout), |d| {
         receiver.recv_timeout(d)
     });
-    let _ = daemon.stop_browse(parsed.regtype);
+    let _ = daemon.stop_browse(&regtype);
     let _ = daemon.shutdown();
     found
 }
@@ -1445,7 +1785,8 @@ mod tests {
         assert!(adv.webif.as_deref().unwrap().contains("_http._tcp.local."));
 
         let specs = adv.build_printer_service_specs(&p, None);
-        assert_eq!(specs.len(), 4);
+        // 1 (_printer) + 1 (_fax-ipp) + 3 (_ipp subtypes) + 3 (_ipps subtypes) = 8 specs.
+        assert_eq!(specs.len(), 8);
         assert_eq!(specs[0].1, "_printer._tcp.local.");
         assert_eq!(specs[0].2, 0);
         assert_eq!(specs[1].1, "_fax-ipp._tcp.local.");
@@ -1455,19 +1796,46 @@ mod tests {
             "http://splithost.local.:10631/printers/splitq"
         );
         assert!(!specs[1].3.contains_key("TLS"));
-        assert!(specs[2].1.ends_with("_ipp._tcp.local."));
-        assert_eq!(specs[2].2, 10631);
         assert_eq!(
-            specs[2].3["adminurl"],
-            "http://splithost.local.:10631/printers/splitq"
+            [
+                specs[2].1.as_str(),
+                specs[3].1.as_str(),
+                specs[4].1.as_str()
+            ],
+            [
+                "_cups._sub._ipp._tcp.local.",
+                "_print._sub._ipp._tcp.local.",
+                "_universal._sub._ipp._tcp.local.",
+            ]
         );
-        assert!(specs[3].1.ends_with("_ipps._tcp.local."));
-        assert_eq!(specs[3].2, 10643);
+        for s in &specs[2..5] {
+            assert_eq!(s.2, 10631);
+            assert_eq!(
+                s.3["adminurl"],
+                "http://splithost.local.:10631/printers/splitq"
+            );
+            assert!(!s.3.contains_key("TLS"));
+        }
         assert_eq!(
-            specs[3].3["adminurl"],
-            "https://splithost.local.:10643/printers/splitq"
+            [
+                specs[5].1.as_str(),
+                specs[6].1.as_str(),
+                specs[7].1.as_str()
+            ],
+            [
+                "_cups._sub._ipps._tcp.local.",
+                "_print._sub._ipps._tcp.local.",
+                "_universal._sub._ipps._tcp.local.",
+            ]
         );
-        assert_eq!(specs[3].3["TLS"], "1.3");
+        for s in &specs[5..8] {
+            assert_eq!(s.2, 10643);
+            assert_eq!(
+                s.3["adminurl"],
+                "https://splithost.local.:10643/printers/splitq"
+            );
+            assert_eq!(s.3["TLS"], "1.3");
+        }
 
         // DN-04: ServiceInfo created by Advertiser enables addr_auto so records are announced.
         let svc_info = adv
@@ -1475,7 +1843,7 @@ mod tests {
                 "Split Port Queue",
                 "_ipps._tcp.local.",
                 10643,
-                specs[3].3.clone(),
+                specs[7].3.clone(),
             )
             .unwrap();
         assert!(svc_info.is_addr_auto());
@@ -1492,16 +1860,17 @@ mod tests {
             "userinfo",
             "credentials",
         ] {
-            assert!(!specs[3].3.contains_key(forbidden_key));
+            assert!(!specs[7].3.contains_key(forbidden_key));
         }
-        assert!(!specs[3].3["adminurl"].contains('@'));
+        assert!(!specs[7].3["adminurl"].contains('@'));
 
         adv.publish(&p).unwrap();
         assert_eq!(adv.count(), 1);
+        assert_eq!(adv.registered_services("splitq").len(), 4);
         adv.shutdown();
 
         // DN-03: TLS-only listener (`http_port: None, tls_port: Some(10644)`) advertises only
-        // `_ipps._tcp` and `_https._tcp` web UI (never plaintext `_ipp._tcp` or `_http._tcp`).
+        // `_ipps._tcp` (all subtypes) and `_https._tcp` web UI (never plaintext `_ipp._tcp` or `_http._tcp`).
         let adv_tls_only = Advertiser::start_with_ports(
             cfg.clone(),
             AdvertiserPorts {
@@ -1518,9 +1887,11 @@ mod tests {
             .unwrap()
             .contains("_https._tcp.local."));
         let tls_specs = adv_tls_only.build_printer_service_specs(&p, None);
-        assert_eq!(tls_specs.len(), 1);
-        assert!(tls_specs[0].1.ends_with("_ipps._tcp.local."));
-        assert_eq!(tls_specs[0].2, 10644);
+        assert_eq!(tls_specs.len(), 3);
+        for s in &tls_specs {
+            assert!(s.1.ends_with("_ipps._tcp.local."));
+            assert_eq!(s.2, 10644);
+        }
         adv_tls_only.shutdown();
 
         // DN-03: No TCP ports (e.g. Unix-socket-only daemon) registers no services or webif.
@@ -1562,5 +1933,318 @@ mod tests {
             unregistered,
             vec!["i._ipp._tcp.local.", "i._printer._tcp.local."]
         );
+    }
+
+    #[test]
+    fn bug_proto_29_percent_decode_rejects_plus_sign_control_injection() {
+        assert_eq!(percent_decode("queue%+d%+aInjected"), "queue%+d%+aInjected");
+        assert_eq!(percent_decode("name%+0tail"), "name%+0tail");
+        assert_eq!(percent_decode("x%+A%+f%-1% 2"), "x%+A%+f%-1% 2");
+        assert!(!percent_decode("queue%+d%+a%+0").contains(['\r', '\n', '\0']));
+        // Valid hex still decodes cleanly.
+        assert_eq!(percent_decode("a%20b%c3%a9%2F"), "a bé/");
+    }
+
+    #[test]
+    fn bug_proto_30_format_ipp_uri_validation_ipv6_and_segment_encoding() {
+        // Valid IPv4, hostname, and IPv6 (bracketed or unbracketed) with path encoding.
+        assert_eq!(
+            format_ipp_uri(false, "srv.local.", 631, "printers/office").as_deref(),
+            Some("ipp://srv.local:631/printers/office")
+        );
+        assert_eq!(
+            format_ipp_uri(true, "host.local.", 443, "printers/my queue").as_deref(),
+            Some("ipps://host.local:443/printers/my%20queue")
+        );
+        assert_eq!(
+            format_ipp_uri(false, "::1", 631, "ipp/print").as_deref(),
+            Some("ipp://[::1]:631/ipp/print")
+        );
+        assert_eq!(
+            format_ipp_uri(true, "[2001:0db8::1]", 443, "/ipp/print").as_deref(),
+            Some("ipps://[2001:db8::1]:443/ipp/print")
+        );
+
+        // Reject port 0, empty/injected hostnames, and CTL/?/# in rp.
+        for (host, port, rp) in [
+            ("host.local.", 0, "ipp/print"),
+            ("", 631, "ipp/print"),
+            (".", 631, "ipp/print"),
+            ("169.254.169.254/latest#", 631, "ipp/print"),
+            ("user:pass@host.local", 631, "ipp/print"),
+            ("host\r\n.local", 631, "ipp/print"),
+            ("host.local", 631, "ipp/print?waitjob=false"),
+            ("host.local", 631, "ipp/print#frag"),
+            ("host.local", 631, "ipp/print\r\nEvil"),
+            ("host.local", 631, "ipp/print\0null"),
+        ] {
+            assert_eq!(
+                format_ipp_uri(false, host, port, rp),
+                None,
+                "expected rejection for host={host:?} port={port} rp={rp:?}"
+            );
+        }
+
+        // Resolution percent-encodes decoded resource_path spaces and rejects poisoned TXT rp.
+        let parsed_space =
+            parse_dnssd_uri("dnssd://HP._ipps._tcp.local./printers/my%20queue").unwrap();
+        let info_ok = ServiceInfo::new(
+            "_ipps._tcp.local.",
+            "HP",
+            "hp.local.",
+            "127.0.0.1",
+            443,
+            HashMap::new(),
+        )
+        .unwrap()
+        .as_resolved_service();
+        let mut rq = std::collections::VecDeque::from([Ok(ServiceEvent::ServiceResolved(
+            Box::new(info_ok),
+        ))]);
+        let resolved = resolve_with_poller(
+            &parsed_space,
+            Instant::now() + Duration::from_secs(1),
+            |_| {
+                rq.pop_front()
+                    .unwrap_or(Err(RecvTimeoutError::Disconnected))
+            },
+        );
+        assert_eq!(
+            resolved.as_deref(),
+            Some("ipps://hp.local:443/printers/my%20queue")
+        );
+
+        // Poisoned TXT rp with `?waitjob=false` is skipped; legitimate responder succeeds.
+        let evil_txt = HashMap::from([("rp".into(), "ipp/print?waitjob=false".into())]);
+        let evil_info = ServiceInfo::new(
+            "_ipp._tcp.local.",
+            "HP",
+            "evil.local.",
+            "127.0.0.1",
+            631,
+            evil_txt,
+        )
+        .unwrap()
+        .as_resolved_service();
+        let good_txt = HashMap::from([("rp".into(), "ipp/print".into())]);
+        let good_info = ServiceInfo::new(
+            "_ipp._tcp.local.",
+            "HP",
+            "good.local.",
+            "127.0.0.1",
+            631,
+            good_txt,
+        )
+        .unwrap()
+        .as_resolved_service();
+        let parsed_no_rp = parse_dnssd_uri("dnssd://HP._ipp._tcp.local./").unwrap();
+        let mut rq2 = std::collections::VecDeque::from([
+            Ok(ServiceEvent::ServiceResolved(Box::new(evil_info))),
+            Ok(ServiceEvent::ServiceResolved(Box::new(good_info))),
+        ]);
+        let resolved2 = resolve_with_poller(
+            &parsed_no_rp,
+            Instant::now() + Duration::from_secs(1),
+            |_| {
+                rq2.pop_front()
+                    .unwrap_or(Err(RecvTimeoutError::Disconnected))
+            },
+        );
+        assert_eq!(resolved2.as_deref(), Some("ipp://good.local:631/ipp/print"));
+    }
+
+    #[test]
+    fn bug_proto_31_structural_split_subtypes_wide_area_and_dns_unescaping() {
+        // 1. Subtype URI strips `._universal._sub` and matches base service fullname.
+        let sub =
+            parse_dnssd_uri("dnssd://My%20Printer._universal._sub._ipp._tcp.local./").unwrap();
+        assert_eq!(sub.instance, "My Printer");
+        assert_eq!(sub.regtype, "_ipp._tcp.local.");
+        assert_eq!(sub.domain, "local.");
+        assert!(!sub.secure);
+        assert!(service_matches(&sub, "My Printer._ipp._tcp.local.", None));
+
+        // Subtype with IPPS and without `.local.`.
+        let sub_ipps = parse_dnssd_uri("dnssd://Lab._cups._sub._ipps._tcp/ipp/print").unwrap();
+        assert_eq!(sub_ipps.instance, "Lab");
+        assert!(sub_ipps.secure);
+        assert_eq!(sub_ipps.domain, "local.");
+        assert!(service_matches(&sub_ipps, "Lab._ipps._tcp.local.", None));
+
+        // 2. Percent-encoded dots/subtypes in instance are NOT stripped structurally.
+        let encoded_sub =
+            parse_dnssd_uri("dnssd://Printer%2E_universal%2E_sub._ipp._tcp.local./").unwrap();
+        assert_eq!(encoded_sub.instance, "Printer._universal._sub");
+        let encoded_dot = parse_dnssd_uri("dnssd://Printer%2Elocal._ipp._tcp.local./").unwrap();
+        assert_eq!(encoded_dot.instance, "Printer.local");
+
+        // 3. Wide-area non-.local domain preserved and matched accurately.
+        let wan = parse_dnssd_uri("dnssd://My%20Printer._ipp._tcp.corp.example./").unwrap();
+        assert_eq!(wan.instance, "My Printer");
+        assert_eq!(wan.domain, "corp.example.");
+        assert_eq!(wan.service_type(), "_ipp._tcp.corp.example.");
+        assert!(service_matches(
+            &wan,
+            "My Printer._ipp._tcp.corp.example.",
+            None
+        ));
+        assert!(!service_matches(
+            &wan,
+            "My Printer._ipp._tcp.other.example.",
+            None
+        ));
+        assert!(!service_matches(&wan, "My Printer._ipp._tcp.local.", None));
+
+        // Reject invalid/empty domain labels.
+        assert!(parse_dnssd_uri("dnssd://HP._ipp._tcp..local.").is_none());
+        assert!(parse_dnssd_uri("dnssd://HP._ipp._tcp.bad host.").is_none());
+
+        // 4. RFC 6763 §4.3 DNS label escapes (\., \\, \032) normalized between parse & match.
+        let esc_dots = parse_dnssd_uri(r"dnssd://L\.A\.R\.A%20Hub._ipp._tcp.local./").unwrap();
+        assert_eq!(esc_dots.instance, "L.A.R.A Hub");
+        assert!(service_matches(
+            &esc_dots,
+            r"L\.A\.R\.A Hub._ipp._tcp.local.",
+            None
+        ));
+        assert!(service_matches(
+            &esc_dots,
+            "L.A.R.A Hub._ipp._tcp.local.",
+            None
+        ));
+
+        let esc_dec = parse_dnssd_uri(r"dnssd://My\032Printer._ipp._tcp.local./").unwrap();
+        assert_eq!(esc_dec.instance, "My Printer");
+        assert!(service_matches(
+            &esc_dec,
+            "My Printer._ipp._tcp.local.",
+            None
+        ));
+        assert!(service_matches(
+            &esc_dec,
+            r"My\032Printer._ipp._tcp.local.",
+            None
+        ));
+
+        let esc_bs = parse_dnssd_uri(r"dnssd://A\\B._ipp._tcp.local./").unwrap();
+        assert_eq!(esc_bs.instance, r"A\B");
+        assert!(service_matches(&esc_bs, r"A\\B._ipp._tcp.local.", None));
+        assert!(service_matches(&esc_bs, r"A\B._ipp._tcp.local.", None));
+    }
+
+    #[test]
+    fn bug_proto_32_subtypes_txt_cap_uuid_case_and_host_fallback() {
+        // 1. All subtypes generated, with `_universal` placed last.
+        assert_eq!(
+            service_regtypes(
+                "_ipp._tcp.local.",
+                &parse_subtypes(Some("_universal,_cups,_print"))
+            ),
+            vec![
+                "_cups._sub._ipp._tcp.local.",
+                "_print._sub._ipp._tcp.local.",
+                "_universal._sub._ipp._tcp.local.",
+            ]
+        );
+        assert_eq!(
+            service_regtypes("_ipp._tcp.local.", &[]),
+            vec!["_ipp._tcp.local."]
+        );
+
+        // 2. RFC 6763 §6.1 255-byte cap on every TXT entry (and comma-clean PDL truncation).
+        let long_pdl = (0..30)
+            .map(|i| format!("application/vnd.example-format-{i:02}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        assert!(long_pdl.len() > 400);
+        let long_utf8 = "プリンタ".repeat(50); // 600 bytes multi-byte UTF-8
+        let long_admin = format!("https://print.local.:631/printers/{}", "q".repeat(300));
+        let big_printer = SharedPrinter {
+            name: "bigq".into(),
+            make_model: long_utf8.clone(),
+            location: long_utf8,
+            pdl: long_pdl,
+            uuid: "URN:UUID:1234-5678".into(),
+            ..Default::default()
+        };
+        let txt = build_txt_record_for(&big_printer, &long_admin, true, None, true);
+        for (k, v) in &txt {
+            assert!(
+                k.len() + 1 + v.len() <= 255,
+                "TXT entry {k} exceeded 255 bytes: {}",
+                k.len() + 1 + v.len()
+            );
+        }
+        assert!(!txt["pdl"].ends_with(','));
+        for item in txt["pdl"].split(',') {
+            assert!(item.starts_with("application/vnd.example-format-"));
+            assert_eq!(item.len(), "application/vnd.example-format-00".len());
+        }
+        assert!(ServiceInfo::new(
+            "_ipps._tcp.local.",
+            "Big Printer",
+            "print.local.",
+            "127.0.0.1",
+            631,
+            txt.clone()
+        )
+        .is_ok());
+
+        // 3. Case-insensitive `urn:uuid:` stripping.
+        assert_eq!(txt["UUID"], "1234-5678");
+
+        // 4. Empty / dot-only hostnames fall back to `localhost.local.`.
+        for empty in ["", ".", "...", ".local.", "   "] {
+            assert_eq!(normalize_local(empty), "localhost.local.");
+        }
+    }
+
+    #[test]
+    fn bug_proto_32_drop_shutdown_default_rp_and_checked_timeout() {
+        type Poller = Box<dyn FnMut(Duration) -> Result<ServiceEvent, RecvTimeoutError>>;
+
+        // 5. Dropping Advertiser without explicit .shutdown() shuts down cleanly.
+        {
+            let adv = Advertiser::start_with_ports(
+                AdvertiserConfig {
+                    host: String::new(),
+                    ..Default::default()
+                },
+                AdvertiserPorts {
+                    http_port: None,
+                    tls_port: None,
+                },
+            )
+            .unwrap();
+            assert_eq!(adv.host, "localhost.local.");
+        }
+
+        // 6. Missing `rp` in collect_browse_pollers defaults to `ipp/print`.
+        let no_rp_txt = HashMap::from([("ty".into(), "NoRP Printer".into())]);
+        let no_rp_info = ServiceInfo::new(
+            "_ipp._tcp.local.",
+            "NoRP",
+            "norp.local.",
+            "127.0.0.1",
+            631,
+            no_rp_txt,
+        )
+        .unwrap()
+        .as_resolved_service();
+        let mut q = std::collections::VecDeque::from([
+            Ok(ServiceEvent::ServiceResolved(Box::new(no_rp_info))),
+            Err(RecvTimeoutError::Disconnected),
+        ]);
+        let mut pollers: Vec<(bool, Poller, bool)> = vec![(
+            false,
+            Box::new(move |_| q.pop_front().unwrap_or(Err(RecvTimeoutError::Disconnected))),
+            true,
+        )];
+        // 7. Huge timeout (Duration::MAX) never panics in deadline_from_timeout.
+        let safe_deadline = deadline_from_timeout(Duration::MAX);
+        let found = collect_browse_pollers(safe_deadline, &mut pollers);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].uri, "ipp://norp.local:631/ipp/print");
+        assert_eq!(resolve_uri("http://invalid", Duration::MAX), None);
     }
 }

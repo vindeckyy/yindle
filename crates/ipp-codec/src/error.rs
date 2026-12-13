@@ -22,6 +22,8 @@ pub enum CodecError {
     MemberNameNotEmpty { at: usize },
     /// `memberAttrName` with an empty value (the member's name).
     MemberNameEmptyValue { at: usize },
+    /// `memberAttrName` inside a collection was not followed by any value.
+    MemberWithoutValue { at: usize },
     /// Attribute or member name fails the RFC 8011 §5.1.4 keyword check
     /// (alphanumeric plus `-`, `.`, `_`; max 255 bytes).
     InvalidName { at: usize },
@@ -86,6 +88,9 @@ impl fmt::Display for CodecError {
             }
             Self::MemberNameEmptyValue { at } => {
                 write!(f, "memberAttrName with empty value at offset {at}")
+            }
+            Self::MemberWithoutValue { at } => {
+                write!(f, "memberAttrName without a value at offset {at}")
             }
             Self::InvalidName { at } => {
                 write!(f, "invalid attribute/member name at offset {at}")

@@ -281,8 +281,11 @@ pub mod op {
             (RENEW_SUBSCRIPTION, "Renew-Subscription"),
             (CANCEL_SUBSCRIPTION, "Cancel-Subscription"),
             (GET_NOTIFICATIONS, "Get-Notifications"),
+            (SEND_NOTIFICATIONS, "Send-Notifications"),
             (GET_RESOURCE_ATTRIBUTES, "Get-Resource-Attributes"),
+            (GET_RESOURCE_DATA, "Get-Resource-Data"),
             (GET_RESOURCES, "Get-Resources"),
+            (GET_PRINT_SUPPORT_FILES, "Get-Printer-Support-Files"),
             (ENABLE_PRINTER, "Enable-Printer"),
             (DISABLE_PRINTER, "Disable-Printer"),
             (
@@ -379,8 +382,11 @@ pub mod op {
             (CUPS_GET_DOCUMENT, "CUPS-Get-Document"),
             (CUPS_CREATE_LOCAL_PRINTER, "CUPS-Create-Local-Printer"),
         ];
-        if let Some(hex) = name.strip_prefix("0x") {
-            return u16::from_str_radix(hex, 16).ok();
+        if let Some(hex) = name.strip_prefix("0x").or_else(|| name.strip_prefix("0X")) {
+            if !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return u16::from_str_radix(hex, 16).ok();
+            }
+            return None;
         }
         for (op, n) in TABLE {
             if n.eq_ignore_ascii_case(name) {
@@ -392,6 +398,9 @@ pub mod op {
         }
         if name.eq_ignore_ascii_case("Create-Job-Subscription") {
             return Some(CREATE_JOB_SUBSCRIPTIONS);
+        }
+        if name.eq_ignore_ascii_case("Get-Print-Support-Files") {
+            return Some(GET_PRINT_SUPPORT_FILES);
         }
         None
     }

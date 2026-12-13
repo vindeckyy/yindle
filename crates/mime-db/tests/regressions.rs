@@ -517,3 +517,202 @@ test/any true\\";
     let _ = db.detect("other", b"LOC");
     assert!(format!("{db}").contains("types"));
 }
+
+#[test]
+fn bug_proto_25_and_precedence_stock_types_and_local_merging() {
+    let db = stock_db();
+
+    // Standard PostScript (both .ps and magic-only %!PS / \x04%!PS).
+    assert_eq!(
+        db.detect("doc.ps", b"%!PS-Adobe-3.0\n%%EOF\n")
+            .unwrap()
+            .name(),
+        "application/postscript"
+    );
+    assert_eq!(
+        db.detect("unnamed", b"%!PS-Adobe-3.0\n%%EOF\n")
+            .unwrap()
+            .name(),
+        "application/postscript"
+    );
+    assert_eq!(
+        db.detect("unnamed", b"\x04%!PS-Adobe-3.0\n")
+            .unwrap()
+            .name(),
+        "application/postscript"
+    );
+
+    // HTML extension match without <HTML>/<!DOCTYPE magic.
+    assert_eq!(
+        db.detect("index.html", b"<div>hello</div>\n")
+            .unwrap()
+            .name(),
+        "text/html"
+    );
+
+    // Shell script extension match without #! shebang.
+    assert_eq!(
+        db.detect("script.sh", b"echo hello\n").unwrap().name(),
+        "application/x-shell"
+    );
+
+    // JPEG / BMP / XPM extension matches with empty buffer.
+    assert_eq!(db.detect("photo.jpg", b"").unwrap().name(), "image/jpeg");
+    assert_eq!(db.detect("pic.bmp", b"").unwrap().name(), "image/x-bitmap");
+    assert_eq!(
+        db.detect("icon.xpm", b"").unwrap().name(),
+        "image/x-xpixmap"
+    );
+
+    // C source extension match without comment/#include header.
+    assert_eq!(
+        db.detect("main.c", b"int main(void) { return 0; }\n")
+            .unwrap()
+            .name(),
+        "application/x-csource"
+    );
+
+    // Merging repeated type definitions (mime.types + local.types) preserves earlier OR clauses
+    // even when the second definition contains `+` (AND).
+    let mut merged = MimeDb::default();
+    merged
+        .load_types_reader(Cursor::new("application/x-demo string(0,\"DEMO\")\n"))
+        .unwrap();
+    merged
+        .load_types_reader(Cursor::new(
+            "application/x-demo string(0,\"ALT1\") + string(4,\"ALT2\")\n",
+        ))
+        .unwrap();
+    assert_eq!(
+        merged.detect("x", b"DEMO").unwrap().name(),
+        "application/x-demo"
+    );
+    assert_eq!(
+        merged.detect("x", b"ALT1ALT2").unwrap().name(),
+        "application/x-demo"
+    );
+    assert!(merged.detect("x", b"ALT1XXXX").is_none());
+}
+
+#[test]
+fn bug_proto_26_and_27_regex_dos_unclosed_posix_and_intervals() {
+    let huge_chain = format!("a/chain regex(0,\"a{}\")\n", "*".repeat(60_000));
+    let rules = format!(
+        "{huge_chain}\
+a/unclosed_paren regex(0,\"^(abc\")\n\
+a/unclosed_bracket regex(0,\"^[abc\")\n\
+a/posix regex(0,\"^[[:space:]]*%PDF\")\n\
+a/interval regex(0,\"^[0-9]{{4}}\")\n"
+    );
+    let mut db = MimeDb::default();
+    db.load_types_reader(Cursor::new(rules)).unwrap();
+
+    // Chained quantifiers fail closed without stack overflow.
+    assert!(db.detect("x", b"aaaa").is_none());
+    // Unclosed paren/bracket fail closed.
+    assert!(db.detect("x", b"abc").is_none());
+    assert!(db.detect("x", b"a").is_none());
+    // POSIX [:space:] matches whitespace, not literal `:`/`s`/']'.
+    assert_eq!(db.detect("x", b" \t%PDF").unwrap().name(), "a/posix");
+    assert!(db.detect("x", b":]%PDF").is_none());
+    assert!(db.detect("x", b"s]%PDF").is_none());
+    // {m,n} interval matches 4 digits, not literal `{4}`.
+    assert_eq!(db.detect("x", b"2026-01").unwrap().name(), "a/interval");
+    assert!(db.detect("x", b"1{4}").is_none());
+}
+
+#[test]
+fn bug_proto_28_comments_io_errors_nums_priority_and_u64_costs() {
+    struct FailingReader {
+        first: &'static [u8],
+        sent: bool,
+    }
+    impl std::io::Read for FailingReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.sent {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "injected read error",
+                ))
+            } else {
+                self.sent = true;
+                let n = self.first.len().min(buf.len());
+                buf[..n].copy_from_slice(&self.first[..n]);
+                Ok(n)
+            }
+        }
+    }
+
+    // 1. `# ... \` comment ending in backslash must NOT swallow the next rule.
+    let rules = "\
+# Windows path example C:\\
+application/pdf pdf string(0,%PDF)
+";
+    let mut db = MimeDb::default();
+    db.load_types_reader(Cursor::new(rules)).unwrap();
+    assert_eq!(
+        db.detect("x", b"%PDF-1.7").unwrap().name(),
+        "application/pdf"
+    );
+
+    // 2. Mid-stream I/O error must propagate from both load_types_reader and load_convs_reader.
+    let mut err_db = MimeDb::default();
+    let r1 = std::io::BufReader::new(FailingReader {
+        first: b"application/pdf pdf\n",
+        sent: false,
+    });
+    assert!(err_db.load_types_reader(r1).is_err());
+    let r2 = std::io::BufReader::new(FailingReader {
+        first: b"a/b c/d 10 filt\n",
+        sent: false,
+    });
+    assert!(err_db.load_convs_reader(r2).is_err());
+
+    // 3. Invalid numeric args must fail closed instead of coercing to 0.
+    let bad_nums = "\
+test/neg_char char(0, -1)
+test/big_char char(0, 256)
+test/big_short short(0, 99999)
+test/bad_off string(notanum, \"A\")
+test/and_bad string(0, \"A\") + char(0, -1)
+test/bad_and char(0, -1) + string(0, \"B\")
+test/hex_plus char(0, 0x+1)
+";
+    let mut bad_db = MimeDb::default();
+    bad_db.load_types_reader(Cursor::new(bad_nums)).unwrap();
+    assert!(bad_db.detect("x", b"\x00\x00\x00\x00").is_none());
+    assert!(bad_db.detect("x", b"A").is_none());
+    assert!(bad_db.detect("x", b"B").is_none());
+    assert!(bad_db.detect("x", b"\x01").is_none());
+
+    // 4. priority(n) preserves AND across `+` and propagates out of parentheses.
+    let prio_rules = "\
+test/and_prio string(0,\"A\") + priority(150) + string(1,\"B\")
+test/grouped_prio (priority(175) string(0,\"G\"))
+";
+    let mut p_db = MimeDb::default();
+    p_db.load_types_reader(Cursor::new(prio_rules)).unwrap();
+    p_db.sort_types();
+    assert_eq!(p_db.get("test/and_prio").unwrap().priority, 150);
+    assert_eq!(p_db.get("test/grouped_prio").unwrap().priority, 175);
+    assert!(p_db.detect("x", b"AX").is_none());
+    assert_eq!(p_db.detect("x", b"AB").unwrap().name(), "test/and_prio");
+    assert_eq!(p_db.detect("x", b"G").unwrap().name(), "test/grouped_prio");
+
+    // 5. filter_chain uses u64 cost accumulation (no u32::MAX saturation bypass or false ties).
+    let convs = "\
+a/start a/mid1 4294967295 f_expensive1
+a/mid1  a/end  10         f_expensive2
+a/start a/mid2 4294967295 f_cheaper1
+a/mid2  a/end  1          f_cheaper2
+";
+    let mut c_db = MimeDb::default();
+    c_db.load_convs_reader(Cursor::new(convs)).unwrap();
+    // True cost is u32::MAX + 1 > max_cost (u32::MAX), so must be rejected!
+    assert!(c_db.filter_chain("a/start", "a/end", u32::MAX).is_none());
+    // Unbounded (max_cost = 0) picks the truly cheaper u32::MAX + 1 path over u32::MAX + 10.
+    let best = c_db.filter_chain("a/start", "a/end", 0).unwrap();
+    assert_eq!(best.len(), 2);
+    assert_eq!(best[0].program, "f_cheaper1");
+    assert_eq!(best[1].program, "f_cheaper2");
+}
