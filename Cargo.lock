@@ -98,6 +98,10 @@ dependencies = [
 [[package]]
 name = "backend-common"
 version = "0.1.2"
+dependencies = [
+ "libc",
+ "yindle-sys",
+]
 
 [[package]]
 name = "base64"
@@ -182,6 +186,8 @@ name = "cups-backend-file"
 version = "0.1.2"
 dependencies = [
  "backend-common",
+ "libc",
+ "yindle-sys",
 ]
 
 [[package]]
@@ -193,6 +199,7 @@ dependencies = [
  "ipp-codec",
  "rustls",
  "rustls-native-certs",
+ "yindle-sys",
 ]
 
 [[package]]
@@ -200,6 +207,8 @@ name = "cups-backend-lpd"
 version = "0.1.2"
 dependencies = [
  "backend-common",
+ "libc",
+ "yindle-sys",
 ]
 
 [[package]]
@@ -222,6 +231,7 @@ name = "cups-backend-snmp"
 version = "0.1.2"
 dependencies = [
  "backend-common",
+ "yindle-sys",
 ]
 
 [[package]]
@@ -249,6 +259,9 @@ dependencies = [
 [[package]]
 name = "cups-dbus"
 version = "0.1.2"
+dependencies = [
+ "yindle-sys",
+]
 
 [[package]]
 name = "cups-deviced"
@@ -271,6 +284,7 @@ version = "0.1.2"
 dependencies = [
  "ipp-codec",
  "time",
+ "yindle-sys",
 ]
 
 [[package]]
@@ -287,6 +301,7 @@ dependencies = [
  "rcgen",
  "rustls",
  "tokio-rustls",
+ "yindle-sys",
  "zeroize",
 ]
 
@@ -392,6 +407,9 @@ dependencies = [
 [[package]]
 name = "events"
 version = "0.1.2"
+dependencies = [
+ "yindle-sys",
+]
 
 [[package]]
 name = "fastrand"
@@ -463,6 +481,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tracing",
+ "yindle-sys",
 ]
 
 [[package]]
@@ -484,6 +503,7 @@ name = "job"
 version = "0.1.2"
 dependencies = [
  "ipp-codec",
+ "yindle-sys",
 ]
 
 [[package]]
@@ -718,6 +738,7 @@ dependencies = [
  "cups-config",
  "ipp-codec",
  "thiserror",
+ "yindle-sys",
 ]
 
 [[package]]
