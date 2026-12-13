@@ -22,6 +22,11 @@ const PAM_CONV_ERR: libc::c_int = 19;
 
 /// `PAM_USER` item selector for `pam_get_item(3)`.
 pub(crate) const PAM_USER_ITEM: libc::c_int = 2;
+/// `PAM_RHOST` item selector for `pam_set_item(3)` (identical `4` on Linux-PAM and `OpenPAM`).
+pub(crate) const PAM_RHOST_ITEM: libc::c_int = 4;
+
+/// Maximum permitted `PAM_RHOST` length.
+const MAX_RHOST_LEN: usize = 256;
 
 pub(crate) const PAM_PROMPT_ECHO_OFF: libc::c_int = 1;
 pub(crate) const PAM_PROMPT_ECHO_ON: libc::c_int = 2;
@@ -87,6 +92,12 @@ type PamGetItemFn = unsafe extern "C" fn(
     item: *mut *const libc::c_void,
 ) -> libc::c_int;
 
+type PamSetItemFn = unsafe extern "C" fn(
+    pamh: *mut PamHandle,
+    item_type: libc::c_int,
+    item: *const libc::c_void,
+) -> libc::c_int;
+
 type PamEndFn = unsafe extern "C" fn(pamh: *mut PamHandle, pam_status: libc::c_int) -> libc::c_int;
 
 #[derive(Clone, Copy)]
@@ -95,14 +106,15 @@ pub(crate) struct PamApi {
     pub(crate) authenticate: PamAuthenticateFn,
     pub(crate) acct_mgmt: PamAcctMgmtFn,
     pub(crate) get_item: PamGetItemFn,
+    pub(crate) set_item: PamSetItemFn,
     pub(crate) end: PamEndFn,
 }
 
 /// Reason why dynamic PAM loading did not return a [`PamApi`] (AUTH-02).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PamLoadError {
-    /// Every candidate shared library (`libpam.so.0`, `libpam.so`) was genuinely
-    /// absent on disk (`ENOENT`).
+    /// The versioned platform PAM shared library (`libpam.so.0` / `libpam.2.dylib`)
+    /// was genuinely absent on disk (`ENOENT`).
     Absent,
     /// A PAM library was present or `dlopen`/`dlsym` failed for a non-`ENOENT`
     /// reason (e.g. `EMFILE`, `ENOMEM`, `EACCES`, corrupt ELF, missing transitive
@@ -125,10 +137,15 @@ pub(crate) fn is_dlopen_absent(
     if let Some(msg) = dlerr {
         let lower = msg.to_ascii_lowercase();
         let lib_lower = lib_name.to_ascii_lowercase();
-        let names_target = lower.starts_with(&format!("{lib_lower}:"))
-            || lower.contains(&format!(" {lib_lower}:"));
-        let is_not_found = lower.contains("no such file or directory");
-        return names_target && is_not_found;
+        // Linux glibc/musl format: "<lib>: cannot open shared object file: No such file or directory"
+        let linux_absent = (lower.starts_with(&format!("{lib_lower}:"))
+            || lower.contains(&format!(" {lib_lower}:")))
+            && lower.contains("no such file or directory");
+        // macOS dyld format: "dlopen(<lib>, ...): tried: ... (no such file)" without transitive dep errors
+        let macos_absent = lower.starts_with(&format!("dlopen({lib_lower},"))
+            && (lower.contains("(no such file)") || lower.contains("no such file or directory"))
+            && !lower.contains("referenced from:");
+        return linux_absent || macos_absent;
     }
     saved_errno == Some(libc::ENOENT)
 }
@@ -232,7 +249,10 @@ pub(crate) fn load_pam_from(candidates: &[&CStr]) -> Result<PamApi, PamLoadError
             clear_errno();
             let _ = libc::dlerror();
 
-            let handle = libc::dlopen(lib.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL);
+            // Use `RTLD_GLOBAL` so PAM modules not explicitly linked with `-lpam`
+            // can resolve `pam_get_user`/`pam_get_item`/`pam_set_data` symbols
+            // from the process global symbol table (BUG-BINS-13).
+            let handle = libc::dlopen(lib.as_ptr(), libc::RTLD_LAZY | libc::RTLD_GLOBAL);
             if handle.is_null() {
                 let saved_errno = io::Error::last_os_error().raw_os_error();
                 let dlerr_ptr = libc::dlerror();
@@ -250,11 +270,13 @@ pub(crate) fn load_pam_from(candidates: &[&CStr]) -> Result<PamApi, PamLoadError
             let p_auth = libc::dlsym(handle, c"pam_authenticate".as_ptr());
             let p_acct = libc::dlsym(handle, c"pam_acct_mgmt".as_ptr());
             let p_get_item = libc::dlsym(handle, c"pam_get_item".as_ptr());
+            let p_set_item = libc::dlsym(handle, c"pam_set_item".as_ptr());
             let p_end = libc::dlsym(handle, c"pam_end".as_ptr());
             if !p_start.is_null()
                 && !p_auth.is_null()
                 && !p_acct.is_null()
                 && !p_get_item.is_null()
+                && !p_set_item.is_null()
                 && !p_end.is_null()
             {
                 return Ok(PamApi {
@@ -264,6 +286,7 @@ pub(crate) fn load_pam_from(candidates: &[&CStr]) -> Result<PamApi, PamLoadError
                     ),
                     acct_mgmt: std::mem::transmute::<*mut libc::c_void, PamAcctMgmtFn>(p_acct),
                     get_item: std::mem::transmute::<*mut libc::c_void, PamGetItemFn>(p_get_item),
+                    set_item: std::mem::transmute::<*mut libc::c_void, PamSetItemFn>(p_set_item),
                     end: std::mem::transmute::<*mut libc::c_void, PamEndFn>(p_end),
                 });
             }
@@ -275,9 +298,20 @@ pub(crate) fn load_pam_from(candidates: &[&CStr]) -> Result<PamApi, PamLoadError
     Err(PamLoadError::Absent)
 }
 
+/// Versioned platform-canonical PAM shared library candidates ONLY
+/// (never probe unversioned `libpam.so`, matching `NSS-07` / `CRYPTO-AUTH-15`).
+#[cfg(target_os = "linux")]
+pub(crate) const VERSIONED_LIBPAM: &[&CStr] = &[c"libpam.so.0"];
+#[cfg(target_os = "macos")]
+pub(crate) const VERSIONED_LIBPAM: &[&CStr] = &[c"libpam.2.dylib"];
+#[cfg(target_os = "freebsd")]
+pub(crate) const VERSIONED_LIBPAM: &[&CStr] = &[c"libpam.so.6"];
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "freebsd")))]
+pub(crate) const VERSIONED_LIBPAM: &[&CStr] = &[c"libpam.so.0"];
+
 fn load_pam_api() -> Result<PamApi, PamLoadError> {
     PAM_CACHE.load_with(Instant::now(), PAM_ABSENT_TTL, || {
-        load_pam_from(&[c"libpam.so.0", c"libpam.so"])
+        load_pam_from(VERSIONED_LIBPAM)
     })
 }
 
@@ -291,7 +325,8 @@ pub enum PamOutcome {
     /// PAM was available and rejected authentication or account validity
     /// with the given PAM return code.
     Denied(i32),
-    /// `libpam.so.0` / `libpam.so` is genuinely absent (`ENOENT`) on this system.
+    /// The versioned platform PAM library (`libpam.so.0` / `libpam.2.dylib`)
+    /// is genuinely absent (`ENOENT`) on this system.
     Unavailable,
     /// `libpam` failed to load due to a non-`ENOENT` error (e.g. `EMFILE`,
     /// `EACCES`, corrupt binary, missing dependency, or missing symbol).
@@ -299,7 +334,7 @@ pub enum PamOutcome {
     LoadFailed,
 }
 
-/// Returns `true` if `libpam.so.0` (or `libpam.so`) is dynamically loadable.
+/// Returns `true` if the versioned platform PAM library is dynamically loadable.
 #[must_use]
 pub fn pam_available() -> bool {
     load_pam_api().is_ok()
@@ -415,6 +450,14 @@ pub(crate) unsafe extern "C" fn pam_conv_cb(
     resp: *mut *mut PamResponse,
     appdata_ptr: *mut libc::c_void,
 ) -> libc::c_int {
+    // Always initialize `*resp = NULL` on entry per `pam_conv(3)` so early
+    // error returns never leave uninitialized caller stack pointers (BUG-BINS-13).
+    if !resp.is_null() {
+        // SAFETY: `resp` was verified non-null; caller owns the output slot.
+        unsafe {
+            *resp = ptr::null_mut();
+        }
+    }
     if num_msg <= 0 || msg.is_null() || resp.is_null() || appdata_ptr.is_null() {
         return PAM_CONV_ERR;
     }
@@ -546,14 +589,38 @@ impl Drop for PamGuard {
 /// canonical `PAM_USER` inside [`PamOutcome::Authenticated`].
 #[must_use]
 pub fn pam_authenticate(service: &str, user: &str, pass: &str) -> PamOutcome {
+    pam_authenticate_with_rhost(service, user, pass, None)
+}
+
+/// Authenticate `(user, pass)` against PAM `service`, optionally setting
+/// `PAM_RHOST` via `pam_set_item(3)` so host-aware modules (`pam_access`,
+/// `pam_faillock`, audit logs) receive the remote peer address.
+#[must_use]
+pub fn pam_authenticate_with_rhost(
+    service: &str,
+    user: &str,
+    pass: &str,
+    rhost: Option<&str>,
+) -> PamOutcome {
     match load_pam_api() {
-        Ok(api) => run_pam_with_api(api, service, user, pass),
+        Ok(api) => run_pam_with_api_and_rhost(api, service, user, pass, rhost),
         Err(PamLoadError::Absent) => PamOutcome::Unavailable,
         Err(PamLoadError::LoadFailed) => PamOutcome::LoadFailed,
     }
 }
 
+#[cfg(test)]
 pub(crate) fn run_pam_with_api(api: PamApi, service: &str, user: &str, pass: &str) -> PamOutcome {
+    run_pam_with_api_and_rhost(api, service, user, pass, None)
+}
+
+pub(crate) fn run_pam_with_api_and_rhost(
+    api: PamApi,
+    service: &str,
+    user: &str,
+    pass: &str,
+    rhost: Option<&str>,
+) -> PamOutcome {
     if service.is_empty()
         || service.chars().any(char::is_control)
         || !is_valid_username(user)
@@ -561,6 +628,18 @@ pub(crate) fn run_pam_with_api(api: PamApi, service: &str, user: &str, pass: &st
     {
         return PamOutcome::Denied(PAM_CONV_ERR);
     }
+    let c_rhost = match rhost {
+        Some(host) if !host.is_empty() => {
+            if host.len() > MAX_RHOST_LEN || host.chars().any(char::is_control) {
+                return PamOutcome::Denied(PAM_CONV_ERR);
+            }
+            let Ok(ch) = CString::new(host) else {
+                return PamOutcome::Denied(PAM_CONV_ERR);
+            };
+            Some(ch)
+        }
+        _ => None,
+    };
     let (Ok(c_service), Some(c_user), Some(c_pass)) = (
         CString::new(service),
         ZeroizingCString::new(user),
@@ -590,7 +669,13 @@ pub(crate) fn run_pam_with_api(api: PamApi, service: &str, user: &str, pass: &st
         )
     };
     if start_rc != PAM_SUCCESS || handle.is_null() {
-        return PamOutcome::Denied(start_rc);
+        // Never report `Denied(0)` if a buggy PAM returned `PAM_SUCCESS` with NULL handle.
+        let rc = if start_rc == PAM_SUCCESS {
+            PAM_AUTH_ERR
+        } else {
+            start_rc
+        };
+        return PamOutcome::Denied(rc);
     }
 
     let mut guard = PamGuard {
@@ -598,6 +683,22 @@ pub(crate) fn run_pam_with_api(api: PamApi, service: &str, user: &str, pass: &st
         handle,
         last_status: start_rc,
     };
+
+    if let Some(ref ch) = c_rhost {
+        // SAFETY: `guard.handle` is an active PAM handle and `ch` is a valid
+        // NUL-terminated C string; `pam_set_item(PAM_RHOST)` copies the string.
+        let rhost_rc = unsafe {
+            (api.set_item)(
+                guard.handle,
+                PAM_RHOST_ITEM,
+                ch.as_ptr().cast::<libc::c_void>(),
+            )
+        };
+        if rhost_rc != PAM_SUCCESS {
+            guard.last_status = rhost_rc;
+            return PamOutcome::Denied(rhost_rc);
+        }
+    }
 
     let flags = PAM_SILENT | PAM_DISALLOW_NULL_AUTHTOK;
     // SAFETY: `guard.handle` is a valid active PAM handle; `conv_data` stays
@@ -646,4 +747,10 @@ pub(crate) fn run_pam_with_api(api: PamApi, service: &str, user: &str, pass: &st
 #[must_use]
 pub fn pam_authenticate_cups(user: &str, pass: &str) -> PamOutcome {
     pam_authenticate("cups", user, pass)
+}
+
+/// Convenience wrapper calling [`pam_authenticate_with_rhost`] for the `"cups"` PAM service.
+#[must_use]
+pub fn pam_authenticate_cups_with_rhost(user: &str, pass: &str, rhost: Option<&str>) -> PamOutcome {
+    pam_authenticate_with_rhost("cups", user, pass, rhost)
 }

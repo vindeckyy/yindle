@@ -4,12 +4,15 @@
 //! `crypt_r`).
 
 use std::ffi::{CStr, CString};
+use std::fmt;
 use std::io;
 use std::ops::Deref;
 use std::ptr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+#[cfg(any(target_os = "linux", test))]
+use std::time::{Duration, Instant};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Initial scratch buffer size for reentrant `*_r` NSS calls.
 const INITIAL_BUF_LEN: usize = 1024;
@@ -27,6 +30,7 @@ const MIN_SANE_EPOCH_DAYS: i64 = 10_957;
 
 /// Fallback SHA-512 crypt setting used when `crypt_gensalt_rn` is unavailable
 /// or rejects all host-configured prefixes.
+#[cfg(target_os = "linux")]
 const DUMMY_SHADOW_HASH: &CStr = c"$6$yindledummy00001$5nQ8xK2vR9mL4pW7jT1yC6bH3fD0sA8eG2kN5uV9wX1zM4qP7rS0tB3vY6nJ8cL2mK5pQ8rT1wX4yZ7aB0cD1eF/";
 
 /// Validate a username before passing it to NSS (`getpwnam_r`/`getspnam_r`) or
@@ -193,7 +197,7 @@ pub(crate) fn resolve_crypt_gensalt_rn() -> Option<CryptGensaltRnFn> {
 }
 
 /// Zeroize a byte slice using volatile writes so the compiler cannot elide it.
-pub(crate) fn zeroize_bytes(buf: &mut [u8]) {
+pub fn zeroize_bytes(buf: &mut [u8]) {
     for b in buf {
         // SAFETY: `b` is a valid, aligned, mutable reference to a `u8`.
         unsafe {
@@ -205,7 +209,7 @@ pub(crate) fn zeroize_bytes(buf: &mut [u8]) {
 
 /// Zeroize a `Vec<u8>` including all spare capacity (`0..capacity`) without
 /// reallocating (CS-08).
-pub(crate) fn zeroize_vec(buf: &mut Vec<u8>) {
+pub fn zeroize_vec(buf: &mut Vec<u8>) {
     let cap = buf.capacity();
     if cap > 0 {
         // Resize up to existing capacity (never reallocates) so spare tail bytes
@@ -218,7 +222,7 @@ pub(crate) fn zeroize_vec(buf: &mut Vec<u8>) {
 
 /// Zeroize a `String`'s entire backing allocation (including spare capacity)
 /// without reallocating (CS-08).
-pub(crate) fn zeroize_string(s: &mut String) {
+pub fn zeroize_string(s: &mut String) {
     let mut bytes = std::mem::take(s).into_bytes();
     zeroize_vec(&mut bytes);
 }
@@ -236,11 +240,25 @@ fn zeroize_words(buf: &mut [u64]) {
 
 /// Owned string whose entire heap buffer (including spare capacity) is scrubbed
 /// with volatile zero writes on drop (CS-08).
-pub(crate) struct ZeroizingString(String);
+pub struct ZeroizingString(String);
 
 impl ZeroizingString {
-    pub(crate) fn new(s: String) -> Self {
+    /// Wrap a `String` so its backing buffer is scrubbed on drop.
+    #[must_use]
+    pub const fn new(s: String) -> Self {
         Self(s)
+    }
+
+    /// Borrow the underlying string slice.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for ZeroizingString {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ZeroizingString(<redacted>)")
     }
 }
 
@@ -577,29 +595,50 @@ pub(crate) fn groups_for_user_gid(
     primary_gid: u32,
     initial_cap: libc::c_int,
 ) -> Vec<String> {
+    #[cfg(target_os = "macos")]
+    type GroupListGid = libc::c_int;
+    #[cfg(not(target_os = "macos"))]
+    type GroupListGid = libc::gid_t;
+
     let Ok(c) = CString::new(user) else {
         return Vec::new();
     };
-    let mut ngroups: libc::c_int = initial_cap.max(0);
-    let mut gids = vec![0 as libc::gid_t; usize::try_from(ngroups).unwrap_or(0)];
+    // Always pass at least 1 slot: macOS `getgrouplist(3)` treats `ngroups == 0`
+    // as returning 0 instead of `-1` (overflow), whereas `>= 1` triggers growth.
+    let mut ngroups: libc::c_int = initial_cap.max(1);
+    let mut gids = vec![0 as GroupListGid; usize::try_from(ngroups).unwrap_or(0)];
+
+    #[allow(clippy::cast_possible_wrap, clippy::unnecessary_cast)]
+    let base_gid = primary_gid as GroupListGid;
 
     // Retry if the user belongs to more groups than the current capacity.
-    for _ in 0..4 {
+    // Note: glibc sets `*ngroups` to the required size on `-1`, whereas macOS/Darwin
+    // may leave `*ngroups` unchanged when the buffer is too small, so double capacity
+    // whenever `count <= ngroups`.
+    for _ in 0..12 {
         let mut count = ngroups;
         // SAFETY: `c` is a valid C string; `gids` has room for `count` entries.
-        let rc = unsafe {
-            libc::getgrouplist(c.as_ptr(), primary_gid, gids.as_mut_ptr(), &raw mut count)
-        };
+        let rc =
+            unsafe { libc::getgrouplist(c.as_ptr(), base_gid, gids.as_mut_ptr(), &raw mut count) };
         if rc >= 0 {
             let n = usize::try_from(count.max(0)).unwrap_or(0).min(gids.len());
             gids.truncate(n);
-            return gids.into_iter().filter_map(group_name_of_gid).collect();
+            #[allow(clippy::cast_sign_loss, clippy::unnecessary_cast)]
+            return gids
+                .into_iter()
+                .filter_map(|g| group_name_of_gid(g as u32))
+                .collect();
         }
-        if count <= 0 || count > 65_536 {
+        let next_cap = if count > ngroups {
+            count
+        } else {
+            ngroups.max(16).saturating_mul(2)
+        };
+        if next_cap <= ngroups || next_cap > 65_536 {
             return Vec::new();
         }
-        ngroups = count;
-        gids.resize(usize::try_from(count).unwrap_or(0), 0);
+        ngroups = next_cap;
+        gids.resize(usize::try_from(ngroups).unwrap_or(0), 0);
     }
     Vec::new()
 }
@@ -711,12 +750,39 @@ pub(crate) fn groups_of_with_cap(user: &str, initial_cap: libc::c_int) -> Vec<St
     .map_or_else(Vec::new, |u| u.groups)
 }
 
+/// Return `true` only for modern modular crypt shadow hash prefixes.
+///
+/// Explicitly rejects empty/locked/placeholder hashes and legacy weak formats:
+/// - Classic 13-char DES (no `$` prefix; silently truncates passwords at 8 bytes)
+/// - BSDI extended DES (`_...`)
+/// - MD5 crypt (`$1$`), Apache MD5 (`$apr1$`), `SunMD5` (`$md5`), NT MD4 (`$3$`), SHA-1 (`$sha1$`)
+fn is_supported_shadow_hash(pwdp: &str) -> bool {
+    const ALLOWED_PREFIXES: &[&str] = &[
+        "$5$",        // SHA-256 crypt
+        "$6$",        // SHA-512 crypt
+        "$2a$",       // bcrypt
+        "$2b$",       // bcrypt
+        "$2y$",       // bcrypt
+        "$y$",        // yescrypt
+        "$gy$",       // gost-yescrypt
+        "$7$",        // scrypt
+        "$argon2i$",  // Argon2i
+        "$argon2d$",  // Argon2d
+        "$argon2id$", // Argon2id
+    ];
+    !pwdp.contains('\0')
+        && ALLOWED_PREFIXES
+            .iter()
+            .any(|prefix| pwdp.starts_with(prefix) && pwdp.len() > prefix.len())
+}
+
 /// Validate a shadow password hash string and shadow expiry fields (`shadow(5)`).
 ///
 /// Rejects:
 /// - Empty hashes (passwordless accounts)
 /// - Locked/disabled hashes starting with `!` or `*` (e.g., `!`, `!!`, `*`, `*LK*`, `!$6$...`)
 /// - Placeholder `"x"`
+/// - Legacy weak DES (13-char / BSDI `_`) and MD5 (`$1$` / `$apr1$`) hashes
 /// - Accounts whose `sp_expire` date (`>= 0`) is on or before `today_days`
 /// - Accounts forced to change password (`sp_lstchg == 0`)
 /// - Accounts whose password has exceeded maximum age (`sp_lstchg > 0 && sp_max >= 0 && today_days > sp_lstchg + sp_max`),
@@ -731,12 +797,7 @@ pub fn is_shadow_entry_usable(
     expire: i64,
     today_days: i64,
 ) -> bool {
-    if pwdp.is_empty()
-        || pwdp == "x"
-        || pwdp.starts_with('!')
-        || pwdp.starts_with('*')
-        || (!pwdp.starts_with('$') && pwdp.len() < 13)
-    {
+    if !is_supported_shadow_hash(pwdp) {
         return false;
     }
     // Account expiration (`sp_expire` is days since 1970-01-01; -1 = never expires).
@@ -849,30 +910,156 @@ pub(crate) struct DummyCryptSetting {
 
 /// Fixed minimum timing floor enforced even when host dummy hashing is very fast
 /// (NSS-01).
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 pub(crate) const MIN_TIMING_FLOOR: Duration = Duration::from_millis(20);
 
-/// High monotonic safety ceiling (5 s) for dynamic observed-entry floor updates
-/// so a transient scheduler pause cannot lock out the daemon forever while still
-/// staying well above legitimate yescrypt/bcrypt/scrypt costs.
+/// Tight upper ceiling (250 ms) for calibrated and observed shadow timing floors
+/// so scheduler stalls or unusually slow hashes can never `DoS` auth workers.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) const MAX_OBSERVED_FLOOR: Duration = Duration::from_millis(250);
+
+/// Maximum number of recent thread-CPU cost samples retained in [`TimingFloorWindow`].
+#[cfg(any(target_os = "linux", test))]
+pub(crate) const TIMING_WINDOW_CAP: usize = 8;
+
+/// Idle expiration TTL after which observed timing samples decay away completely.
 #[cfg(target_os = "linux")]
-const MAX_OBSERVED_FLOOR_NS: u64 = 5_000_000_000;
+pub(crate) const TIMING_SAMPLE_TTL: Duration = Duration::from_secs(300);
+
+/// Bounded, TTL-decaying sliding-window estimator replacing the old monotonic
+/// `OBSERVED_FLOOR_NS` high-water latch (CRYPTO-AUTH-04 / BUG-BINS-02).
+///
+/// Uses the lower median of up to [`TIMING_WINDOW_CAP`] recent thread-CPU
+/// durations clamped to [`MAX_OBSERVED_FLOOR`] (250 ms), evicting any sample
+/// older than `ttl`. A single outlier spike cannot permanently latch the auth
+/// timing floor.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) struct TimingFloorWindow {
+    samples: Vec<(Instant, u64)>,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl TimingFloorWindow {
+    pub(crate) const fn new() -> Self {
+        Self {
+            samples: Vec::new(),
+        }
+    }
+
+    fn evict_expired(&mut self, now: Instant, ttl: Duration) {
+        self.samples
+            .retain(|&(ts, _)| now.saturating_duration_since(ts) <= ttl);
+    }
+
+    pub(crate) fn record_with_ttl(&mut self, now: Instant, dur: Duration, ttl: Duration) {
+        self.evict_expired(now, ttl);
+        let max_ns = u64::try_from(MAX_OBSERVED_FLOOR.as_nanos()).unwrap_or(250_000_000);
+        let ns = u64::try_from(dur.as_nanos()).unwrap_or(max_ns).min(max_ns);
+        if self.samples.len() >= TIMING_WINDOW_CAP {
+            self.samples.remove(0);
+        }
+        self.samples.push((now, ns));
+    }
+
+    pub(crate) fn current_floor_with_ttl(
+        &mut self,
+        now: Instant,
+        base: Duration,
+        ttl: Duration,
+    ) -> Duration {
+        self.evict_expired(now, ttl);
+        let clamped_base = base.clamp(MIN_TIMING_FLOOR, MAX_OBSERVED_FLOOR);
+        if self.samples.is_empty() {
+            return clamped_base;
+        }
+        let mut vals = [0u64; TIMING_WINDOW_CAP];
+        let count = self.samples.len().min(TIMING_WINDOW_CAP);
+        for (dst, &(_, ns)) in vals.iter_mut().zip(self.samples.iter()).take(count) {
+            *dst = ns;
+        }
+        vals[..count].sort_unstable();
+        // Lower median: a single outlier immediately clears as soon as one normal
+        // measurement arrives, while steady-state real hashes keep the floor matched.
+        let median = Duration::from_nanos(vals[(count - 1) / 2]);
+        clamped_base
+            .max(median)
+            .clamp(MIN_TIMING_FLOOR, MAX_OBSERVED_FLOOR)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn record(&mut self, now: Instant, dur: Duration) {
+        self.record_with_ttl(now, dur, TIMING_SAMPLE_TTL);
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn current_floor(&mut self, now: Instant, base: Duration) -> Duration {
+        self.current_floor_with_ttl(now, base, TIMING_SAMPLE_TTL)
+    }
+}
+
+/// Read the calling thread's CPU time (`CLOCK_THREAD_CPUTIME_ID`) so OS
+/// scheduler preemptions, CFS throttling, and VM steal time do not inflate
+/// measured `crypt_r` cost.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn thread_cpu_time() -> Option<Duration> {
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        // SAFETY: `libc::timespec` is a plain POD struct.
+        let mut ts: libc::timespec = unsafe { std::mem::zeroed() };
+        // SAFETY: `clock_gettime(CLOCK_THREAD_CPUTIME_ID, &mut ts)` writes the
+        // calling thread's CPU clock into `ts`.
+        if unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &raw mut ts) } != 0 {
+            return None;
+        }
+        let secs = u64::try_from(ts.tv_sec).ok()?;
+        let nanos = u32::try_from(ts.tv_nsec).ok()?;
+        if nanos >= 1_000_000_000 {
+            return None;
+        }
+        Some(Duration::new(secs, nanos))
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "dragonfly"
+    )))]
+    {
+        None
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn measure_cpu_or_wall<T, F: FnOnce() -> T>(f: F) -> (T, Duration) {
+    let cpu_start = thread_cpu_time();
+    let wall_start = Instant::now();
+    let out = f();
+    let dur = cpu_start
+        .and_then(|start| thread_cpu_time()?.checked_sub(start))
+        .unwrap_or_else(|| wall_start.elapsed());
+    (out, dur)
+}
 
 #[cfg(target_os = "linux")]
 static DUMMY_CRYPT_SETTING: OnceLock<DummyCryptSetting> = OnceLock::new();
 #[cfg(target_os = "linux")]
 static DUMMY_INIT_LOCK: Mutex<()> = Mutex::new(());
-/// Monotonically-updated highest real `crypt_r` cost observed so unknown-user
-/// responses pad to at least the real entry cost (NSS-01).
+/// Bounded, decaying sliding window of observed real `crypt_r` thread-CPU costs.
 #[cfg(target_os = "linux")]
-static OBSERVED_FLOOR_NS: AtomicU64 = AtomicU64::new(0);
+static OBSERVED_TIMING_WINDOW: Mutex<TimingFloorWindow> = Mutex::new(TimingFloorWindow::new());
 
 /// Compute the calibrated timing floor from two dummy calibration probes:
-/// `max(d1, d2).max(MIN_TIMING_FLOOR)`, without capping below real entry cost
-/// (NSS-01).
-#[cfg(target_os = "linux")]
+/// `max(d1, d2).clamp(MIN_TIMING_FLOOR, MAX_OBSERVED_FLOOR)`.
+#[cfg(any(target_os = "linux", test))]
 pub(crate) fn compute_timing_floor(d1: Duration, d2: Duration) -> Duration {
-    d1.max(d2).max(MIN_TIMING_FLOOR)
+    d1.max(d2).clamp(MIN_TIMING_FLOOR, MAX_OBSERVED_FLOOR)
 }
 
 #[cfg(target_os = "linux")]
@@ -1020,13 +1207,12 @@ fn select_dummy_crypt_setting(crypt_fn: CryptRFn) -> DummyCryptSetting {
     candidates.push(DUMMY_SHADOW_HASH.to_owned());
 
     for cand in candidates {
-        let t0 = Instant::now();
         // `ZeroizingString` returned by `crypt_r_cstr` is automatically wiped on drop (CS-08).
-        if crypt_r_cstr(crypt_fn, c"yindle-dummy-probe", &cand).is_some() {
-            let d1 = t0.elapsed();
-            let t1 = Instant::now();
-            let _ = crypt_r_cstr(crypt_fn, c"yindle-dummy-probe", &cand);
-            let d2 = t1.elapsed();
+        let (probe1, d1) =
+            measure_cpu_or_wall(|| crypt_r_cstr(crypt_fn, c"yindle-dummy-probe", &cand));
+        if probe1.is_some() {
+            let (_, d2) =
+                measure_cpu_or_wall(|| crypt_r_cstr(crypt_fn, c"yindle-dummy-probe", &cand));
             return DummyCryptSetting {
                 setting: cand,
                 min_duration: compute_timing_floor(d1, d2),
@@ -1069,16 +1255,18 @@ pub(crate) fn verify_shadow_entry(
         return false;
     };
     let dummy = dummy_crypt_setting(crypt_fn);
-    let (matched, real_elapsed) =
+    let (matched, real_cpu_elapsed) =
         verify_shadow_entry_inner(crypt_fn, &dummy.setting, entry, pass, today);
-    if let Some(real_dur) = real_elapsed {
-        let ns = u64::try_from(real_dur.as_nanos())
-            .unwrap_or(MAX_OBSERVED_FLOOR_NS)
-            .min(MAX_OBSERVED_FLOOR_NS);
-        OBSERVED_FLOOR_NS.fetch_max(ns, Ordering::Relaxed);
-    }
-    let observed = Duration::from_nanos(OBSERVED_FLOOR_NS.load(Ordering::Relaxed));
-    let floor = dummy.min_duration.max(observed);
+    let now = Instant::now();
+    let floor = {
+        let mut win = OBSERVED_TIMING_WINDOW
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(real_dur) = real_cpu_elapsed {
+            win.record(now, real_dur);
+        }
+        win.current_floor(now, dummy.min_duration)
+    };
     if let Some(remaining) = floor.checked_sub(started.elapsed()) {
         if !remaining.is_zero() {
             std::thread::sleep(remaining);
@@ -1125,16 +1313,16 @@ fn verify_shadow_entry_inner(
         return (false, None);
     };
 
-    let crypt_start = Instant::now();
-    let Some(hashed) = crypt_r_cstr(crypt_fn, cp.as_c_str(), stored_cstr.as_c_str()) else {
+    let (hashed_opt, crypt_cpu_elapsed) =
+        measure_cpu_or_wall(|| crypt_r_cstr(crypt_fn, cp.as_c_str(), stored_cstr.as_c_str()));
+    let Some(hashed) = hashed_opt else {
         let _ = crypt_r_cstr(crypt_fn, cp.as_c_str(), dummy_salt);
         return (false, None);
     };
-    let crypt_elapsed = crypt_start.elapsed();
     let matched = constant_time_eq(hashed.as_bytes(), entry.pwdp.as_bytes());
     // `hashed` is a `ZeroizingString` whose entire capacity is wiped on drop.
     drop(hashed);
-    (matched, Some(crypt_elapsed))
+    (matched, Some(crypt_cpu_elapsed))
 }
 
 /// Verify a local password against `/etc/shadow` using reentrant `getspnam_r`
@@ -1213,7 +1401,7 @@ where
     Some(resolved)
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
 
