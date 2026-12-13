@@ -264,12 +264,13 @@ fn discover_to(out: &mut impl Write, dev_dir: &Path) -> i32 {
     })
 }
 
-fn transfer_on_device(
+fn transfer_on_device_with_stdin(
     inv: &bc::Invocation,
     dev: &mut impl Write,
     settings: &SerialSettings,
     saved: Option<sys::Termios>,
     fd: i32,
+    stdin: &mut impl Read,
 ) -> i32 {
     let mut wait_dsr = || {
         wait_for_dsr(
@@ -311,14 +312,24 @@ fn transfer_on_device(
         }
         status
     } else {
-        let mut stdin = io::stdin();
-        stream_serial_with_dsr(&mut stdin, dev, settings.flow, &mut wait_dsr, &mut on_drain)
+        stream_serial_with_dsr(stdin, dev, settings.flow, &mut wait_dsr, &mut on_drain)
     };
     let _ = sys::Termios::try_drain(fd);
     if let Some(saved) = saved {
         let _ = saved.set(fd);
     }
     rc
+}
+
+fn transfer_on_device(
+    inv: &bc::Invocation,
+    dev: &mut impl Write,
+    settings: &SerialSettings,
+    saved: Option<sys::Termios>,
+    fd: i32,
+) -> i32 {
+    let mut stdin = io::stdin();
+    transfer_on_device_with_stdin(inv, dev, settings, saved, fd, &mut stdin)
 }
 
 fn print_job(inv: &bc::Invocation) -> i32 {
@@ -389,6 +400,11 @@ fn main() {
 mod tests {
     use super::*;
     use std::io::Cursor;
+    use std::sync::Mutex;
+
+    /// Serializes `/dev/ptmx` opens across parallel test threads (macOS `devfs`
+    /// can transiently return `ENOENT` on concurrent `/dev/ptmx` clones).
+    static PTMX_LOCK: Mutex<()> = Mutex::new(());
 
     struct FailIo;
     impl Read for FailIo {
@@ -551,77 +567,10 @@ mod tests {
             bc::code::FAILED
         );
 
-        // Exercise real termios configuration + transfer_on_device on
-        // /dev/ptmx when available.
-        for dev_path in ["/dev/ptmx", "/dev/null", "/dev/no-such-tty-xyz"] {
-            if let Ok(ptmx) = bc::open_char_device(dev_path, true, true, true) {
-                let fd = ptmx.as_raw_fd();
-                if let Some(saved) = sys::Termios::get(fd) {
-                    let s = SerialSettings {
-                        baud: Some(9600),
-                        parity: Some("even".into()),
-                        bits: Some("8".into()),
-                        stop: Some("2".into()),
-                        flow: FlowControl::DtrDsr,
-                    };
-                    let mut tio = saved.clone();
-                    configure_termios(&mut tio, &s).unwrap();
-                    let _ = apply_params(fd, &s);
-                    // Unsupported baud returns error from configure_termios.
-                    let s_bad = SerialSettings {
-                        baud: Some(999_999),
-                        parity: None,
-                        bits: None,
-                        stop: None,
-                        flow: FlowControl::None,
-                    };
-                    assert!(configure_termios(&mut tio, &s_bad).is_err());
-                    // No baud at all succeeds and configures raw mode.
-                    let s_nobaud = SerialSettings {
-                        baud: None,
-                        parity: None,
-                        bits: None,
-                        stop: Some("1".into()),
-                        flow: FlowControl::None,
-                    };
-                    configure_termios(&mut tio, &s_nobaud).unwrap();
-                    // Successful transfer + drain + restore.
-                    let mut out_dev = Vec::new();
-                    assert_eq!(
-                        transfer_on_device(&inv_reg, &mut out_dev, &s, Some(saved.clone()), fd),
-                        bc::code::OK
-                    );
-                    assert_eq!(out_dev, b"serial print");
-                    // BUG-101: honors `inv.copies` in 6-arg mode!
-                    let mut inv_multi = inv_reg.clone();
-                    inv_multi.copies = 3;
-                    let mut out_multi = Vec::new();
-                    assert_eq!(
-                        transfer_on_device(&inv_multi, &mut out_multi, &s, Some(saved.clone()), fd),
-                        bc::code::OK
-                    );
-                    assert_eq!(out_multi, b"serial printserial printserial print");
-                    // `saved=None` restores nothing but still transfers.
-                    let mut out_plain = Vec::new();
-                    assert_eq!(
-                        transfer_on_device(&inv_reg, &mut out_plain, &s, None, fd),
-                        bc::code::OK
-                    );
-                    assert_eq!(out_plain, b"serial print");
-                    // Missing document restores saved termios and returns FAILED.
-                    let mut inv_nf = inv_reg.clone();
-                    inv_nf.file = Some(dir.join("missing").to_string_lossy().into_owned());
-                    assert_eq!(
-                        transfer_on_device(&inv_nf, &mut out_dev, &s, Some(saved), fd),
-                        bc::code::FAILED
-                    );
-                    assert_eq!(
-                        transfer_on_device(&inv_nf, &mut out_plain, &s, None, fd),
-                        bc::code::FAILED
-                    );
-                }
-            }
-        }
+        // Exercise `/dev/ptmx` error handling (`tcgetattr` fails on macOS or missing doc on Linux).
+        let ptmx_guard = PTMX_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut inv_ptmx_nf = inv_reg.clone();
         inv_ptmx_nf.device_uri = "serial:///dev/ptmx?baud=9600+flow=dtrdsr".into();
         inv_ptmx_nf.file = Some(dir.join("missing").to_string_lossy().into_owned());
@@ -629,6 +578,7 @@ mod tests {
             print_job_with_prefixes(&inv_ptmx_nf, &["/dev/ptmx"]),
             bc::code::FAILED
         );
+        drop(ptmx_guard);
 
         // BUG-43: discovery scans `ttyAMA` alongside `ttyS`, `ttyUSB`, `ttyACM`.
         std::fs::write(dir.join("ttyAMA0"), b"").unwrap();
@@ -693,5 +643,221 @@ mod tests {
             bc::code::RETRY
         );
         assert_eq!(out, [] as [u8; 0]);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn pty_slave_end_to_end_termios_and_transfer() {
+        struct EintrOnceReader {
+            step: u8,
+            data: &'static [u8],
+        }
+        impl Read for EintrOnceReader {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                match self.step {
+                    0 => {
+                        self.step = 1;
+                        Err(io::Error::new(io::ErrorKind::Interrupted, "eintr"))
+                    }
+                    1 => {
+                        self.step = 2;
+                        let n = buf.len().min(self.data.len());
+                        buf[..n].copy_from_slice(&self.data[..n]);
+                        Ok(n)
+                    }
+                    _ => Ok(0),
+                }
+            }
+        }
+
+        // Extra URI/setting/DSR/EINTR edge cases.
+        assert!(parse_uri("no-colon-uri").is_none());
+        let (_, p_extra) =
+            parse_uri("serial:///dev/ttyACM0?parity=space+bits=5+stop=1+flow=xon").unwrap();
+        assert_eq!(validate_settings(&p_extra).unwrap().flow, FlowControl::Soft);
+        let (_, p_mark) = parse_uri("serial:///dev/ttyUSB0?parity=mark+bits=6+flow=hard").unwrap();
+        assert_eq!(validate_settings(&p_mark).unwrap().flow, FlowControl::Hard);
+        assert!(!wait_for_dsr(
+            || Some(false),
+            Duration::ZERO,
+            Duration::ZERO
+        ));
+        let mut eintr_r = EintrOnceReader {
+            step: 0,
+            data: b"eintr-ok",
+        };
+        let mut eintr_out = Vec::new();
+        assert_eq!(
+            stream_serial_with_dsr(
+                &mut eintr_r,
+                &mut eintr_out,
+                FlowControl::None,
+                || true,
+                || {}
+            ),
+            bc::code::OK
+        );
+        assert_eq!(eintr_out, b"eintr-ok");
+
+        let tmp = sys::TempDir::new("pw-ser-pty-").unwrap();
+        let dir = tmp.path();
+        let doc = dir.join("job.txt");
+        std::fs::write(&doc, b"serial print").unwrap();
+
+        // Discovery also includes ttyUSB* and ttyACM*.
+        std::fs::write(dir.join("ttyUSB0"), b"").unwrap();
+        std::fs::write(dir.join("ttyACM0"), b"").unwrap();
+        let mut disc_out = Vec::new();
+        assert_eq!(discover_to_with(&mut disc_out, dir, |_| true), bc::code::OK);
+        let disc_str = String::from_utf8(disc_out).unwrap();
+        assert!(disc_str.contains("ttyUSB0"));
+        assert!(disc_str.contains("ttyACM0"));
+
+        let ptmx_guard = PTMX_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (mut master, slave, slave_path) = sys::open_pty_pair().expect("open_pty_pair");
+        drop(ptmx_guard);
+        let fd = slave.as_raw_fd();
+        let saved = sys::Termios::get(fd).expect("tcgetattr on PTY slave");
+
+        let s = SerialSettings {
+            baud: Some(9600),
+            parity: Some("even".into()),
+            bits: Some("8".into()),
+            stop: Some("2".into()),
+            flow: FlowControl::DtrDsr,
+        };
+        assert_eq!(s.clone(), s);
+        assert!(format!("{s:?}").contains("DtrDsr"));
+        let mut tio = saved.clone();
+        configure_termios(&mut tio, &s).unwrap();
+        apply_params(fd, &s).expect("apply_params on PTY slave");
+
+        // Unsupported baud returns error from configure_termios & apply_params; invalid fd fails.
+        let s_bad = SerialSettings {
+            baud: Some(999_999),
+            parity: None,
+            bits: None,
+            stop: None,
+            flow: FlowControl::None,
+        };
+        assert!(configure_termios(&mut tio, &s_bad).is_err());
+        assert!(apply_params(fd, &s_bad).is_err());
+        assert!(apply_params(-1, &s).is_err());
+
+        // No baud/parity/bits with stop=1 succeeds.
+        let s_nobaud = SerialSettings {
+            baud: None,
+            parity: None,
+            bits: None,
+            stop: Some("1".into()),
+            flow: FlowControl::None,
+        };
+        configure_termios(&mut tio, &s_nobaud).unwrap();
+
+        let inv_reg = bc::Invocation {
+            job_id: 1,
+            user: "u".into(),
+            title: "t".into(),
+            copies: 1,
+            options: String::new(),
+            file: Some(doc.to_string_lossy().into_owned()),
+            device_uri: format!("serial://{}?baud=9600+flow=dtrdsr", slave_path.display()),
+        };
+
+        // Transfer + drain + restore (single copy, multi-copy, saved=None, missing doc, write error).
+        let mut out_dev = Vec::new();
+        assert_eq!(
+            transfer_on_device(&inv_reg, &mut out_dev, &s, Some(saved.clone()), fd),
+            bc::code::OK
+        );
+        assert_eq!(out_dev, b"serial print");
+
+        let mut inv_multi = inv_reg.clone();
+        inv_multi.copies = 3;
+        let mut out_multi = Vec::new();
+        assert_eq!(
+            transfer_on_device(&inv_multi, &mut out_multi, &s, Some(saved.clone()), fd),
+            bc::code::OK
+        );
+        assert_eq!(out_multi, b"serial printserial printserial print");
+
+        let mut out_plain = Vec::new();
+        assert_eq!(
+            transfer_on_device(&inv_reg, &mut out_plain, &s, None, fd),
+            bc::code::OK
+        );
+        assert_eq!(out_plain, b"serial print");
+
+        assert_eq!(
+            transfer_on_device(&inv_reg, &mut FailIo, &s, Some(saved.clone()), fd),
+            bc::code::RETRY
+        );
+
+        let mut inv_nf = inv_reg.clone();
+        inv_nf.file = Some(dir.join("missing").to_string_lossy().into_owned());
+        assert_eq!(
+            transfer_on_device(&inv_nf, &mut out_dev, &s, Some(saved.clone()), fd),
+            bc::code::FAILED
+        );
+        assert_eq!(
+            transfer_on_device(&inv_nf, &mut out_plain, &s, None, fd),
+            bc::code::FAILED
+        );
+
+        // Non-seekable FIFO with `copies > 1` hits rewind failure in `transfer_on_device`.
+        let fifo = dir.join("doc.fifo");
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success());
+        let fifo_w = fifo.clone();
+        let writer = std::thread::spawn(move || {
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&fifo_w)
+                .unwrap();
+            let _ = f.write_all(b"fifo-serial");
+        });
+        let mut inv_fifo = inv_reg.clone();
+        inv_fifo.copies = 2;
+        inv_fifo.file = Some(fifo.to_string_lossy().into_owned());
+        let mut sink = Vec::new();
+        assert_eq!(
+            transfer_on_device(&inv_fifo, &mut sink, &s, Some(saved.clone()), fd),
+            bc::code::FAILED
+        );
+        writer.join().unwrap();
+
+        // 5-arg stdin streaming mode (`inv.file == None`) via `transfer_on_device_with_stdin`.
+        let mut inv_stdin = inv_reg.clone();
+        inv_stdin.file = None;
+        let mut out_stdin = Vec::new();
+        assert_eq!(
+            transfer_on_device_with_stdin(
+                &inv_stdin,
+                &mut out_stdin,
+                &s,
+                Some(saved.clone()),
+                fd,
+                &mut Cursor::new(b"stdin-serial".to_vec()),
+            ),
+            bc::code::OK
+        );
+        assert_eq!(out_stdin, b"stdin-serial");
+
+        // End-to-end `print_job_with_prefixes` through the real PTY slave device!
+        let reader = std::thread::spawn(move || {
+            let mut buf = [0u8; 12];
+            master.read_exact(&mut buf).unwrap();
+            buf
+        });
+        assert_eq!(
+            print_job_with_prefixes(&inv_reg, &["/dev/pts/", "/dev/ttys"]),
+            bc::code::OK
+        );
+        assert_eq!(&reader.join().unwrap(), b"serial print");
     }
 }

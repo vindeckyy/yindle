@@ -341,7 +341,11 @@ pub fn crypt_r_hash(password: &str, setting: &str) -> Option<String> {
     crypt_r_cstr(crypt_fn, c_pass.as_c_str(), c_salt.as_c_str()).map(|z| z.to_owned())
 }
 
-fn crypt_r_cstr(crypt_fn: CryptRFn, c_pass: &CStr, c_salt: &CStr) -> Option<ZeroizingString> {
+pub(crate) fn crypt_r_cstr(
+    crypt_fn: CryptRFn,
+    c_pass: &CStr,
+    c_salt: &CStr,
+) -> Option<ZeroizingString> {
     // Heap-allocate zeroed, 8-byte aligned storage for `struct crypt_data`
     // (`initialized == 0` in all implementations).
     let mut data: Vec<u64> = vec![0u64; CRYPT_DATA_WORDS];
@@ -1185,7 +1189,7 @@ fn invoke_gensalt_rn(
 }
 
 #[cfg(target_os = "linux")]
-fn select_dummy_crypt_setting(crypt_fn: CryptRFn) -> DummyCryptSetting {
+pub(crate) fn select_dummy_crypt_setting(crypt_fn: CryptRFn) -> DummyCryptSetting {
     let mut candidates: Vec<CString> = Vec::new();
     if let Some(gensalt_fn) = resolve_crypt_gensalt_rn() {
         if let Ok(login_defs) = std::fs::read_to_string("/etc/login.defs") {
@@ -1276,7 +1280,7 @@ pub(crate) fn verify_shadow_entry(
 }
 
 #[cfg(target_os = "linux")]
-fn verify_shadow_entry_inner(
+pub(crate) fn verify_shadow_entry_inner(
     crypt_fn: CryptRFn,
     dummy_salt: &CStr,
     entry: Option<ShadowEntry>,

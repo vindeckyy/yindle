@@ -49,6 +49,10 @@ pub(crate) fn adopt_listen_fds(base_fd: RawFd, count: i32) -> Vec<OwnedFd> {
 /// Call once during single-threaded startup before spawning worker threads.
 #[must_use]
 pub fn sd_listen_fds() -> Vec<OwnedFd> {
+    sd_listen_fds_from(3)
+}
+
+pub(crate) fn sd_listen_fds_from(base_fd: RawFd) -> Vec<OwnedFd> {
     let pid_ok = std::env::var("LISTEN_PID")
         .ok()
         .and_then(|p| p.parse::<u32>().ok())
@@ -77,7 +81,7 @@ pub fn sd_listen_fds() -> Vec<OwnedFd> {
     if !pid_ok || n <= 0 {
         return Vec::new();
     }
-    adopt_listen_fds(3, n)
+    adopt_listen_fds(base_fd, n)
 }
 
 /// Notify systemd of daemon readiness/reloading/watchdog state via

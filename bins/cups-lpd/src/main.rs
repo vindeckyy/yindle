@@ -1926,4 +1926,223 @@ mod tests {
             Some(b"abc".as_slice())
         );
     }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn additional_http_abort_extract_and_remove_edge_cases() {
+        struct EintrOnceThenBody {
+            step: u8,
+            body: &'static [u8],
+            pos: usize,
+        }
+        impl Read for EintrOnceThenBody {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if self.step == 0 {
+                    self.step = 1;
+                    return Err(io::Error::new(io::ErrorKind::Interrupted, "eintr"));
+                }
+                if self.pos >= self.body.len() {
+                    return Ok(0);
+                }
+                let n = buf.len().min(self.body.len() - self.pos);
+                buf[..n].copy_from_slice(&self.body[self.pos..self.pos + n]);
+                self.pos += n;
+                Ok(n)
+            }
+        }
+        struct EintrBodyThenErr {
+            hdr: &'static [u8],
+            pos: usize,
+            phase: u8,
+        }
+        impl Read for EintrBodyThenErr {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if self.pos < self.hdr.len() {
+                    let n = buf.len().min(self.hdr.len() - self.pos);
+                    buf[..n].copy_from_slice(&self.hdr[self.pos..self.pos + n]);
+                    self.pos += n;
+                    return Ok(n);
+                }
+                match self.phase {
+                    0 => {
+                        self.phase = 1;
+                        Err(io::Error::new(io::ErrorKind::Interrupted, "body eintr"))
+                    }
+                    _ => Err(io::Error::other("body read boom")),
+                }
+            }
+        }
+        struct ErrReader;
+        impl Read for ErrReader {
+            fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::other("io err"))
+            }
+        }
+
+        // 1. `read_http_line`: EOF without trailing LF + `EINTR` + hard I/O error.
+        let mut budget = 128;
+        let mut no_nl = BufReader::new(Cursor::new(b"HTTP/1.1 200 OK".to_vec()));
+        assert_eq!(
+            read_http_line(&mut no_nl, &mut budget).as_deref(),
+            Some("HTTP/1.1 200 OK")
+        );
+
+        // 1xx interim response with headers + connection-close body after EINTR.
+        let mut interim_with_hdr = EintrOnceThenBody {
+            step: 0,
+            body: b"HTTP/1.1 100 Continue\r\nX-Interim: 1\r\n\r\nHTTP/1.1 200 OK\r\nX-Other: v\r\n\r\nhi",
+            pos: 0,
+        };
+        assert_eq!(
+            read_http_response_body(&mut interim_with_hdr).as_deref(),
+            Some(b"hi".as_slice())
+        );
+        // Body read hitting EINTR then hard I/O error returns None.
+        let mut err_body = EintrBodyThenErr {
+            hdr: b"HTTP/1.1 200 OK\r\n\r\n",
+            pos: 0,
+            phase: 0,
+        };
+        assert!(read_http_response_body(&mut err_body).is_none());
+
+        // 2. `consume_abort_eol` over-length & I/O error, plus `receive_job` abort failure.
+        let overlong_abort = vec![b'x'; MAX_LINE_LEN + 2];
+        assert!(consume_abort_eol(&mut Cursor::new(overlong_abort.clone())).is_err());
+        assert!(consume_abort_eol(&mut ErrReader).is_err());
+
+        let dead_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead_port = dead_listener.local_addr().unwrap().port();
+        drop(dead_listener);
+        let cfg_dead = test_cfg_allow_remove(dead_port, 1024);
+
+        let mut bad_abort_wire = b"lp\n\x01".to_vec();
+        bad_abort_wire.extend_from_slice(&overlong_abort);
+        let mut out = Vec::new();
+        receive_job(&cfg_dead, &mut Cursor::new(bad_abort_wire), &mut out);
+        assert_eq!(out, vec![0, 1]);
+
+        // 3. `receive_job`: data-before-control fails when IPP daemon unreachable (`all_ok = false`),
+        //    `total_spool_bytes.checked_add` overflow, and `TempSpool::create` failure on missing dir.
+        let mut d_then_c = b"lp\n\x033 dfA001h\nabc\x00\x028 cfA001h\nPalice\n\n\x00".to_vec();
+        out.clear();
+        receive_job(&cfg_dead, &mut Cursor::new(d_then_c.clone()), &mut out);
+        assert_eq!(*out.last().unwrap(), 1);
+        d_then_c.clear();
+
+        let mut overflow_wire = b"lp\n\x031 dfA001h\na\x00".to_vec();
+        overflow_wire.extend_from_slice(format!("\x03{} dfA002h\n", u64::MAX).as_bytes());
+        out.clear();
+        receive_job(&cfg_dead, &mut Cursor::new(overflow_wire), &mut out);
+        assert_eq!(*out.last().unwrap(), 1);
+
+        let mut cfg_bad_spool = test_cfg(dead_port, 1024);
+        cfg_bad_spool.spool_dir = PathBuf::from("/nonexistent/yindle-lpd-spool-dir-xyz");
+        out.clear();
+        receive_job(
+            &cfg_bad_spool,
+            &mut Cursor::new(b"lp\n\x031 dfA001h\na\x00".to_vec()),
+            &mut out,
+        );
+        assert_eq!(out, vec![0, 1]);
+
+        // 4. `extract_jobs`: non-JOB group skipped, mismatched types, unknown attr, and id==0 skipped.
+        let mut resp = IppMessage::new(ops::status::OK);
+        resp.groups.push(Group::new(tags::OPERATION));
+        let mut jg = Group::new(tags::JOB);
+        jg.attributes.push(Attribute::new(
+            "job-id",
+            tags::NAME,
+            vec![Value::Name(Text::from("not-an-int"))],
+        ));
+        jg.attributes.push(Attribute::new(
+            "job-name",
+            tags::INTEGER,
+            vec![Value::Integer(7)],
+        ));
+        jg.attributes.push(Attribute::new(
+            "job-uri",
+            tags::URI,
+            vec![Value::Uri(Text::from("ipp://localhost/jobs/1"))],
+        ));
+        jg.attributes
+            .push(Attribute::new("", tags::ZERO, Vec::new()));
+        jg.attributes.push(Attribute::new(
+            "job-name",
+            tags::NAME,
+            vec![Value::Name(Text::from("no-id-job"))],
+        ));
+        resp.groups.push(jg);
+        assert_eq!(extract_jobs(&resp), [] as [JobSummary; 0]);
+
+        // 5. `fetch_queue_jobs`: IPP error response (`>= 0x0100`) returns None.
+        let err_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let err_port = err_listener.local_addr().unwrap().port();
+        let err_srv = thread::spawn(move || {
+            let (mut s, _) = err_listener.accept().unwrap();
+            let _ = read_http_req(&mut s);
+            let enc = ipp_codec::encode(&IppMessage::new(ops::status::ERROR_NOT_FOUND)).unwrap();
+            let hdr = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", enc.len());
+            s.write_all(hdr.as_bytes()).unwrap();
+            s.write_all(&enc).unwrap();
+        });
+        assert!(fetch_queue_jobs(&test_cfg(err_port, 1024), "lp").is_none());
+        err_srv.join().unwrap();
+
+        // 6. `remove_jobs`: empty line, invalid queue, daemon unavailable, and empty targets
+        //    cancelling only the first job matching `agent`.
+        for wire in [b"\n".as_slice(), b"../bad alice\n", b"lp alice\n"] {
+            out.clear();
+            remove_jobs(&cfg_dead, &mut Cursor::new(wire.to_vec()), &mut out);
+            assert_eq!(out, vec![1]);
+        }
+
+        let rm_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let rm_port = rm_listener.local_addr().unwrap().port();
+        let rm_srv = thread::spawn(move || {
+            // Request 1: Get-Jobs returns 2 jobs owned by alice.
+            let (mut s1, _) = rm_listener.accept().unwrap();
+            let _ = read_http_req(&mut s1);
+            let mut gj = IppMessage::new(ops::status::OK);
+            for jid in [10, 11] {
+                let mut g = Group::new(tags::JOB);
+                g.attributes.push(Attribute::new(
+                    "job-id",
+                    tags::INTEGER,
+                    vec![Value::Integer(jid)],
+                ));
+                g.attributes.push(Attribute::new(
+                    "job-originating-user-name",
+                    tags::NAME,
+                    vec![Value::Name(Text::from("alice"))],
+                ));
+                gj.groups.push(g);
+            }
+            let enc1 = ipp_codec::encode(&gj).unwrap();
+            let hdr1 = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", enc1.len());
+            s1.write_all(hdr1.as_bytes()).unwrap();
+            s1.write_all(&enc1).unwrap();
+
+            // Request 2: Cancel-Job for only job 10 (`targets.is_empty()` breaks after first).
+            let (mut s2, _) = rm_listener.accept().unwrap();
+            let (_, body2) = read_http_req(&mut s2);
+            let (req2, _) = ipp_codec::decode(&body2).unwrap();
+            assert_eq!(req2.code, ops::op::CANCEL_JOB);
+            assert_eq!(
+                req2.find(tags::OPERATION, "job-id").unwrap().values[0],
+                Value::Integer(10)
+            );
+            let enc2 = ipp_codec::encode(&IppMessage::new(ops::status::OK)).unwrap();
+            let hdr2 = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", enc2.len());
+            s2.write_all(hdr2.as_bytes()).unwrap();
+            s2.write_all(&enc2).unwrap();
+        });
+        out.clear();
+        remove_jobs(
+            &test_cfg_allow_remove(rm_port, 1024),
+            &mut Cursor::new(b"lp alice\n".to_vec()),
+            &mut out,
+        );
+        assert_eq!(out, vec![0]);
+        rm_srv.join().unwrap();
+    }
 }

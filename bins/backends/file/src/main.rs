@@ -990,4 +990,66 @@ mod tests {
         }
         assert!(pattern_matches("^/tmp/\\(ok\\)\\{1\\}$", "/tmp/(ok){1}"));
     }
+
+    #[test]
+    fn parse_conf_line_escapes_trailing_and_open_target_errors() {
+        // Double-quoted escapes (`\"`, `\\`, `\#`) and pass-through unknown escape (`\x`).
+        assert_eq!(
+            parse_conf_line(r#"FileDevice "^/tmp/a\\b\"\#c\x$" # comment"#),
+            Ok(Some((
+                "FileDevice".into(),
+                Some(r##"^/tmp/a\b"#c\x$"##.into()),
+            )))
+        );
+        // Trailing non-comment text after closing quote fails closed (`Err(())`).
+        assert_eq!(parse_conf_line(r#"FileDevice "Yes" bogus"#), Err(()));
+        // Unquoted inline `#` comment and `\\` / `\#` / `\d` handling.
+        assert_eq!(
+            parse_conf_line(r"FileDevice /tmp/a\\b\#c\d # inline comment"),
+            Ok(Some(("FileDevice".into(), Some(r"/tmp/a\b#c\d".into()))))
+        );
+        assert_eq!(parse_conf_line("   "), Ok(None));
+
+        let tmp = sys::TempDir::new("pw-file-edge-").unwrap();
+        let dir = std::fs::canonicalize(tmp.path()).unwrap();
+        let subdir = dir.join("subdir");
+        std::fs::create_dir_all(&subdir).unwrap();
+        let src = dir.join("src.txt");
+        std::fs::write(&src, b"payload").unwrap();
+
+        // Target path is an existing directory (`EISDIR`) -> propagates non-ELOOP/ENXIO error.
+        let pol = FileDevicePolicy::Allow(Vec::new());
+        assert!(open_target(subdir.to_str().unwrap(), &pol).is_err());
+
+        // Non-seekable document with `copies > 1` hits rewind failure cleanly.
+        let fifo = dir.join("doc.fifo");
+        let dst = dir.join("out.txt");
+        if std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .is_ok_and(|s| s.success())
+        {
+            let fifo_w = fifo.clone();
+            let writer = std::thread::spawn(move || {
+                use std::io::Write;
+                if let Ok(mut f) = std::fs::OpenOptions::new().write(true).open(&fifo_w) {
+                    let _ = f.write_all(b"fifo-doc");
+                }
+            });
+            let inv = bc::Invocation {
+                job_id: 2,
+                user: "u".into(),
+                title: "t".into(),
+                copies: 2,
+                options: String::new(),
+                file: Some(fifo.to_string_lossy().into_owned()),
+                device_uri: format!("file://{}", dst.display()),
+            };
+            assert_eq!(
+                print_with_policy(&inv, Some("yes"), None, None),
+                bc::code::FAILED
+            );
+            writer.join().unwrap();
+        }
+    }
 }

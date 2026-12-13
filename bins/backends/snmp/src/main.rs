@@ -1450,4 +1450,98 @@ mod tests {
             assert_eq!(found6[0].1, "IPv6 Laser Printer");
         }
     }
+
+    #[test]
+    fn resolve_target_timeouts_malformed_duplicates_and_no_open_port() {
+        // `resolve_target_addrs`: hostname lookup, colon-containing non-IP, and invalid host.
+        assert_ne!(
+            resolve_target_addrs("localhost", 161),
+            [] as [SocketAddr; 0]
+        );
+        assert_eq!(
+            resolve_target_addrs("not:an:ip:literal", 161),
+            [] as [SocketAddr; 0]
+        );
+        assert_eq!(
+            resolve_target_addrs("[::1]", 161),
+            vec!["[::1]:161".parse().unwrap()]
+        );
+
+        // Empty address list returns empty candidates immediately (`sockets.is_empty()`).
+        let empty_cfg = SnmpConfig {
+            addresses: Vec::new(),
+            communities: vec!["public".into()],
+            debug_level: 0,
+            max_run_time: Duration::from_millis(100),
+        };
+        assert_eq!(
+            collect_snmp_candidates(&empty_cfg, 161, Instant::now() + Duration::from_millis(50)),
+            [] as [(SocketAddr, String, SnmpResponse); 0]
+        );
+
+        // `query_single_oid`: zero timeout and read timeout against silent socket both return None.
+        let silent = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let silent_addr = silent.local_addr().unwrap();
+        assert!(
+            query_single_oid(silent_addr, b"public", 42, OID_SYS_DESCR, Duration::ZERO).is_none()
+        );
+        assert!(query_single_oid(
+            silent_addr,
+            b"public",
+            43,
+            OID_SYS_DESCR,
+            Duration::from_millis(25),
+        )
+        .is_none());
+
+        // Discovery edge cases: malformed UDP reply, duplicate valid reply from same IP,
+        // closed TCP probe port (`probe_printer_uri` -> None), and dual v4+v6 with debug_level=1.
+        let udp_srv = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let snmp_port = udp_srv.local_addr().unwrap().port();
+        let _ = udp_srv.set_read_timeout(Some(Duration::from_secs(2)));
+        let closed_tcp = TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_port = closed_tcp.local_addr().unwrap().port();
+        drop(closed_tcp);
+
+        let srv_t = thread::spawn(move || {
+            let mut buf = [0u8; 1024];
+            if let Ok((n, from)) = udp_srv.recv_from(&mut buf) {
+                // Send malformed BER garbage first (skipped by `parse_snmp_response`).
+                let _ = udp_srv.send_to(b"\xff\x00\x01", from);
+                if let Some((BerValue::Sequence(top), _)) = decode_ber(&buf[..n], 0) {
+                    if let BerValue::Context(0xa0, pdu) = &top[2] {
+                        if let BerValue::Integer(rid) = pdu[0] {
+                            let ok = build_get_response(
+                                b"public",
+                                i32::try_from(rid).unwrap(),
+                                0,
+                                &[(OID_SYS_DESCR, b"Duplicate Responder")],
+                            );
+                            // Send twice so the second triggers `seen.contains(&ip)`.
+                            let _ = udp_srv.send_to(&ok, from);
+                            let _ = udp_srv.send_to(&ok, from);
+                        }
+                    }
+                }
+            }
+        });
+
+        let cfg = SnmpConfig {
+            addresses: vec!["127.0.0.1".into(), "::1".into()],
+            communities: vec!["public".into()],
+            debug_level: 1,
+            max_run_time: Duration::from_millis(160),
+        };
+        let found = discover_with(
+            &cfg,
+            snmp_port,
+            &[(closed_port, "socket")],
+            Duration::from_millis(50),
+            SsrfPolicy {
+                allow_loopback: true,
+            },
+        );
+        srv_t.join().unwrap();
+        assert_eq!(found, [] as [(String, String, String, String); 0]);
+    }
 }

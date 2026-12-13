@@ -185,7 +185,7 @@ pub fn open_append_nofollow(path: &Path, mode: u32) -> io::Result<File> {
 
 /// Read an open regular `File` into memory, failing closed with
 /// `io::ErrorKind::InvalidData` if its size exceeds `max_bytes`.
-fn read_file_bounded_inner(file: File, max_bytes: u64) -> io::Result<Vec<u8>> {
+pub(crate) fn read_file_bounded_inner(file: File, max_bytes: u64) -> io::Result<Vec<u8>> {
     let meta = file.metadata()?;
     if !meta.is_file() {
         return Err(io::Error::new(
@@ -393,7 +393,7 @@ fn atomic_write_pinned(
     Ok(())
 }
 
-fn atomic_write_unpinned(
+pub(crate) fn atomic_write_unpinned(
     parent: &Path,
     path: &Path,
     file_name: &str,

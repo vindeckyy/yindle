@@ -1,8 +1,13 @@
 //! Terminal line settings and modem control for serial ports
 //! (`tcgetattr`/`tcsetattr` + DTR/DSR modem control ioctls).
 
+use std::ffi::{CStr, OsStr};
+use std::fs::File;
 use std::io;
-use std::os::fd::RawFd;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::ffi::OsStrExt;
+use std::path::PathBuf;
+use std::sync::Mutex;
 
 /// Terminal line settings for serial ports (`tcgetattr`/`tcsetattr`) —
 /// owned copy of `libc::termios` with named setters so callers stay
@@ -26,7 +31,7 @@ fn tcdrain_retry(fd: RawFd) -> io::Result<()> {
     }
 }
 
-fn tcsetattr_retry(fd: RawFd, raw: &libc::termios) -> io::Result<()> {
+pub(crate) fn tcsetattr_retry(fd: RawFd, raw: &libc::termios) -> io::Result<()> {
     loop {
         // SAFETY: `raw` is a valid `libc::termios`; `fd` may be any fd.
         if unsafe { libc::tcsetattr(fd, libc::TCSADRAIN, raw) } == 0 {
@@ -266,6 +271,11 @@ impl Termios {
     }
 
     #[cfg(test)]
+    pub(crate) const fn raw_ref(&self) -> &libc::termios {
+        &self.raw
+    }
+
+    #[cfg(test)]
     pub(crate) const fn zeroed_for_test() -> Self {
         Self {
             // SAFETY: `libc::termios` is a plain POD struct.
@@ -305,4 +315,46 @@ impl Termios {
         self.raw.c_oflag |= oflag;
         self.raw.c_lflag |= lflag;
     }
+}
+
+static PTSNAME_LOCK: Mutex<()> = Mutex::new(());
+
+/// Open a POSIX pseudo-terminal `(master, slave, slave_path)` pair with
+/// `O_NOCTTY | O_CLOEXEC`.
+///
+/// Uses `posix_openpt`, `grantpt`, `unlockpt`, `ptsname` (serialized by an
+/// internal mutex), and [`crate::fs::open_char_device_noctty`] so callers stay
+/// `unsafe`-free across Linux and macOS/BSD.
+pub fn open_pty_pair() -> io::Result<(File, File, PathBuf)> {
+    let (master, slave_path) = {
+        let _guard = PTSNAME_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // SAFETY: `posix_openpt` opens a new PTY master fd with plain integer flags.
+        let master_raw = unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY) };
+        if master_raw < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `master_raw` is a newly opened valid PTY master fd.
+        let master = unsafe { OwnedFd::from_raw_fd(master_raw) };
+        let fd = master.as_raw_fd();
+        if !crate::systemd::set_cloexec(fd) {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `fd` is a valid PTY master fd for `grantpt`/`unlockpt`.
+        if unsafe { libc::grantpt(fd) != 0 || libc::unlockpt(fd) != 0 } {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `fd` is an unlocked PTY master fd and `PTSNAME_LOCK`
+        // serializes access to `ptsname`'s static buffer and devfs cloning.
+        let ptr = unsafe { libc::ptsname(fd) };
+        if ptr.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `ptsname` returned a valid NUL-terminated slave device path.
+        let bytes = unsafe { CStr::from_ptr(ptr) }.to_bytes();
+        (master, PathBuf::from(OsStr::from_bytes(bytes)))
+    };
+    let slave = crate::fs::open_char_device_noctty(&slave_path, true)?;
+    Ok((File::from(master), slave, slave_path))
 }
