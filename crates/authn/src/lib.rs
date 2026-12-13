@@ -22,41 +22,19 @@ use base64::Engine;
 use std::fmt;
 use std::sync::Arc;
 
-/// Zeroize a byte slice in place with compiler barriers to resist dead-store elimination.
-fn zeroize_bytes(buf: &mut [u8]) {
-    buf.fill(0);
-    std::hint::black_box(&mut *buf);
-    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
-}
-
-/// Zeroize the full allocation (including spare capacity) of a `Vec<u8>`.
-fn zeroize_vec(buf: &mut Vec<u8>) {
-    let cap = buf.capacity();
-    if cap > 0 {
-        buf.resize(cap, 0);
-        zeroize_bytes(buf.as_mut_slice());
-    }
-    buf.clear();
-}
-
-/// Zeroize the backing buffer of a `String` without reallocating.
-fn zeroize_string(s: &mut String) {
-    let mut bytes = std::mem::take(s).into_bytes();
-    zeroize_vec(&mut bytes);
-}
-
 struct ZeroizeGuard(Vec<u8>);
 
 impl Drop for ZeroizeGuard {
     fn drop(&mut self) {
-        zeroize_vec(&mut self.0);
+        sys::zeroize_vec(&mut self.0);
     }
 }
 
 /// Decoded HTTP `Authorization` credentials.
 ///
-/// Scrubs `secret` in memory when dropped and intentionally omits `PartialEq`/`Eq`
-/// so secret values cannot accidentally be compared non-constant-time (CS-06).
+/// Scrubs `secret` in memory via volatile writes (`sys::zeroize_string`) when
+/// dropped and intentionally omits `PartialEq`/`Eq` so secret values cannot
+/// accidentally be compared non-constant-time (CS-06, CRYPTO-44).
 #[derive(Clone)]
 pub struct Credentials {
     /// Auth scheme: `Basic`, `Bearer`, `Negotiate`, …
@@ -70,7 +48,7 @@ pub struct Credentials {
 
 impl Drop for Credentials {
     fn drop(&mut self) {
-        zeroize_string(&mut self.secret);
+        sys::zeroize_string(&mut self.secret);
     }
 }
 
@@ -120,6 +98,30 @@ pub struct VerifiedIdentity {
     pub user: String,
     /// Group memberships associated with the token/user.
     pub groups: Vec<String>,
+}
+
+/// Validate a `user` claim from a [`VerifiedIdentity`]: must pass
+/// [`sys::is_valid_username`] (`[A-Za-z0-9._-]`, non-empty, <= 256 bytes, no
+/// leading `+`/`-`, no `@`/whitespace/controls) and must not collide with
+/// reserved CUPS authorization tokens (`valid-user`, `all`) (CRYPTO-31).
+fn is_valid_verified_user(user: &str) -> bool {
+    sys::is_valid_username(user)
+        && !user.eq_ignore_ascii_case("valid-user")
+        && !user.eq_ignore_ascii_case("all")
+}
+
+/// Validate a single group entry from a [`VerifiedIdentity`] (CRYPTO-31).
+fn is_valid_verified_group(group: &str) -> bool {
+    sys::is_valid_username(group)
+}
+
+impl VerifiedIdentity {
+    /// Returns `true` iff both `self.user` and every entry in `self.groups`
+    /// satisfy Yindle's strict identity validation rules (CRYPTO-31).
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        is_valid_verified_user(&self.user) && self.groups.iter().all(|g| is_valid_verified_group(g))
+    }
 }
 
 /// Enterprise extensibility hook for validating `Authorization: Bearer <token>`
@@ -245,6 +247,18 @@ impl Authenticator {
         creds: &Credentials,
         policy: AuthSchemePolicy,
     ) -> Option<(String, Vec<String>)> {
+        self.authenticate_for_with_rhost(creds, policy, None)
+    }
+
+    /// Like [`Self::authenticate_for`], additionally forwarding an optional client
+    /// remote host (`PAM_RHOST`) to PAM modules such as `pam_access`/`pam_faillock`.
+    #[must_use]
+    pub fn authenticate_for_with_rhost(
+        &self,
+        creds: &Credentials,
+        policy: AuthSchemePolicy,
+        rhost: Option<&str>,
+    ) -> Option<(String, Vec<String>)> {
         let scheme_allowed = match policy {
             AuthSchemePolicy::BasicOnly => creds.scheme.eq_ignore_ascii_case("basic"),
             AuthSchemePolicy::BearerOnly => creds.scheme.eq_ignore_ascii_case("bearer"),
@@ -263,7 +277,7 @@ impl Authenticator {
                 &creds.user,
                 &creds.secret,
                 &self.backend,
-                sys::pam_authenticate,
+                |svc, u, p| sys::pam_authenticate_with_rhost(svc, u, p, rhost),
                 sys::check_password_with_identity,
                 sys::resolve_user_by_name,
                 |svc, u| self.invoke_shadow_fallback_logger(svc, u),
@@ -318,11 +332,23 @@ pub fn authenticate_basic(
     password: &str,
     backend: &AuthBackend,
 ) -> Option<(String, Vec<String>)> {
+    authenticate_basic_with_rhost(user, password, backend, None)
+}
+
+/// Like [`authenticate_basic`], additionally forwarding an optional `PAM_RHOST`
+/// client address/hostname to PAM.
+#[must_use]
+pub fn authenticate_basic_with_rhost(
+    user: &str,
+    password: &str,
+    backend: &AuthBackend,
+    rhost: Option<&str>,
+) -> Option<(String, Vec<String>)> {
     authenticate_basic_with_ops(
         user,
         password,
         backend,
-        sys::pam_authenticate,
+        |svc, u, p| sys::pam_authenticate_with_rhost(svc, u, p, rhost),
         sys::check_password_with_identity,
         sys::resolve_user_by_name,
         log_shadow_fallback_default,
@@ -392,7 +418,7 @@ pub fn authenticate_with(
             return None;
         }
         let id = token_verifier?.verify_bearer(&creds.secret)?;
-        if id.user.is_empty() {
+        if !id.is_valid() {
             return None;
         }
         Some((id.user, id.groups))
@@ -1010,18 +1036,140 @@ mod tests {
             Some(("svc-printer".into(), vec!["lpadmin".into()]))
         );
 
-        // Zeroization helpers scrub buffers cleanly.
+        // Volatile zeroization via `yindle_sys::zeroize_*` scrubs buffers cleanly (CRYPTO-44).
         let mut raw = Vec::with_capacity(32);
         raw.extend_from_slice(b"top-secret");
-        zeroize_vec(&mut raw);
+        sys::zeroize_vec(&mut raw);
         assert_eq!(raw, [] as [u8; 0]);
 
         let mut slice = *b"alice:s3cr3t";
-        zeroize_bytes(&mut slice);
+        sys::zeroize_bytes(&mut slice);
         assert_eq!(slice, [0u8; 12]);
 
         let mut secret_str = String::from("hunter2");
-        zeroize_string(&mut secret_str);
+        sys::zeroize_string(&mut secret_str);
         assert_eq!(secret_str, "");
+
+        let guard = ZeroizeGuard(b"temp-decoded".to_vec());
+        drop(guard);
+    }
+
+    #[test]
+    fn crypto31_verified_identity_user_and_groups_strictly_validated() {
+        let valid_id = VerifiedIdentity {
+            user: "alice.smith_1-a".into(),
+            groups: vec!["lpadmin".into(), "print-ops_2.0".into()],
+        };
+        assert!(valid_id.is_valid());
+        let ok_verifier = StaticBearerVerifier {
+            expected_token: "tok".into(),
+            identity: valid_id,
+        };
+        let bearer = parse("Bearer tok").unwrap();
+        assert_eq!(
+            authenticate_with(&bearer, &AuthBackend::ShadowOnly, Some(&ok_verifier)),
+            Some((
+                "alice.smith_1-a".into(),
+                vec!["lpadmin".into(), "print-ops_2.0".into()]
+            ))
+        );
+
+        // Invalid `id.user`: empty, controls, whitespace, leading @/+/-, >256 bytes, reserved tokens.
+        let overlong = "a".repeat(sys::MAX_USERNAME_LEN + 1);
+        for bad_user in [
+            "",
+            "@SYSTEM",
+            "@OWNER",
+            "@group",
+            "+root",
+            "-root",
+            "valid-user",
+            "VALID-USER",
+            "all",
+            "ALL",
+            "alice\r\nbob",
+            "alice\nbob",
+            "alice\0bob",
+            "alice\x1fbob",
+            "alice\x7fbob",
+            "alice\u{0085}bob",
+            "alice bob",
+            "alice/bob",
+            "alice:bob",
+            overlong.as_str(),
+        ] {
+            let bad_id = VerifiedIdentity {
+                user: bad_user.into(),
+                groups: vec!["lpadmin".into()],
+            };
+            assert!(
+                !bad_id.is_valid(),
+                "expected bad VerifiedIdentity user {bad_user:?} to be rejected"
+            );
+            let verifier = StaticBearerVerifier {
+                expected_token: "tok".into(),
+                identity: bad_id,
+            };
+            assert!(
+                authenticate_with(&bearer, &AuthBackend::ShadowOnly, Some(&verifier)).is_none(),
+                "authenticate_with must reject bad user {bad_user:?}"
+            );
+        }
+
+        // Invalid `id.groups` entries (even when `id.user` is valid and other groups are valid).
+        for bad_group in [
+            "",
+            "@SYSTEM",
+            "@lpadmin",
+            "+wheel",
+            "-wheel",
+            "lp\nadmin",
+            "lp\radmin",
+            "lp\0admin",
+            "lp admin",
+            "lp/admin",
+            "lp:admin",
+            "lp\x1fadmin",
+            overlong.as_str(),
+        ] {
+            let bad_id = VerifiedIdentity {
+                user: "alice".into(),
+                groups: vec!["lpadmin".into(), bad_group.into()],
+            };
+            assert!(
+                !bad_id.is_valid(),
+                "expected bad VerifiedIdentity group {bad_group:?} to be rejected"
+            );
+            let verifier = StaticBearerVerifier {
+                expected_token: "tok".into(),
+                identity: bad_id,
+            };
+            let auth =
+                Authenticator::new(AuthBackend::ShadowOnly).with_token_verifier(Arc::new(verifier));
+            assert!(
+                auth.authenticate(&bearer).is_none(),
+                "Authenticator must reject bad group {bad_group:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rhost_helpers_fail_closed_for_unknown_user() {
+        assert!(authenticate_basic_with_rhost(
+            "definitely-not-a-user-xyz",
+            "wrong",
+            &AuthBackend::ShadowOnly,
+            Some("127.0.0.1")
+        )
+        .is_none());
+        let auth = Authenticator::new(AuthBackend::ShadowOnly);
+        let bad_basic = Credentials {
+            scheme: "Basic".into(),
+            user: "definitely-not-a-user-xyz".into(),
+            secret: "wrong".into(),
+        };
+        assert!(auth
+            .authenticate_for_with_rhost(&bad_basic, AuthSchemePolicy::BasicOnly, Some("127.0.0.1"))
+            .is_none());
     }
 }

@@ -175,18 +175,43 @@ fn canonicalize_path(path: &str) -> Option<String> {
 
 /// True if canonicalized `req_path` matches `loc_path` on a path-segment boundary.
 /// Returns the matched prefix length for longest-prefix selection.
-fn location_path_match_len(loc_path: &str, req_path: &str) -> Option<usize> {
+fn location_path_match_len_with_case(
+    loc_path: &str,
+    req_path: &str,
+    case_insensitive: bool,
+) -> Option<usize> {
     let lp = canonicalize_path(loc_path)?;
     if lp == "/" {
         return Some(1);
     }
-    if req_path == lp {
-        return Some(lp.len());
-    }
-    if req_path.starts_with(&lp) && req_path.as_bytes().get(lp.len()) == Some(&b'/') {
-        return Some(lp.len());
+    if case_insensitive {
+        if req_path.eq_ignore_ascii_case(&lp) {
+            return Some(lp.len());
+        }
+        if req_path.len() > lp.len()
+            && req_path.as_bytes()[..lp.len()].eq_ignore_ascii_case(lp.as_bytes())
+            && req_path.as_bytes().get(lp.len()) == Some(&b'/')
+        {
+            return Some(lp.len());
+        }
+    } else {
+        if req_path == lp {
+            return Some(lp.len());
+        }
+        if req_path.starts_with(&lp) && req_path.as_bytes().get(lp.len()) == Some(&b'/') {
+            return Some(lp.len());
+        }
     }
     None
+}
+
+/// True if canonicalized `req_path` matches `loc_path` on a path-segment boundary.
+/// Returns the matched prefix length for longest-prefix selection.
+///
+/// Uses ASCII case-insensitive matching on platforms with case-insensitive default
+/// filesystems (macOS, Windows) so `/Admin` cannot bypass `<Location /admin>` (CRYPTO-43).
+fn location_path_match_len(loc_path: &str, req_path: &str) -> Option<usize> {
+    location_path_match_len_with_case(loc_path, req_path, cfg!(any(target_os = "macos", windows)))
 }
 
 /// Find the most specific `<Location>` matching `(path, method_bit)` (port of `cupsdFindBest`).
@@ -291,11 +316,12 @@ fn check_access_inner(
     owner: Option<&str>,
     auth_ctx: Option<(AuthScheme, AuthType)>,
 ) -> AccessDecision {
-    // 1. Host allow/deny + Order evaluation BEFORE encryption check under
-    //    `Satisfy All` (matching the HTTP path so denied hosts receive 403
-    //    Forbidden rather than a 426 Upgrade Required policy oracle).
+    // 1. Host allow/deny + Order evaluation BEFORE encryption check when
+    //    `Satisfy All` OR when no `Require` rule is configured (since `Satisfy Any`
+    //    without `Require` cannot satisfy access via authentication — CRYPTO-04).
+    let requires_auth = loc.auth_level != AuthLevel::Anon || !loc.names.is_empty();
     let host_ok = host_allowed(loc, s.addr, s.host);
-    if !host_ok && loc.satisfy == Satisfy::All {
+    if !host_ok && (loc.satisfy == Satisfy::All || !requires_auth) {
         return AccessDecision::Forbidden;
     }
 
@@ -305,7 +331,6 @@ fn check_access_inner(
     }
 
     // 3. Authentication, scheme match, & Require user/group/valid-user/@OWNER/@SYSTEM evaluation.
-    let requires_auth = loc.auth_level != AuthLevel::Anon || !loc.names.is_empty();
     let (scheme_mismatch, challenge_auth) = if let Some((scheme, default_auth)) = auth_ctx {
         let effective = resolve_auth_type(loc.auth_type, default_auth);
         let mismatch = loc.auth_type == AuthType::Negotiate
@@ -334,7 +359,7 @@ fn check_access_inner(
             AccessDecision::Allowed
         }
         Satisfy::Any => {
-            if host_ok || auth_ok {
+            if host_ok || (requires_auth && auth_ok) {
                 return AccessDecision::Allowed;
             }
             if requires_auth && (s.user.is_none() || scheme_mismatch) {
@@ -427,7 +452,7 @@ fn satisfies_auth(loc: &Location, s: &Subject, owner: Option<&str>) -> bool {
 }
 
 /// Match `Require group ...` entries strictly against the subject's groups
-/// (plus `@SYSTEM` / `@OWNER` special tokens), NEVER against `s.user`.
+/// (plus case-insensitive `@SYSTEM` / `@OWNER` special tokens), NEVER against `s.user`.
 fn check_group_names(names: &[String], s: &Subject, owner: Option<&str>) -> bool {
     let Some(user) = s.user else {
         return false;
@@ -436,29 +461,26 @@ fn check_group_names(names: &[String], s: &Subject, owner: Option<&str>) -> bool
         return false;
     }
     for n in names {
-        match n.as_str() {
-            "@SYSTEM" => {
-                if s.groups.iter().any(|g| s.system_groups.contains(g)) {
-                    return true;
-                }
+        if n.eq_ignore_ascii_case("@SYSTEM") {
+            if s.groups.iter().any(|g| s.system_groups.contains(g)) {
+                return true;
             }
-            "@OWNER" => {
-                if owner.is_some_and(|o| o == user) {
-                    return true;
-                }
+        } else if n.eq_ignore_ascii_case("@OWNER") {
+            if owner.is_some_and(|o| o == user) {
+                return true;
             }
-            g => {
-                let target = g.strip_prefix('@').unwrap_or(g);
-                if !target.is_empty() && s.groups.iter().any(|x| x == target) {
-                    return true;
-                }
+        } else {
+            let target = n.strip_prefix('@').unwrap_or(n);
+            if !target.is_empty() && s.groups.iter().any(|x| x == target) {
+                return true;
             }
         }
     }
     false
 }
 
-/// Match `Require user ...` entries (`valid-user`, `@SYSTEM`, `@OWNER`, `@group`, or exact username).
+/// Match `Require user ...` entries (case-insensitive `valid-user`, `@SYSTEM`,
+/// `@OWNER`, `@group`, or exact username).
 fn check_user_names(names: &[String], s: &Subject, owner: Option<&str>) -> bool {
     let Some(user) = s.user else {
         return false;
@@ -467,26 +489,23 @@ fn check_user_names(names: &[String], s: &Subject, owner: Option<&str>) -> bool 
         return false;
     }
     for n in names {
-        match n.as_str() {
-            "valid-user" => return true,
-            "@SYSTEM" => {
-                if s.groups.iter().any(|g| s.system_groups.contains(g)) {
-                    return true;
-                }
+        if n.eq_ignore_ascii_case("valid-user") {
+            return true;
+        }
+        if n.eq_ignore_ascii_case("@SYSTEM") {
+            if s.groups.iter().any(|g| s.system_groups.contains(g)) {
+                return true;
             }
-            "@OWNER" => {
-                if owner.is_some_and(|o| o == user) {
-                    return true;
-                }
+        } else if n.eq_ignore_ascii_case("@OWNER") {
+            if owner.is_some_and(|o| o == user) {
+                return true;
             }
-            g if g.starts_with('@') => {
-                let target = &g[1..];
-                if !target.is_empty() && s.groups.iter().any(|x| x == target) {
-                    return true;
-                }
+        } else if let Some(target) = n.strip_prefix('@') {
+            if !target.is_empty() && s.groups.iter().any(|x| x == target) {
+                return true;
             }
-            u if u == user => return true,
-            _ => {}
+        } else if n == user {
+            return true;
         }
     }
     false
@@ -1628,5 +1647,219 @@ mod tests {
             check_op(&shipped.policies, Some("default"), 0x400f, &remote, None),
             AccessDecision::Forbidden
         );
+    }
+
+    #[test]
+    fn crypto04_satisfy_any_without_require_never_bypasses_host_acls() {
+        // 1. `<Location /hostonly>` with `Satisfy Any`, `Order allow,deny`, `Allow from 127.0.0.1`,
+        //    and NO `Require` directive: loopback allowed, remote MUST be Forbidden (not Allowed!).
+        let conf = br"
+<Location /hostonly>
+  Order allow,deny
+  Allow from 127.0.0.1
+  Satisfy Any
+</Location>
+
+<Location /denyall>
+  Order deny,allow
+  Deny from all
+  Satisfy Any
+</Location>
+
+<Location /hostonly-tls>
+  Order allow,deny
+  Allow from 127.0.0.1
+  Encryption Required
+  Satisfy Any
+</Location>
+";
+        let (cfg, diags) = parse_cupsd_conf(&conf[..], "cupsd.conf");
+        assert!(!diags.has_errors());
+
+        let local = local_anon();
+        let remote = Subject {
+            addr: "203.0.113.5".parse().unwrap(),
+            host: "attacker.example",
+            ..local
+        };
+        let remote_authed = Subject {
+            user: Some("alice"),
+            encrypted: true,
+            ..remote
+        };
+
+        assert_eq!(
+            check_location(&cfg.locations, "/hostonly", "GET", &local, None),
+            AccessDecision::Allowed
+        );
+        assert_eq!(
+            check_location(&cfg.locations, "/hostonly", "GET", &remote, None),
+            AccessDecision::Forbidden
+        );
+        // Even an authenticated remote user cannot bypass a host-only `Satisfy Any` block lacking `Require`.
+        assert_eq!(
+            check_location(&cfg.locations, "/hostonly", "GET", &remote_authed, None),
+            AccessDecision::Forbidden
+        );
+        assert_eq!(
+            check_location_for_auth(
+                &cfg.locations,
+                "/hostonly",
+                "GET",
+                &remote_authed,
+                None,
+                AuthScheme::Basic,
+                AuthType::Basic
+            ),
+            AccessDecision::Forbidden
+        );
+
+        // `Deny from all` + `Satisfy Any` with no `Require` denies everyone.
+        assert_eq!(
+            check_location(&cfg.locations, "/denyall", "GET", &local, None),
+            AccessDecision::Forbidden
+        );
+        assert_eq!(
+            check_location(&cfg.locations, "/denyall", "GET", &remote, None),
+            AccessDecision::Forbidden
+        );
+
+        // Denied host over plaintext on host-only `Satisfy Any` + `Encryption Required` gets Forbidden (no 426 oracle).
+        assert_eq!(
+            check_location(&cfg.locations, "/hostonly-tls", "GET", &remote, None),
+            AccessDecision::Forbidden
+        );
+        assert_eq!(
+            check_location(&cfg.locations, "/hostonly-tls", "GET", &local, None),
+            AccessDecision::UpgradeRequired
+        );
+    }
+
+    #[test]
+    fn crypto30_case_insensitive_system_owner_and_valid_user_tokens() {
+        let sys_groups = vec!["lpadmin".to_string()];
+        let admin_groups = vec!["lpadmin".to_string()];
+        // Attacker in a literal Unix group named "system" or "owner" (NOT in system_groups!).
+        let fake_sys_groups = vec!["system".to_string(), "owner".to_string()];
+
+        let admin = Subject {
+            user: Some("opsadmin"),
+            groups: &admin_groups,
+            system_groups: &sys_groups,
+            ..local_anon()
+        };
+        let fake_group_user = Subject {
+            user: Some("mallory"),
+            groups: &fake_sys_groups,
+            system_groups: &sys_groups,
+            ..local_anon()
+        };
+        let owner_user = Subject {
+            user: Some("alice"),
+            groups: &[],
+            system_groups: &sys_groups,
+            ..local_anon()
+        };
+
+        // 1. `Require user @system` / `@System` / `@owner` / `Valid-User`
+        for token in ["@system", "@System", "@sYsTeM"] {
+            let mut loc = Location::new("/sys-user");
+            loc.auth_level = AuthLevel::User;
+            loc.names = vec![token.into()];
+            assert!(
+                permitted(&loc, &admin),
+                "expected @SYSTEM admin to match {token}"
+            );
+            assert!(
+                !permitted(&loc, &fake_group_user),
+                "Unix group 'system' must NEVER match {token}"
+            );
+        }
+
+        for token in ["@owner", "@Owner", "@oWnEr"] {
+            let mut loc = Location::new("/owner-user");
+            loc.auth_level = AuthLevel::User;
+            loc.names = vec![token.into()];
+            assert!(permitted_with_owner(&loc, &owner_user, Some("alice")));
+            assert!(!permitted_with_owner(&loc, &owner_user, Some("bob")));
+            assert!(!permitted_with_owner(&loc, &fake_group_user, Some("alice")));
+        }
+
+        for token in ["Valid-User", "VALID-USER", "valid-user"] {
+            let mut loc = Location::new("/vu");
+            loc.auth_level = AuthLevel::User;
+            loc.names = vec![token.into()];
+            assert!(permitted(&loc, &owner_user));
+            assert!(!permitted(&loc, &local_anon()));
+        }
+
+        // 2. `Require group @system` / `@owner`
+        for token in ["@system", "@System"] {
+            let mut loc = Location::new("/sys-grp");
+            loc.auth_level = AuthLevel::Group;
+            loc.names = vec![token.into()];
+            assert!(permitted(&loc, &admin));
+            assert!(!permitted(&loc, &fake_group_user));
+        }
+        for token in ["@owner", "@Owner"] {
+            let mut loc = Location::new("/owner-grp");
+            loc.auth_level = AuthLevel::Group;
+            loc.names = vec![token.into()];
+            assert!(permitted_with_owner(&loc, &owner_user, Some("alice")));
+            assert!(!permitted_with_owner(&loc, &fake_group_user, Some("alice")));
+        }
+    }
+
+    #[test]
+    fn crypto43_location_prefix_case_sensitivity() {
+        // Explicit case-insensitive mode (macOS / Windows) matches `/Admin` and `/ADMIN/conf` to `/admin`.
+        assert_eq!(
+            location_path_match_len_with_case("/admin", "/Admin", true),
+            Some(6)
+        );
+        assert_eq!(
+            location_path_match_len_with_case("/admin", "/ADMIN/conf", true),
+            Some(6)
+        );
+        // Path segment boundary is still strictly enforced (`/Admin2` does NOT match `/admin`).
+        assert_eq!(
+            location_path_match_len_with_case("/admin", "/Admin2", true),
+            None
+        );
+        // Explicit case-sensitive mode (Linux / BSD) rejects `/Admin` against `/admin`.
+        assert_eq!(
+            location_path_match_len_with_case("/admin", "/Admin", false),
+            None
+        );
+        assert_eq!(
+            location_path_match_len_with_case("/admin", "/admin/conf", false),
+            Some(6)
+        );
+
+        // Verify active platform behavior via `check_location`.
+        let conf = br"
+<Location />
+  Order deny,allow
+</Location>
+<Location /admin>
+  AuthType Basic
+  Require valid-user
+  Order deny,allow
+</Location>
+";
+        let (cfg, diags) = parse_cupsd_conf(&conf[..], "cupsd.conf");
+        assert!(!diags.has_errors());
+        let dec = check_location(
+            &cfg.locations,
+            "/Admin/secret.html",
+            "GET",
+            &local_anon(),
+            None,
+        );
+        if cfg!(any(target_os = "macos", windows)) {
+            assert_eq!(dec, AccessDecision::AuthRequired(AuthType::Basic));
+        } else {
+            assert_eq!(dec, AccessDecision::Allowed);
+        }
     }
 }

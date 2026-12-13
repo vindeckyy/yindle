@@ -4,7 +4,9 @@
 //! shape, and `BasicConstraints` `cA` status in pure safe Rust with no extra
 //! external dependencies.
 
+use std::fmt::Write as _;
 use std::io;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const TAG_BOOLEAN: u8 = 0x01;
@@ -12,8 +14,15 @@ const TAG_INTEGER: u8 = 0x02;
 const TAG_BIT_STRING: u8 = 0x03;
 const TAG_OCTET_STRING: u8 = 0x04;
 const TAG_OID: u8 = 0x06;
+const TAG_UTF8_STRING: u8 = 0x0C;
+const TAG_NUMERIC_STRING: u8 = 0x12;
+const TAG_PRINTABLE_STRING: u8 = 0x13;
+const TAG_TELETEX_STRING: u8 = 0x14;
+const TAG_IA5_STRING: u8 = 0x16;
 const TAG_UTC_TIME: u8 = 0x17;
 const TAG_GENERALIZED_TIME: u8 = 0x18;
+const TAG_VISIBLE_STRING: u8 = 0x1A;
+const TAG_BMP_STRING: u8 = 0x1E;
 const TAG_SEQUENCE: u8 = 0x30;
 const TAG_SET: u8 = 0x31;
 const TAG_CTX_VERSION: u8 = 0xA0;
@@ -21,8 +30,31 @@ const TAG_CTX_ISSUER_UID: u8 = 0x81;
 const TAG_CTX_SUBJECT_UID: u8 = 0x82;
 const TAG_CTX_EXTENSIONS: u8 = 0xA3;
 
+const SAN_TAG_EMAIL: u8 = 0x81;
+const SAN_TAG_DNS: u8 = 0x82;
+const SAN_TAG_URI: u8 = 0x86;
+const SAN_TAG_IP: u8 = 0x87;
+
 /// OID `2.5.4.3` (`id-at-commonName`).
 const OID_COMMON_NAME: &[u8] = &[0x55, 0x04, 0x03];
+/// OID `2.5.4.6` (`id-at-countryName`).
+const OID_COUNTRY: &[u8] = &[0x55, 0x04, 0x06];
+/// OID `2.5.4.7` (`id-at-localityName`).
+const OID_LOCALITY: &[u8] = &[0x55, 0x04, 0x07];
+/// OID `2.5.4.8` (`id-at-stateOrProvinceName`).
+const OID_STATE: &[u8] = &[0x55, 0x04, 0x08];
+/// OID `2.5.4.10` (`id-at-organizationName`).
+const OID_ORGANIZATION: &[u8] = &[0x55, 0x04, 0x0A];
+/// OID `2.5.4.11` (`id-at-organizationalUnitName`).
+const OID_ORG_UNIT: &[u8] = &[0x55, 0x04, 0x0B];
+/// OID `1.2.840.113549.1.9.1` (`pkcs-9-at-emailAddress`).
+const OID_EMAIL_ADDRESS: &[u8] = &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x09, 0x01];
+/// OID `0.9.2342.19200300.100.1.1` (`userid`).
+const OID_UID: &[u8] = &[0x09, 0x92, 0x26, 0x89, 0x93, 0xF2, 0x2C, 0x64, 0x01, 0x01];
+/// OID `2.5.29.14` (`id-ce-subjectKeyIdentifier`).
+const OID_SUBJECT_KEY_ID: &[u8] = &[0x55, 0x1d, 0x0e];
+/// OID `2.5.29.17` (`id-ce-subjectAltName`).
+const OID_SUBJECT_ALT_NAME: &[u8] = &[0x55, 0x1d, 0x11];
 /// OID `2.5.29.19` (`id-ce-basicConstraints`).
 const OID_BASIC_CONSTRAINTS: &[u8] = &[0x55, 0x1d, 0x13];
 /// OID `2.5.29.35` (`id-ce-authorityKeyIdentifier`).
@@ -70,14 +102,42 @@ impl CertValidity {
     }
 }
 
+/// Extracted identity metadata from a verified X.509 client certificate leaf.
+///
+/// Intended for populating connection context and audit logs after a
+/// successful mTLS handshake (`tls_stream.get_ref().1.peer_certificates()`).
+/// All string fields are sanitized against ASCII/Unicode control characters.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClientCertIdentity {
+    /// Subject Common Name (`CN`, OID `2.5.4.3`), if present.
+    pub subject_cn: Option<String>,
+    /// Formatted subject distinguished name (e.g. `CN=alice, O=Acme`).
+    pub subject_dn: String,
+    /// Subject Alternative Name (`SAN`, OID `2.5.29.17`) entries formatted as
+    /// `DNS:...`, `email:...`, `URI:...`, or `IP:...`.
+    pub subject_alt_names: Vec<String>,
+    /// Lowercase hex-encoded SHA-256 fingerprint of the leaf certificate DER.
+    pub sha256_fingerprint: String,
+    /// Lowercase hex-encoded certificate serial number.
+    pub serial_hex: String,
+    /// Certificate validity window (`notBefore` ..= `notAfter`).
+    pub validity: CertValidity,
+}
+
 /// Parsed security-relevant fields from a DER-encoded X.509 certificate.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
 pub(crate) struct ParsedCertInfo {
     pub(crate) validity: CertValidity,
     pub(crate) serial_der: Vec<u8>,
     pub(crate) is_self_issued: bool,
     pub(crate) is_ca: bool,
+    pub(crate) has_basic_constraints: bool,
+    pub(crate) has_subject_key_id: bool,
     pub(crate) cups_self_signed_profile: bool,
+    pub(crate) subject_cn: Option<String>,
+    pub(crate) subject_dn: String,
+    pub(crate) subject_alt_names: Vec<String>,
 }
 
 fn invalid_cert(msg: &str) -> io::Error {
@@ -193,7 +253,7 @@ pub(crate) fn parse_cert_info(der: &[u8]) -> io::Result<ParsedCertInfo> {
 
     // subject Name
     let subject = expect_tag(tbs_rest, TAG_SEQUENCE)?;
-    let subject_has_only_cn = dn_has_only_common_name(subject.value)?;
+    let parsed_subject = parse_subject_dn(subject.value)?;
     tbs_rest = subject.rest;
 
     // subjectPublicKeyInfo
@@ -208,7 +268,7 @@ pub(crate) fn parse_cert_info(der: &[u8]) -> io::Result<ParsedCertInfo> {
     }
 
     // Optional explicit [3] extensions (v3 only).
-    let (is_ca, has_authority_key_id) = if tbs_rest.first() == Some(&TAG_CTX_EXTENSIONS) {
+    let ext_info = if tbs_rest.first() == Some(&TAG_CTX_EXTENSIONS) {
         if version < 2 {
             return Err(invalid_cert("extensions present in non-v3 certificate"));
         }
@@ -216,7 +276,7 @@ pub(crate) fn parse_cert_info(der: &[u8]) -> io::Result<ParsedCertInfo> {
         tbs_rest = ext_wrap.rest;
         parse_extensions(ext_wrap.value)?
     } else {
-        (false, false)
+        ParsedExtensions::default()
     };
 
     if !tbs_rest.is_empty() {
@@ -224,21 +284,118 @@ pub(crate) fn parse_cert_info(der: &[u8]) -> io::Result<ParsedCertInfo> {
     }
 
     let is_self_issued = issuer.full == subject.full;
-    let cups_self_signed_profile =
-        is_self_issued && !is_ca && subject_has_only_cn && !has_authority_key_id;
+    let cups_self_signed_profile = is_self_issued
+        && !ext_info.is_ca
+        && parsed_subject.has_only_common_name
+        && !ext_info.has_authority_key_id;
 
     Ok(ParsedCertInfo {
         validity,
         serial_der: serial.value.to_vec(),
         is_self_issued,
-        is_ca,
+        is_ca: ext_info.is_ca,
+        has_basic_constraints: ext_info.has_basic_constraints,
+        has_subject_key_id: ext_info.has_subject_key_id,
         cups_self_signed_profile,
+        subject_cn: parsed_subject.common_name,
+        subject_dn: parsed_subject.formatted_dn,
+        subject_alt_names: ext_info.subject_alt_names,
     })
 }
 
-fn dn_has_only_common_name(mut subject_body: &[u8]) -> io::Result<bool> {
+/// Extract [`ClientCertIdentity`] (subject CN/DN, SANs, SHA-256 fingerprint,
+/// serial, validity) from a DER-encoded X.509 certificate.
+pub(crate) fn parse_client_cert_identity(der: &[u8]) -> io::Result<ClientCertIdentity> {
+    let info = parse_cert_info(der)?;
+    let digest = sha256(der);
+    Ok(ClientCertIdentity {
+        subject_cn: info.subject_cn,
+        subject_dn: info.subject_dn,
+        subject_alt_names: info.subject_alt_names,
+        sha256_fingerprint: hex_lower(&digest),
+        serial_hex: hex_lower(&info.serial_der),
+        validity: info.validity,
+    })
+}
+
+/// Validate the outer ASN.1 DER structure of an X.509 CRL
+/// (`CertificateList ::= SEQUENCE { tbsCertList SEQUENCE, signatureAlgorithm SEQUENCE, signatureValue BIT STRING }`).
+pub(crate) fn validate_crl_der(der: &[u8]) -> io::Result<()> {
+    let list_tlv = expect_tag(der, TAG_SEQUENCE)?;
+    if !list_tlv.rest.is_empty() {
+        return Err(invalid_cert(
+            "trailing bytes after CertificateList SEQUENCE",
+        ));
+    }
+    let tbs = expect_tag(list_tlv.value, TAG_SEQUENCE)?;
+    let sig_alg = expect_tag(tbs.rest, TAG_SEQUENCE)?;
+    let sig_val = expect_tag(sig_alg.rest, TAG_BIT_STRING)?;
+    if !sig_val.rest.is_empty() {
+        return Err(invalid_cert("trailing fields in CertificateList SEQUENCE"));
+    }
+    Ok(())
+}
+
+struct ParsedSubjectDn {
+    has_only_common_name: bool,
+    common_name: Option<String>,
+    formatted_dn: String,
+}
+
+fn sanitize_cert_text(raw: &str) -> String {
+    raw.chars().filter(|c| !c.is_control()).collect()
+}
+
+fn escape_dn_value(raw: &str) -> String {
+    let clean = sanitize_cert_text(raw);
+    let mut out = String::with_capacity(clean.len());
+    for ch in clean.chars() {
+        if matches!(ch, ',' | '=' | '\\' | '+' | '"' | '<' | '>' | ';') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn decode_asn1_string(tlv: &Tlv<'_>) -> Option<String> {
+    match tlv.tag {
+        TAG_UTF8_STRING | TAG_PRINTABLE_STRING | TAG_IA5_STRING | TAG_NUMERIC_STRING
+        | TAG_VISIBLE_STRING => std::str::from_utf8(tlv.value).ok().map(ToString::to_string),
+        TAG_TELETEX_STRING => Some(tlv.value.iter().map(|&b| char::from(b)).collect()),
+        TAG_BMP_STRING => {
+            if !tlv.value.len().is_multiple_of(2) {
+                return None;
+            }
+            let (pairs, _) = tlv.value.as_chunks::<2>();
+            let units = pairs.iter().map(|c| u16::from_be_bytes(*c));
+            char::decode_utf16(units)
+                .collect::<Result<String, _>>()
+                .ok()
+        }
+        _ => None,
+    }
+}
+
+fn oid_attr_name(oid: &[u8]) -> Option<&'static str> {
+    match oid {
+        OID_COMMON_NAME => Some("CN"),
+        OID_ORGANIZATION => Some("O"),
+        OID_ORG_UNIT => Some("OU"),
+        OID_COUNTRY => Some("C"),
+        OID_LOCALITY => Some("L"),
+        OID_STATE => Some("ST"),
+        OID_EMAIL_ADDRESS => Some("emailAddress"),
+        OID_UID => Some("UID"),
+        _ => None,
+    }
+}
+
+fn parse_subject_dn(mut subject_body: &[u8]) -> io::Result<ParsedSubjectDn> {
     let mut saw_any = false;
     let mut all_cn = true;
+    let mut common_name: Option<String> = None;
+    let mut dn_parts: Vec<String> = Vec::new();
     while !subject_body.is_empty() {
         let rdn = expect_tag(subject_body, TAG_SET)?;
         subject_body = rdn.rest;
@@ -251,21 +408,44 @@ fn dn_has_only_common_name(mut subject_body: &[u8]) -> io::Result<bool> {
             if oid.value != OID_COMMON_NAME {
                 all_cn = false;
             }
+            if !oid.rest.is_empty() {
+                let val_tlv = read_tlv(oid.rest)?;
+                if let Some(raw_val) = decode_asn1_string(&val_tlv) {
+                    if oid.value == OID_COMMON_NAME && common_name.is_none() {
+                        common_name = Some(sanitize_cert_text(&raw_val));
+                    }
+                    if let Some(label) = oid_attr_name(oid.value) {
+                        dn_parts.push(format!("{label}={}", escape_dn_value(&raw_val)));
+                    }
+                }
+            }
         }
     }
-    Ok(saw_any && all_cn)
+    Ok(ParsedSubjectDn {
+        has_only_common_name: saw_any && all_cn,
+        common_name,
+        formatted_dn: dn_parts.join(", "),
+    })
 }
 
-fn parse_extensions(ext_wrap: &[u8]) -> io::Result<(bool, bool)> {
+#[derive(Default)]
+#[allow(clippy::struct_excessive_bools)]
+struct ParsedExtensions {
+    is_ca: bool,
+    has_basic_constraints: bool,
+    has_authority_key_id: bool,
+    has_subject_key_id: bool,
+    subject_alt_names: Vec<String>,
+}
+
+fn parse_extensions(ext_wrap: &[u8]) -> io::Result<ParsedExtensions> {
     let ext_list = expect_tag(ext_wrap, TAG_SEQUENCE)?;
     if !ext_list.rest.is_empty() {
         return Err(invalid_cert("trailing bytes in extensions wrapper"));
     }
 
     let mut exts = ext_list.value;
-    let mut is_ca = false;
-    let mut saw_basic_constraints = false;
-    let mut has_authority_key_id = false;
+    let mut out = ParsedExtensions::default();
     while !exts.is_empty() {
         let ext = expect_tag(exts, TAG_SEQUENCE)?;
         exts = ext.rest;
@@ -285,16 +465,163 @@ fn parse_extensions(ext_wrap: &[u8]) -> io::Result<(bool, bool)> {
         }
 
         if oid.value == OID_BASIC_CONSTRAINTS {
-            if saw_basic_constraints {
+            if out.has_basic_constraints {
                 return Err(invalid_cert("duplicate BasicConstraints extension"));
             }
-            saw_basic_constraints = true;
-            is_ca = parse_basic_constraints_ca(ext_val.value)?;
+            out.has_basic_constraints = true;
+            out.is_ca = parse_basic_constraints_ca(ext_val.value)?;
         } else if oid.value == OID_AUTHORITY_KEY_ID {
-            has_authority_key_id = true;
+            out.has_authority_key_id = true;
+        } else if oid.value == OID_SUBJECT_KEY_ID {
+            out.has_subject_key_id = true;
+        } else if oid.value == OID_SUBJECT_ALT_NAME {
+            out.subject_alt_names
+                .extend(parse_subject_alt_names(ext_val.value)?);
         }
     }
-    Ok((is_ca, has_authority_key_id))
+    Ok(out)
+}
+
+fn parse_subject_alt_names(ext_value: &[u8]) -> io::Result<Vec<String>> {
+    let seq = expect_tag(ext_value, TAG_SEQUENCE)?;
+    if !seq.rest.is_empty() {
+        return Err(invalid_cert("trailing bytes after SubjectAltName SEQUENCE"));
+    }
+    let mut rest = seq.value;
+    let mut names = Vec::new();
+    while !rest.is_empty() {
+        let item = read_tlv(rest)?;
+        rest = item.rest;
+        match item.tag {
+            SAN_TAG_EMAIL => {
+                if let Ok(s) = std::str::from_utf8(item.value) {
+                    names.push(format!("email:{}", sanitize_cert_text(s)));
+                }
+            }
+            SAN_TAG_DNS => {
+                if let Ok(s) = std::str::from_utf8(item.value) {
+                    names.push(format!("DNS:{}", sanitize_cert_text(s)));
+                }
+            }
+            SAN_TAG_URI => {
+                if let Ok(s) = std::str::from_utf8(item.value) {
+                    names.push(format!("URI:{}", sanitize_cert_text(s)));
+                }
+            }
+            SAN_TAG_IP => match item.value.len() {
+                4 => {
+                    let ip =
+                        Ipv4Addr::new(item.value[0], item.value[1], item.value[2], item.value[3]);
+                    names.push(format!("IP:{ip}"));
+                }
+                16 => {
+                    let mut octets = [0u8; 16];
+                    octets.copy_from_slice(item.value);
+                    let ip = Ipv6Addr::from(octets);
+                    names.push(format!("IP:{ip}"));
+                }
+                _ => {
+                    return Err(invalid_cert("invalid IP address length in SubjectAltName"));
+                }
+            },
+            _ => {}
+        }
+    }
+    Ok(names)
+}
+
+pub(crate) fn hex_lower(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+/// Pure safe Rust FIPS 180-4 SHA-256 digest (used for certificate fingerprints).
+#[allow(clippy::unreadable_literal, clippy::many_single_char_names)]
+pub(crate) fn sha256(data: &[u8]) -> [u8; 32] {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+
+    let mut state: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+
+    let compress = |state: &mut [u32; 8], block: &[u8; 64]| {
+        let mut w = [0u32; 64];
+        let (words, _) = block.as_chunks::<4>();
+        for (dst, src) in w[..16].iter_mut().zip(words) {
+            *dst = u32::from_be_bytes(*src);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = h
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        let delta = [a, b, c, d, e, f, g, h];
+        for (dst, add) in state.iter_mut().zip(delta) {
+            *dst = dst.wrapping_add(add);
+        }
+    };
+
+    let (blocks, rem) = data.as_chunks::<64>();
+    for block in blocks {
+        compress(&mut state, block);
+    }
+
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut tail = [0u8; 64];
+    tail[..rem.len()].copy_from_slice(rem);
+    tail[rem.len()] = 0x80;
+    if rem.len() >= 56 {
+        compress(&mut state, &tail);
+        tail = [0u8; 64];
+    }
+    tail[56..64].copy_from_slice(&bit_len.to_be_bytes());
+    compress(&mut state, &tail);
+
+    let mut digest = [0u8; 32];
+    for (i, word) in state.iter().enumerate() {
+        digest[i * 4..(i + 1) * 4].copy_from_slice(&word.to_be_bytes());
+    }
+    digest
 }
 
 fn parse_basic_constraints_ca(ext_value: &[u8]) -> io::Result<bool> {
@@ -586,7 +913,7 @@ mod tests {
             &tlv(TAG_SEQUENCE, &tlv(TAG_BOOLEAN, &[0x00])),
         ));
         let bc_ext = tlv(TAG_SEQUENCE, &one_bc);
-        assert!(!parse_extensions(&tlv(TAG_SEQUENCE, &bc_ext)).unwrap().0);
+        assert!(!parse_extensions(&tlv(TAG_SEQUENCE, &bc_ext)).unwrap().is_ca);
         let mut dup_bc = bc_ext.clone();
         dup_bc.extend_from_slice(&bc_ext);
         assert!(parse_extensions(&tlv(TAG_SEQUENCE, &dup_bc)).is_err());
@@ -615,5 +942,32 @@ mod tests {
         assert!(parse_asn1_time(TAG_UTC_TIME, b"241301000000Z").is_err());
         assert!(parse_asn1_time(TAG_UTC_TIME, b"230229000000Z").is_err());
         assert_eq!(days_in_month(2024, 13), 0);
+    }
+
+    #[test]
+    fn sha256_matches_nist_vectors_and_san_ip_validation() {
+        assert_eq!(
+            hex_lower(&sha256(b"")),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            hex_lower(&sha256(b"abc")),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            hex_lower(&sha256(
+                b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
+            )),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+        // 56-byte boundary (forces second compression block for padding)
+        assert_eq!(
+            hex_lower(&sha256(&[b'a'; 56])),
+            "b35439a4ac6f0948b6d6f9e3c6af0f5f590ce20f1bde7090ef7970686ec6738a"
+        );
+
+        // Invalid SAN IP length (3 bytes) fails closed.
+        let bad_san = tlv(TAG_SEQUENCE, &tlv(SAN_TAG_IP, &[127, 0, 1]));
+        assert!(parse_subject_alt_names(&bad_san).is_err());
     }
 }
