@@ -2328,3 +2328,91 @@ fn scalar_value(tag: u8, s: String) -> Value {
         Value::Text(s.into())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cups_config::{Config, CupsFilesConfig, CupsdConfig};
+    use events::Subscriptions;
+    use job::Jobs;
+    use mime_db::MimeDb;
+    use printer::Registry;
+    use std::sync::RwLock;
+
+    #[test]
+    fn admin_internal_helpers_and_lock_recheck_branches() {
+        // scalar_value URI and Charset branches.
+        assert!(matches!(
+            scalar_value(tags::URI, "ipp://a/b".into()),
+            Value::Uri(_)
+        ));
+        assert!(matches!(
+            scalar_value(tags::CHARSET, "utf-8".into()),
+            Value::Charset(_)
+        ));
+
+        let cfg = Config {
+            cupsd: CupsdConfig::defaults(),
+            files: CupsFilesConfig::defaults(),
+        };
+        let mut reg_val = Registry::default();
+        let cls = Printer::try_new_class("cls_existing").unwrap();
+        reg_val.add(cls);
+        let registry = RwLock::new(reg_val);
+        let jobs = RwLock::new(Jobs::default());
+        let mime = MimeDb::default();
+        let subs = RwLock::new(Subscriptions::new());
+        let dnssd = RwLock::new(None);
+        let mut ctx = Ctx::new(&registry, &cfg, 631, &jobs, &mime, &subs, &dnssd);
+        ctx.policies = vec!["custom-pol".into()];
+
+        // prepare_admin_dest with None uri_attr returns ERROR_BAD_REQUEST.
+        let mut out = DispatchOutcome::new(IppMessage::new(0));
+        assert!(prepare_admin_dest(&mut out, &ctx, None, None, op::PAUSE_PRINTER).is_none());
+        assert_eq!(out.response.code, status::ERROR_BAD_REQUEST);
+
+        // apply_common_dest_attrs policy fallback when policy_defs is empty.
+        let mut p = Printer::new("p1", "ipp://p/ipp");
+        let mut req = IppMessage::new(op::CUPS_ADD_MODIFY_PRINTER);
+        req.push(
+            tags::PRINTER,
+            Attribute::new(
+                "printer-op-policy",
+                tags::NAME,
+                vec![Value::Name("custom-pol".into())],
+            ),
+        );
+        apply_common_dest_attrs(&mut p, &req, &ctx).unwrap();
+        assert_eq!(p.op_policy.as_deref(), Some("custom-pol"));
+
+        // commit_add_modify_printer collision re-check when name became a class.
+        let mut out2 = DispatchOutcome::new(IppMessage::new(0));
+        commit_add_modify_printer(
+            &req,
+            &mut out2,
+            &ctx,
+            "cls_existing",
+            None,
+            None,
+            PreparedPpd {
+                raw_ppd: None,
+                patches: Vec::new(),
+            },
+        );
+        assert_eq!(out2.response.code, status::ERROR_NOT_POSSIBLE);
+
+        // commit_create_local_printer collision re-check when name already exists.
+        let mut out3 = DispatchOutcome::new(IppMessage::new(0));
+        commit_create_local_printer(
+            &mut out3,
+            &ctx,
+            "cls_existing",
+            Printer::new("cls_existing", "ipp://x/ipp"),
+            PreparedPpd {
+                raw_ppd: None,
+                patches: Vec::new(),
+            },
+        );
+        assert_eq!(out3.response.code, status::ERROR_NOT_POSSIBLE);
+    }
+}

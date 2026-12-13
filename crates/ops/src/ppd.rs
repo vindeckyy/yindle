@@ -928,4 +928,114 @@ mod tests {
 
         let _ = fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn ppd_validation_patching_spool_streaming_and_caps_edge_cases() {
+        struct FlakyReader {
+            step: u8,
+            fail_after: bool,
+        }
+        impl Read for FlakyReader {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                match self.step {
+                    0 => {
+                        self.step = 1;
+                        Err(io::Error::new(io::ErrorKind::Interrupted, "retry"))
+                    }
+                    1 => {
+                        self.step = 2;
+                        let data = b"abcdef";
+                        buf[..data.len()].copy_from_slice(data);
+                        Ok(data.len())
+                    }
+                    _ if self.fail_after => Err(io::Error::other("disk boom")),
+                    _ => Ok(0),
+                }
+            }
+        }
+
+        // Filter line missing colon is rejected cleanly.
+        assert!(
+            validate_cups_filter_line("*cupsFilter application/pdf 0 -", "*cupsfilter", 1).is_err()
+        );
+
+        // CRLF and bare CR line endings normalized during patching.
+        let crlf_ppd = "*PPD-Adobe: \"4.3\"\r\n*cupsManualCopies: False\r*End\r\n";
+        let patched = patch_ppd_cups_attrs(crlf_ppd, &[("cupsManualCopies".into(), "true".into())])
+            .expect("patch crlf ppd");
+        assert!(!patched.contains('\r'));
+        assert!(patched.contains("*cupsManualCopies: True\n"));
+
+        // Capabilities parser edge cases (unknown duplex, non-mime filter, invalid queue name).
+        let base = std::env::temp_dir().join(format!("yindle-ppd-edge-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("ppd")).unwrap();
+
+        assert!(load_queue_ppd_capabilities(&base, "../invalid").is_none());
+        let caps = parse_ppd_capabilities(concat!(
+            "*ColorDevice: False\n",
+            "*DefaultPageSize: UnknownPaper\n",
+            "*PageSize A4: \"\"\n",
+            "*PageSize A4: \"\"\n",
+            "*PageSize BadSize: \"\"\n",
+            "*DefaultDuplex: WeirdMode\n",
+            "*Duplex None/Off: \"\"\n",
+            "*DefaultResolution: badres\n",
+            "*Resolution 300x600dpi: \"\"\n",
+            "*Resolution 300x600dpi: \"\"\n",
+            "*Resolution notdpi: \"\"\n",
+            "*cupsFilter: \"notamime 0 -\"\n",
+            "*cupsFilter: \"application/pdf 0 -\"\n",
+            "*cupsFilter2: \"application/pdf application/pdf 0 -\"\n",
+        ));
+        assert_eq!(caps.color_device, Some(false));
+        assert_eq!(caps.default_duplex, None);
+        assert_eq!(caps.resolutions, vec![(300, 600)]);
+        assert_eq!(caps.filter_formats, vec!["application/pdf"]);
+
+        // atomic_write_ppd rename failure when target path is a directory cleans up temp file.
+        let dir_target = base.join("ppd").join("isdir.ppd");
+        fs::create_dir_all(&dir_target).unwrap();
+        assert!(atomic_write_ppd(&base, "isdir", b"*PPD-Adobe: \"4.3\"\n").is_err());
+
+        // open_regular_nofollow rejects directories.
+        assert!(open_regular_nofollow(&dir_target).is_err());
+
+        // stream_to_temp_spool_file handles EINTR, read errors, max_bytes exceeded, and bad dir.
+        let spool = base.join("spool");
+        let mut r_ok = FlakyReader {
+            step: 0,
+            fail_after: false,
+        };
+        let (tmp_ok, written) =
+            stream_to_temp_spool_file(&spool, "d0001", &mut r_ok, Some(10)).unwrap();
+        assert_eq!(written, 6);
+        let _ = fs::remove_file(&tmp_ok);
+
+        let mut r_big = FlakyReader {
+            step: 0,
+            fail_after: false,
+        };
+        assert!(stream_to_temp_spool_file(&spool, "d0002", &mut r_big, Some(3)).is_err());
+
+        let mut r_err = FlakyReader {
+            step: 0,
+            fail_after: true,
+        };
+        assert!(stream_to_temp_spool_file(&spool, "d0003", &mut r_err, None).is_err());
+
+        // stream_to_spool_path rename failure onto directory cleans up temp file.
+        let dest_dir = spool.join("dest_is_dir");
+        fs::create_dir_all(&dest_dir).unwrap();
+        let mut slice: &[u8] = b"hello";
+        assert!(stream_to_spool_path(&spool, &dest_dir, "d0004", &mut slice, None).is_err());
+
+        // stream_to_temp_spool_file on a file-as-dir fails create_dir_all/open cleanly.
+        let not_a_dir = base.join("notadir");
+        fs::write(&not_a_dir, b"x").unwrap();
+        let mut slice2: &[u8] = b"hello";
+        assert!(stream_to_temp_spool_file(&not_a_dir, "d0005", &mut slice2, None).is_err());
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }

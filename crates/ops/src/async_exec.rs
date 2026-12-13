@@ -648,6 +648,8 @@ mod tests {
     use super::*;
     use std::task::Wake;
 
+    static TIMER_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn dropped_deadline_timer_removes_entry_and_reentrant_waker_does_not_deadlock() {
         struct ReentrantWaker {
@@ -666,6 +668,10 @@ mod tests {
                 self.main.unpark();
             }
         }
+
+        let _serial = TIMER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
 
         let notifier = events::EventNotifier::new();
         let ver = notifier.version();
@@ -732,5 +738,174 @@ mod tests {
             "truncated helper stdout must report success=false"
         );
         assert_eq!(out.stdout, [] as [u8; 0]);
+    }
+
+    fn block_on_unit<F: Future>(fut: F) -> F::Output {
+        struct ThreadWaker(thread::Thread);
+        impl Wake for ThreadWaker {
+            fn wake(self: Arc<Self>) {
+                self.0.unpark();
+            }
+        }
+        let waker = Waker::from(Arc::new(ThreadWaker(thread::current())));
+        let mut cx = Context::from_waker(&waker);
+        let mut fut = std::pin::pin!(fut);
+        loop {
+            match fut.as_mut().poll(&mut cx) {
+                Poll::Ready(v) => return v,
+                Poll::Pending => thread::park(),
+            }
+        }
+    }
+
+    #[test]
+    fn helper_semaphore_sync_contention_timeout_and_unbounded_wait() {
+        let sem = Arc::new(HelperSemaphore::new(1));
+        let held = sem
+            .acquire_sync(Duration::from_secs(1))
+            .expect("first permit");
+
+        // Contended sync acquire times out cleanly when permit stays held.
+        assert!(sem.acquire_sync(Duration::from_millis(25)).is_none());
+
+        // Contended sync acquire with Duration::MAX (no deadline) wakes on release.
+        let sem2 = Arc::clone(&sem);
+        let waiter = thread::spawn(move || {
+            let p = sem2.acquire_sync(Duration::MAX);
+            p.is_some()
+        });
+        thread::sleep(Duration::from_millis(20));
+        drop(held);
+        assert!(waiter.join().unwrap());
+    }
+
+    #[test]
+    fn helper_semaphore_async_queue_wake_timeout_drop_and_load_shed() {
+        let _serial = TIMER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let sem = Arc::new(HelperSemaphore::new(1));
+        let held = sem
+            .acquire_sync(Duration::from_secs(1))
+            .expect("hold sole permit");
+
+        // 1. Async waiter times out while permit is held.
+        let timed_out = block_on_unit(sem.acquire_async(Duration::from_millis(25)));
+        assert!(timed_out.is_none());
+
+        // 2. Async waiter queued, then woken and granted when permit is released.
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut fut1 = Box::pin(sem.acquire_async(Duration::from_secs(5)));
+        assert!(matches!(fut1.as_mut().poll(&mut cx), Poll::Pending));
+
+        // 3. Second waiter queued then dropped BEFORE being granted.
+        {
+            let mut fut_drop_pending = Box::pin(sem.acquire_async(Duration::from_secs(5)));
+            assert!(matches!(
+                fut_drop_pending.as_mut().poll(&mut cx),
+                Poll::Pending
+            ));
+        }
+
+        // 4. Third waiter queued; release transfers permit to fut1, then drop fut1
+        //    WHILE granted (before polling it again) so PermitFuture::drop hands
+        //    the permit to fut3!
+        let mut fut3 = Box::pin(sem.acquire_async(Duration::from_secs(5)));
+        assert!(matches!(fut3.as_mut().poll(&mut cx), Poll::Pending));
+        drop(held); // grants fut1
+        drop(fut1); // granted-but-unpolled drop forwards permit to fut3
+        let Poll::Ready(Some(p3)) = fut3.as_mut().poll(&mut cx) else {
+            unreachable!("fut3 should receive forwarded permit");
+        };
+
+        // 5. Waiter removed externally returns Ready(None) on next poll.
+        {
+            let mut fut_gone = Box::pin(sem.acquire_async(Duration::from_secs(5)));
+            assert!(matches!(fut_gone.as_mut().poll(&mut cx), Poll::Pending));
+            sem.state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .waiters
+                .clear();
+            assert!(matches!(fut_gone.as_mut().poll(&mut cx), Poll::Ready(None)));
+        }
+
+        // 6. Saturate MAX_HELPER_WAITERS and verify excess waiter is shed cleanly.
+        let mut parked = Vec::new();
+        for _ in 0..MAX_HELPER_WAITERS {
+            let mut f = Box::pin(sem.acquire_async(Duration::from_secs(5)));
+            assert!(matches!(f.as_mut().poll(&mut cx), Poll::Pending));
+            parked.push(f);
+        }
+        assert!(block_on_unit(sem.acquire_async(Duration::from_millis(50))).is_none());
+        drop(parked);
+        drop(p3);
+    }
+
+    #[test]
+    fn helper_cancel_before_spawn_mid_run_async_drop_and_unbounded_timeout() {
+        // Pre-cancelled returns None immediately without spawning.
+        let spec_ok = HelperSpec {
+            program: PathBuf::from("/bin/sh"),
+            args: vec!["-c".into(), "echo $YINDLE_ENV_TEST".into()],
+            env: vec![("YINDLE_ENV_TEST".into(), "ok".into())],
+            timeout: Duration::MAX,
+            max_stdout: 1024,
+        };
+        let pre_cancel = Arc::new(AtomicBool::new(true));
+        assert!(run_helper_with_permit(&spec_ok, Some(&pre_cancel)).is_none());
+
+        // Duration::MAX timeout hits the `deadline: None` branch and succeeds.
+        let sleep_ok = HelperSpec {
+            program: PathBuf::from("/bin/sh"),
+            args: vec!["-c".into(), "sleep 0.03; printf hi".into()],
+            env: vec![("YINDLE_ENV_TEST".into(), "ok".into())],
+            timeout: Duration::MAX,
+            max_stdout: 1024,
+        };
+        let out = run_helper_with_permit(&sleep_ok, None).expect("run with Duration::MAX");
+        assert!(out.success);
+        assert_eq!(out.stdout, b"hi");
+
+        // Mid-flight cancellation via run_helper_async drop kills child cleanly.
+        let slow_spec = HelperSpec {
+            program: PathBuf::from("/bin/sh"),
+            args: vec!["-c".into(), "sleep 5".into()],
+            env: Vec::new(),
+            timeout: Duration::from_secs(5),
+            max_stdout: 1024,
+        };
+        let mut fut = Box::pin(run_helper_async(slow_spec));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
+        thread::sleep(Duration::from_millis(30));
+        drop(fut);
+        // Give worker thread a brief moment to observe cancellation and release permit.
+        thread::sleep(Duration::from_millis(40));
+    }
+
+    #[test]
+    fn wait_notifier_async_notified_and_timeout() {
+        let _serial = TIMER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let notifier = events::EventNotifier::new();
+        let ver = notifier.version();
+        assert!(block_on_unit(wait_notifier_async(
+            &notifier,
+            ver,
+            Duration::from_millis(20)
+        ))
+        .is_none());
+
+        let n2 = notifier.clone();
+        let ver2 = notifier.version();
+        let t = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(15));
+            n2.notify_all();
+        });
+        let woke = block_on_unit(wait_notifier_async(&notifier, ver2, Duration::from_secs(2)));
+        t.join().unwrap();
+        assert!(woke.is_some_and(|v| v > ver2));
     }
 }
