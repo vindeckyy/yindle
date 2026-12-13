@@ -22,54 +22,26 @@
 #![forbid(unsafe_code)]
 
 use std::fmt::Write as _;
-use std::fs::{File, OpenOptions};
-use std::io::{self, Write as _};
-use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::fs::File;
+use std::io::{self, Read as _, Write as _};
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 
 #[cfg(unix)]
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 
 use ipp_codec::{Attribute, Value};
-
-#[cfg(all(
-    target_os = "linux",
-    any(
-        target_arch = "aarch64",
-        target_arch = "arm",
-        target_arch = "m68k",
-        target_arch = "powerpc",
-        target_arch = "powerpc64",
-    )
-))]
-const O_NOFOLLOW: i32 = 0x8000;
-
-#[cfg(all(
-    target_os = "linux",
-    not(any(
-        target_arch = "aarch64",
-        target_arch = "arm",
-        target_arch = "m68k",
-        target_arch = "powerpc",
-        target_arch = "powerpc64",
-    ))
-))]
-const O_NOFOLLOW: i32 = 0x20000;
-
-#[cfg(any(
-    target_os = "macos",
-    target_os = "freebsd",
-    target_os = "openbsd",
-    target_os = "netbsd",
-    target_os = "dragonfly",
-))]
-const O_NOFOLLOW: i32 = 0x0100;
 
 /// Default log file permission (`0640` — owner read/write, group read).
 pub const DEFAULT_LOG_FILE_PERM: u32 = 0o640;
 
 /// Default `MaxLogSize` (1 MiB, matching upstream `CUPS_DEFAULT_MAX_LOG_SIZE`).
 pub const DEFAULT_MAX_LOG_SIZE: u64 = 1024 * 1024;
+
+/// Maximum byte size permitted when reading a `TZif` timezone file (`BUG-95`).
+pub const MAX_TZIF_BYTES: u64 = 64 * 1024;
+
+const MAX_TZ_CACHE_ENTRIES: usize = 16;
 
 /// `cupsd` log levels — the `levels[]` array order in `cupsdWriteErrorLog`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -267,12 +239,80 @@ const MONTHS: [&str; 12] = [
     "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
 ];
 
+type TzCacheEntry = (String, Option<Arc<Vec<u8>>>);
+
 static SYSTEM_TZIF: OnceLock<Option<Vec<u8>>> = OnceLock::new();
+static TZ_FILE_CACHE: OnceLock<Mutex<Vec<TzCacheEntry>>> = OnceLock::new();
+
+fn read_system_localtime_bounded() -> Option<Vec<u8>> {
+    // `/etc/localtime` is commonly a symlink to `/usr/share/zoneinfo/...`, so
+    // follow symlinks here while enforcing `is_file()` and `MAX_TZIF_BYTES`.
+    let file = File::open("/etc/localtime").ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > MAX_TZIF_BYTES {
+        return None;
+    }
+    let mut buf = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+    file.take(MAX_TZIF_BYTES.saturating_add(1))
+        .read_to_end(&mut buf)
+        .ok()?;
+    if u64::try_from(buf.len()).unwrap_or(u64::MAX) > MAX_TZIF_BYTES {
+        return None;
+    }
+    Some(buf)
+}
 
 fn cached_system_tzif() -> Option<&'static [u8]> {
     SYSTEM_TZIF
-        .get_or_init(|| std::fs::read("/etc/localtime").ok())
+        .get_or_init(read_system_localtime_bounded)
         .as_deref()
+}
+
+fn has_parent_dir_component(path: &Path) -> bool {
+    path.components().any(|c| matches!(c, Component::ParentDir))
+}
+
+/// Load and cache a `TZif` file referenced by `$TZ`, rejecting `..` components,
+/// symlinks (`O_NOFOLLOW`), FIFOs (`O_NONBLOCK` + `is_file()`), and files larger
+/// than [`MAX_TZIF_BYTES`] (64 KiB) (`BUG-95`).
+fn cached_tz_file_bytes(tz_key: &str) -> Option<Arc<Vec<u8>>> {
+    let cache = TZ_FILE_CACHE.get_or_init(|| Mutex::new(Vec::new()));
+    {
+        let guard = cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((_, cached)) = guard.iter().find(|(k, _)| k == tz_key) {
+            return cached.clone();
+        }
+    }
+
+    let file_path = tz_key.strip_prefix(':').unwrap_or(tz_key);
+    let loaded = if file_path.is_empty()
+        || file_path.contains('\0')
+        || has_parent_dir_component(Path::new(file_path))
+    {
+        None
+    } else {
+        let candidate = if file_path.starts_with('/') {
+            PathBuf::from(file_path)
+        } else {
+            Path::new("/usr/share/zoneinfo").join(file_path)
+        };
+        sys::read_file_nofollow_bounded(&candidate, MAX_TZIF_BYTES)
+            .ok()
+            .map(Arc::new)
+    };
+
+    let mut guard = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !guard.iter().any(|(k, _)| k == tz_key) {
+        if guard.len() >= MAX_TZ_CACHE_ENTRIES {
+            guard.remove(0);
+        }
+        guard.push((tz_key.to_string(), loaded.clone()));
+    }
+    loaded
 }
 
 /// Parse an RFC 8536 `TZif` (v1/v2/v3) binary timezone file and resolve the
@@ -423,13 +463,7 @@ fn local_offset_at_with_tz(unix_ts: i64, tz_env: Option<&str>) -> time::UtcOffse
     if let Some(tz) = tz_env {
         let trimmed = tz.trim();
         if !trimmed.is_empty() {
-            let file_path = trimmed.strip_prefix(':').unwrap_or(trimmed);
-            let candidate = if file_path.starts_with('/') {
-                PathBuf::from(file_path)
-            } else {
-                Path::new("/usr/share/zoneinfo").join(file_path)
-            };
-            if let Ok(bytes) = std::fs::read(candidate) {
+            if let Some(bytes) = cached_tz_file_bytes(trimmed) {
                 if let Some(off) = parse_tzif_offset(&bytes, unix_ts) {
                     return off;
                 }
@@ -537,6 +571,33 @@ pub fn sanitize(input: &str) -> String {
     out
 }
 
+/// Sanitize a single whitespace-delimited CLF or `page_log` column token so
+/// untrusted inputs cannot forge additional columns or break quoted request
+/// fields (`BUG-38`).
+fn sanitize_clf_token(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for c in input.chars() {
+        match c {
+            '\r' => out.push_str("\\r"),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            '\0' => out.push_str("\\0"),
+            ' ' => out.push_str("%20"),
+            '"' => out.push_str("%22"),
+            '\x01'..='\x1f' | '\x7f' => {
+                let _ = write!(out, "\\x{:02x}", c as u32);
+            }
+            c if matches!(c, '\u{0080}'..='\u{009f}' | '\u{2028}' | '\u{2029}')
+                || c.is_whitespace() =>
+            {
+                let _ = write!(out, "\\u{{{:04x}}}", c as u32);
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
 fn push_json_str(out: &mut String, s: &str) {
     out.push('"');
     for c in s.chars() {
@@ -548,7 +609,10 @@ fn push_json_str(out: &mut String, s: &str) {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 || c == '\x7f' || c == '\u{2028}' || c == '\u{2029}' => {
+            c if (c as u32) < 0x20
+                || c == '\x7f'
+                || matches!(c, '\u{0080}'..='\u{009f}' | '\u{2028}' | '\u{2029}') =>
+            {
                 let _ = write!(out, "\\u{:04x}", c as u32);
             }
             _ => out.push(c),
@@ -642,7 +706,6 @@ impl Sink {
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *guard = None;
         let opened = open_log_file(&self.path, self.perm)?;
         *guard = Some(opened);
         Ok(())
@@ -660,16 +723,22 @@ impl Sink {
         rotate_locked(&self.path, self.perm, &mut guard)
     }
 
-    /// Write one formatted line (sanitizing any embedded CR/LF/NUL); returns `false` on error.
+    /// Write one formatted line (sanitizing C0/ANSI/DEL/C1/Unicode line separators);
+    /// returns `false` on error (`BUG-38`, `BUG-39`).
     pub fn write(&self, line: &str) -> bool {
         let clean: std::borrow::Cow<'_, str> =
-            if line.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+            if line.bytes().any(|b| b < 0x20 || b == 0x7f || b >= 0x80) {
                 std::borrow::Cow::Owned(sanitize(line))
             } else {
                 std::borrow::Cow::Borrowed(line)
             };
+        let mut record = String::with_capacity(clean.len() + 1);
+        record.push_str(&clean);
+        record.push('\n');
+        let line_len = record.len() as u64;
+
         if self.stderr {
-            let _ = writeln!(io::stderr(), "{clean}");
+            let _ = io::stderr().write_all(record.as_bytes());
             return true;
         }
         let mut guard = self
@@ -682,20 +751,34 @@ impl Sink {
                 Err(_) => return false,
             }
         }
-        let line_len = (clean.len() + 1) as u64;
+        if let Some(st) = guard.as_mut() {
+            if let Ok(meta) = st.file.metadata() {
+                st.size = meta.len();
+            }
+        }
         if self.max_size > 0 {
             let needs_rotate = guard
                 .as_ref()
                 .is_some_and(|st| st.size > 0 && st.size.saturating_add(line_len) > self.max_size);
-            if needs_rotate && rotate_locked(&self.path, self.perm, &mut guard).is_err() {
-                return false;
+            if needs_rotate {
+                // BUG-39: On rotation failure, retain/reopen the active log file
+                // instead of dropping log lines permanently.
+                if rotate_locked(&self.path, self.perm, &mut guard).is_err() && guard.is_none() {
+                    match open_log_file(&self.path, self.perm) {
+                        Ok(opened) => *guard = Some(opened),
+                        Err(_) => return false,
+                    }
+                }
             }
         }
         let Some(st) = guard.as_mut() else {
             return false;
         };
-        if st.file.write_all(clean.as_bytes()).is_ok() && st.file.write_all(b"\n").is_ok() {
-            st.size = st.size.saturating_add(line_len);
+        if st.file.write_all(record.as_bytes()).is_ok() {
+            st.size = st
+                .file
+                .metadata()
+                .map_or_else(|_| st.size.saturating_add(line_len), |m| m.len());
             true
         } else {
             false
@@ -709,13 +792,10 @@ impl Sink {
 }
 
 fn open_log_file(path: &Path, perm: u32) -> io::Result<OpenLog> {
-    let mut opts = OpenOptions::new();
-    opts.create(true).append(true);
-    #[cfg(unix)]
-    {
-        opts.mode(perm).custom_flags(O_NOFOLLOW);
-    }
-    let file = opts.open(path)?;
+    // BUG-39: Open with `O_NONBLOCK | O_NOFOLLOW | O_NOCTTY | O_CLOEXEC` and
+    // verify `S_IFREG` via `sys::open_append_nofollow` so a FIFO at the log
+    // path never deadlocks under the `Sink` mutex.
+    let file = sys::open_append_nofollow(path, perm)?;
     let meta = file.metadata()?;
     if !meta.is_file() {
         return Err(io::Error::new(
@@ -741,39 +821,52 @@ fn rotate_locked(path: &Path, perm: u32, slot: &mut Option<OpenLog>) -> io::Resu
     if let Some(st) = slot.as_mut() {
         let _ = st.file.flush();
     }
-    *slot = None;
     let backup = backup_path(path);
     match std::fs::rename(path, &backup) {
         Ok(()) => {}
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        // BUG-39: Keep the existing open file descriptor intact when rename
+        // fails so subsequent writes continue logging instead of blackholing.
         Err(e) => return Err(e),
     }
-    *slot = Some(open_log_file(path, perm)?);
+    let opened = open_log_file(path, perm)?;
+    *slot = Some(opened);
     Ok(())
 }
 
-/// `cupsdWriteErrorLog()` — `L [time] message` (sanitized against CRLF injection).
+/// `cupsdWriteErrorLog()` — `L [time] message` (redacts URI credentials and
+/// sanitizes against CRLF/control injection, `CRYPTO-22`, `BUG-38`).
 #[must_use]
 pub fn error_line(level: Level, tf: TimeFormat, message: &str) -> String {
-    format!("{} {} {}", level.letter(), datetime(tf), sanitize(message))
+    let redacted = redact_uris_in_text(message);
+    format!(
+        "{} {} {}",
+        level.letter(),
+        datetime(tf),
+        sanitize(&redacted)
+    )
 }
 
-/// Structured JSON equivalent of [`error_line`].
+/// Structured JSON equivalent of [`error_line`] (redacts URI credentials, `CRYPTO-22`).
 #[must_use]
 pub fn error_json(level: Level, tf: TimeFormat, message: &str) -> String {
     let ts = format_rfc3339(local_now(), tf == TimeFormat::Usecs);
-    let mut out = String::with_capacity(message.len() + 96);
+    let redacted = redact_uris_in_text(message);
+    let mut out = String::with_capacity(redacted.len() + 96);
     out.push_str("{\"timestamp\":");
     push_json_str(&mut out, &ts);
     out.push_str(",\"log_type\":\"error\",\"level\":");
     push_json_str(&mut out, level.as_str());
     out.push_str(",\"message\":");
-    push_json_str(&mut out, message);
+    push_json_str(&mut out, &redacted);
     out.push('}');
     out
 }
 
 /// `cupsdLogRequest()` — common log format + `op-name status-name` tail.
+///
+/// Redacts URI userinfo/query/fragment credentials (`CRYPTO-22`) and escapes
+/// spaces/quotes/controls in all CLF tokens (`BUG-38`).
 #[must_use]
 #[allow(clippy::too_many_arguments)] // fixed cupsdLogRequest signature
 pub fn access_line(
@@ -793,23 +886,24 @@ pub fn access_line(
         || datetime(tf),
         |t| format_datetime(t.to_offset(local_offset_at(t.unix_timestamp())), tf),
     );
+    let redacted_uri = redact_uri(uri);
     format!(
         "{} - {} {} \"{} {} HTTP/{}.{}\" {} {} {} {}",
-        sanitize(host),
-        user.map_or_else(|| "-".to_string(), sanitize),
+        sanitize_clf_token(host),
+        user.map_or_else(|| "-".to_string(), sanitize_clf_token),
         ts,
-        sanitize(method),
-        encode_uri(uri),
+        sanitize_clf_token(method),
+        encode_uri(&redacted_uri),
         version.0,
         version.1,
         code,
         bytes,
-        sanitize(op_name),
-        sanitize(status_name)
+        sanitize_clf_token(op_name),
+        sanitize_clf_token(status_name)
     )
 }
 
-/// Structured JSON equivalent of [`access_line`].
+/// Structured JSON equivalent of [`access_line`] (redacts URI credentials, `CRYPTO-22`).
 #[must_use]
 #[allow(clippy::too_many_arguments)]
 pub fn access_json(
@@ -829,6 +923,7 @@ pub fn access_json(
         t.to_offset(local_offset_at(t.unix_timestamp()))
     });
     let ts = format_rfc3339(raw_ts, tf == TimeFormat::Usecs);
+    let redacted_uri = redact_uri(uri);
     let mut out = String::with_capacity(256);
     out.push_str("{\"timestamp\":");
     push_json_str(&mut out, &ts);
@@ -842,7 +937,7 @@ pub fn access_json(
     out.push_str(",\"method\":");
     push_json_str(&mut out, method);
     out.push_str(",\"uri\":");
-    push_json_str(&mut out, uri);
+    push_json_str(&mut out, &redacted_uri);
     let _ = write!(
         out,
         ",\"http_version\":\"{}.{}\",\"status\":{},\"bytes\":{},\"operation\":",
@@ -890,10 +985,10 @@ pub fn page_line(
     tf: TimeFormat,
 ) -> String {
     let mut parts = page.split_whitespace();
-    let number = sanitize(parts.next().unwrap_or("1"));
+    let number = sanitize_clf_token(parts.next().unwrap_or("1"));
     let copies: i32 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(1);
-    let clean_printer = sanitize(printer);
-    let clean_user = user.map_or_else(|| "-".to_string(), sanitize);
+    let clean_printer = sanitize_clf_token(printer);
+    let clean_user = user.map_or_else(|| "-".to_string(), sanitize_clf_token);
 
     let mut out = String::with_capacity(256);
     let mut it = format.chars().peekable();
@@ -973,9 +1068,9 @@ fn append_page_attr(out: &mut String, name: &str, job_attrs: &[Attribute]) {
             | Value::UriScheme(t)
             | Value::Charset(t)
             | Value::NaturalLanguage(t)
-            | Value::MimeMediaType(t) => out.push_str(&sanitize(&t.as_str())),
+            | Value::MimeMediaType(t) => out.push_str(&sanitize_clf_token(&t.as_str())),
             Value::TextWithLanguage { text, .. } | Value::NameWithLanguage { text, .. } => {
-                out.push_str(&sanitize(&text.as_str()));
+                out.push_str(&sanitize_clf_token(&text.as_str()));
             }
             _ => out.push('-'),
         }
@@ -1154,9 +1249,11 @@ fn sanitize_audit_value(input: &str) -> String {
 }
 
 /// Redact credentials in standalone URIs or URIs embedded within prose text
-/// (`scheme://user:pass@host`, schemeless `//user:pass@host`, bare
-/// `user:pass@host`, and credential query/fragment parameters).
-fn redact_uris_in_text(text: &str) -> String {
+/// (`scheme://user:pass@host`, `scheme:/user:pass@host`, schemeless
+/// `//user:pass@host`, bare `user:pass@host`, and credential query/fragment
+/// parameters, `CRYPTO-22`).
+#[must_use]
+pub fn redact_uris_in_text(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut tok_start: Option<usize> = None;
     for (idx, ch) in text.char_indices() {
@@ -1176,40 +1273,79 @@ fn redact_uris_in_text(text: &str) -> String {
 }
 
 fn redact_token(tok: &str) -> String {
-    let lead = tok
-        .bytes()
-        .take_while(|&b| matches!(b, b'\'' | b'"' | b'(' | b'<'))
-        .count();
-    let rest = &tok[lead..];
-    let trail = rest
-        .bytes()
-        .rev()
-        .take_while(|&b| matches!(b, b'\'' | b'"' | b')' | b'>' | b',' | b'.'))
-        .count();
-    let inner_end = rest.len().saturating_sub(trail);
-    let inner = &rest[..inner_end];
-    if inner.is_empty() {
-        return tok.to_string();
-    }
-    let redacted =
-        if let Some(bracketed) = inner.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-            format!("[{}]", redact_token(bracketed))
-        } else if let Some((k, v)) = inner.split_once('=') {
+    // BUG-37: Purely iterative wrapper peeling eliminates unbounded recursion
+    // stack overflow on deeply nested `[...]` or `k=k=...` tokens.
+    let mut prefixes: Vec<&str> = Vec::new();
+    let mut suffixes: Vec<&str> = Vec::new();
+    let mut cur = tok;
+
+    loop {
+        let lead = cur
+            .bytes()
+            .take_while(|&b| matches!(b, b'\'' | b'"' | b'(' | b'<'))
+            .count();
+        if lead > 0 {
+            prefixes.push(&cur[..lead]);
+            cur = &cur[lead..];
+        }
+        let trail = cur
+            .bytes()
+            .rev()
+            .take_while(|&b| matches!(b, b'\'' | b'"' | b')' | b'>' | b',' | b'.'))
+            .count();
+        if trail > 0 {
+            let split = cur.len() - trail;
+            suffixes.push(&cur[split..]);
+            cur = &cur[..split];
+        }
+        if cur.is_empty() {
+            break;
+        }
+        if let Some(bracketed) = cur.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            prefixes.push("[");
+            suffixes.push("]");
+            cur = bracketed;
+            continue;
+        }
+        if let Some((k, v)) = cur.split_once('=') {
             // Preserve `key=URI`, `key="URI"`, `key='//...'`, `key=[URI]` prefixes without
             // interfering with query-string `=` or `user:p=ss@host` (which have `/`, `?`, `#`, `:`).
             if !k.is_empty() && !k.contains(['/', '?', '#', ':']) {
-                format!("{k}={}", redact_token(v))
-            } else {
-                redact_uri(inner)
+                prefixes.push(&cur[..=k.len()]);
+                cur = v;
+                continue;
             }
-        } else {
-            redact_uri(inner)
-        };
-    let mut out = String::with_capacity(lead + redacted.len() + trail);
-    out.push_str(&tok[..lead]);
+        }
+        break;
+    }
+
+    let redacted = if cur.is_empty() {
+        String::new()
+    } else {
+        redact_uri(cur)
+    };
+
+    let total_len: usize = prefixes.iter().map(|s| s.len()).sum::<usize>()
+        + redacted.len()
+        + suffixes.iter().map(|s| s.len()).sum::<usize>();
+    let mut out = String::with_capacity(total_len);
+    for p in prefixes {
+        out.push_str(p);
+    }
     out.push_str(&redacted);
-    out.push_str(&rest[inner_end..]);
+    for s in suffixes.into_iter().rev() {
+        out.push_str(s);
+    }
     out
+}
+
+fn is_valid_uri_scheme(s: &str) -> bool {
+    let mut bytes = s.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    first.is_ascii_alphabetic()
+        && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
 }
 
 fn is_valid_host_port(hp: &str) -> bool {
@@ -1247,11 +1383,62 @@ fn is_valid_host_port(hp: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
 }
 
-fn find_valid_host_at(rest: &str) -> Option<usize> {
+fn find_any_valid_at(rest: &str) -> Option<usize> {
     for (at, _) in rest.rmatch_indices('@') {
+        let before = &rest[..at];
         let after = &rest[at + 1..];
         let hp = after.split(['/', '?', '#']).next().unwrap_or("");
-        if is_valid_host_port(hp) {
+        if !is_valid_host_port(hp) {
+            continue;
+        }
+        if let Some(q) = before.rfind('?') {
+            let in_q = &before[q + 1..];
+            if !in_q.contains('#') && in_q.contains('=') {
+                let after_before_q = after.split(['?', '#']).next().unwrap_or("");
+                if before[..q].contains('@') || !after_before_q.contains('/') {
+                    continue;
+                }
+            }
+        }
+        return Some(at);
+    }
+    None
+}
+
+/// Detect passwords containing `/`, `?`, or `#` whose prefix looks like a valid
+/// `user:numeric_port` authority (e.g. `ipp://alice:1234/secret@host/ipp`,
+/// `ipp://alice:1234?secret@host/ipp`, `ipp://user:1234/56@[::1]:631/ipp/print`),
+/// without false-positiving on benign path/query emails like
+/// `ipp://host.local:631/users/alice@example.com` (`CRYPTO-22`).
+fn find_tail_userinfo_at(rest: &str, auth_end: usize) -> Option<usize> {
+    let cand_auth = &rest[..auth_end];
+    let auth_looks_like_user_pass = cand_auth.contains(':') && !cand_auth.starts_with('[');
+    for (at, _) in rest.rmatch_indices('@') {
+        if at <= auth_end {
+            break;
+        }
+        let between = &rest[auth_end..at];
+        let after = &rest[at + 1..];
+        let hp = after.split(['/', '?', '#']).next().unwrap_or("");
+        if !is_valid_host_port(hp) {
+            continue;
+        }
+        let after_before_qf = after.split(['?', '#']).next().unwrap_or("");
+        let has_slash_after = after_before_qf.contains('/');
+        let suspicious = if let Some(hash_idx) = between.find('#') {
+            has_slash_after
+                || between[hash_idx + 1..].contains(':')
+                || (hash_idx == 0 && auth_looks_like_user_pass)
+        } else if let Some(q_idx) = between.find('?') {
+            let in_q = &between[q_idx + 1..];
+            !in_q.contains('=')
+                && (between.contains(':')
+                    || has_slash_after
+                    || (q_idx == 0 && auth_looks_like_user_pass))
+        } else {
+            between.contains(':') || has_slash_after
+        };
+        if suspicious {
             return Some(at);
         }
     }
@@ -1260,28 +1447,25 @@ fn find_valid_host_at(rest: &str) -> Option<usize> {
 
 fn redact_authority_and_tail(rest: &str) -> String {
     let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let pre_qf_end = rest.find(['?', '#']).unwrap_or(rest.len());
     let authority = &rest[..auth_end];
-    let pre_qf = &rest[..pre_qf_end];
-    let path_part = &rest[auth_end..pre_qf_end];
     let tail = &rest[auth_end..];
-    let path_has_colon_at = path_part
-        .rfind('@')
-        .is_some_and(|at| path_part[..at].contains(':'));
 
-    if !authority.contains('@')
-        && !path_has_colon_at
-        && (authority.is_empty() || is_valid_host_port(authority))
-    {
+    if !authority.contains('@') && (authority.is_empty() || is_valid_host_port(authority)) {
+        if let Some(at) = find_tail_userinfo_at(rest, auth_end) {
+            return format!("***@{}", redact_tail(&rest[at + 1..]));
+        }
         return format!("{authority}{}", redact_tail(tail));
     }
-    if let Some(at) = find_valid_host_at(pre_qf) {
+    if let Some(at) = find_any_valid_at(rest) {
         return format!("***@{}", redact_tail(&rest[at + 1..]));
     }
     "<redacted>".to_string()
 }
 
-fn redact_uri(uri: &str) -> String {
+/// Redact embedded credentials (userinfo, sensitive query parameters, and
+/// sensitive fragments) from a URI string (`CRYPTO-22`).
+#[must_use]
+pub fn redact_uri(uri: &str) -> String {
     // Handle both standard `scheme://...` and prefixed `bad:scheme://...` forms
     // so credentials after `://` are always redacted regardless of leading prefix.
     if let Some((prefix, rest)) = uri.split_once("://") {
@@ -1292,6 +1476,21 @@ fn redact_uri(uri: &str) -> String {
     if let Some(rest) = uri.strip_prefix("//") {
         if !rest.starts_with('/') {
             return format!("//{}", redact_authority_and_tail(rest));
+        }
+    }
+    // CRYPTO-22: Single-slash `scheme:/user:pass@host/...` and `serial:/dev/...?...`.
+    if let Some((scheme, rest)) = uri.split_once(':') {
+        if is_valid_uri_scheme(scheme) && rest.starts_with('/') && !rest.starts_with("//") {
+            if let Some(at) = find_any_valid_at(rest) {
+                if rest[..at].contains(':') {
+                    return format!("{scheme}:/***@{}", redact_tail(&rest[at + 1..]));
+                }
+            }
+            let pre_qf = rest.split(['?', '#']).next().unwrap_or("");
+            if pre_qf.contains(':') && pre_qf.contains('@') {
+                return format!("{scheme}:<redacted>");
+            }
+            return format!("{scheme}:{}", redact_tail(rest));
         }
     }
     if !uri.starts_with('/') {
@@ -1348,6 +1547,62 @@ fn next_query_delim(s: &str) -> Option<(usize, usize)> {
     None
 }
 
+fn plus_delim_len_at(bytes: &[u8], i: usize) -> Option<usize> {
+    if bytes[i] == b'+' {
+        Some(1)
+    } else if bytes[i] == b'%'
+        && i + 2 < bytes.len()
+        && bytes[i + 1] == b'2'
+        && matches!(bytes[i + 2], b'b' | b'B')
+    {
+        Some(3)
+    } else {
+        None
+    }
+}
+
+fn rfind_plus_delim(s: &str) -> Option<(usize, usize)> {
+    let bytes = s.as_bytes();
+    let mut last = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        if let Some(len) = plus_delim_len_at(bytes, i) {
+            last = Some((i, len));
+            i += len;
+        } else {
+            i += 1;
+        }
+    }
+    last
+}
+
+fn is_valid_param_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'%' | b'[' | b']')
+        })
+}
+
+fn find_next_plus_kv_delim(s: &str) -> Option<(usize, usize)> {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if let Some(dlen) = plus_delim_len_at(bytes, i) {
+            let rest = &s[i + dlen..];
+            if let Some((eq_pos, _)) = find_kv_eq(rest) {
+                let next_key = &rest[..eq_pos];
+                if is_valid_param_key(next_key) {
+                    return Some((i, dlen));
+                }
+            }
+            i += dlen;
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
 fn find_kv_eq(seg: &str) -> Option<(usize, usize)> {
     let bytes = seg.as_bytes();
     let mut i = 0;
@@ -1367,6 +1622,46 @@ fn find_kv_eq(seg: &str) -> Option<(usize, usize)> {
     None
 }
 
+/// Redact one `&`/`;`-delimited query segment, supporting `+`/`%2B`-delimited
+/// parameters (e.g. `serial:/dev/ttyS0?baud=9600+password=secret+bits=8`) while
+/// NEVER terminating an already-sensitive parameter value at `+`/`%2B` so
+/// Base64/complex secrets like `?token=abc+x=SECRET_SUFFIX` never leak their
+/// tail (`CRYPTO-22`).
+fn redact_query_segment(seg: &str, out: &mut String) {
+    let mut pos = 0;
+    while pos < seg.len() {
+        let rem = &seg[pos..];
+        let Some((eq_idx, eq_len)) = find_kv_eq(rem) else {
+            out.push_str(rem);
+            break;
+        };
+        let key_cand = &rem[..eq_idx];
+        let eq_tok = &rem[eq_idx..eq_idx + eq_len];
+        let after_eq = &rem[eq_idx + eq_len..];
+        let key = if let Some((sub_off, dlen)) = rfind_plus_delim(key_cand) {
+            out.push_str(&key_cand[..sub_off + dlen]);
+            &key_cand[sub_off + dlen..]
+        } else {
+            key_cand
+        };
+        out.push_str(key);
+        out.push_str(eq_tok);
+        if is_sensitive_query_key(key) {
+            // Fail closed: consume the entire rest of this `&`/`;`-delimited
+            // segment without splitting on `+`/`%2B` inside the secret value.
+            out.push_str("***");
+            break;
+        }
+        if let Some((plus_off, dlen)) = find_next_plus_kv_delim(after_eq) {
+            out.push_str(&after_eq[..plus_off + dlen]);
+            pos += eq_idx + eq_len + plus_off + dlen;
+        } else {
+            out.push_str(after_eq);
+            break;
+        }
+    }
+}
+
 fn redact_query(query: &str) -> String {
     let mut out = String::with_capacity(query.len());
     let mut rem = query;
@@ -1375,18 +1670,7 @@ fn redact_query(query: &str) -> String {
             Some((idx, dlen)) => (&rem[..idx], &rem[idx..idx + dlen], Some(&rem[idx + dlen..])),
             None => (rem, "", None),
         };
-        if let Some((eq_idx, eq_len)) = find_kv_eq(seg) {
-            let key = &seg[..eq_idx];
-            if is_sensitive_query_key(key) {
-                out.push_str(key);
-                out.push_str(&seg[eq_idx..eq_idx + eq_len]);
-                out.push_str("***");
-            } else {
-                out.push_str(seg);
-            }
-        } else {
-            out.push_str(seg);
-        }
+        redact_query_segment(seg, &mut out);
         out.push_str(delim);
         match next {
             Some(rest) => rem = rest,
@@ -1423,18 +1707,9 @@ fn percent_decode_lossy(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn is_sensitive_query_key(raw_key: &str) -> bool {
-    let decoded = percent_decode_lossy(raw_key);
-    let norm: String = decoded
-        .chars()
-        .filter(char::is_ascii_alphanumeric)
-        .map(|c| c.to_ascii_lowercase())
-        .collect();
-    if norm.is_empty() {
-        return false;
-    }
+fn matches_sensitive_norm(norm: &str) -> bool {
     matches!(
-        norm.as_str(),
+        norm,
         "password"
             | "passwd"
             | "pass"
@@ -1462,6 +1737,7 @@ fn is_sensitive_query_key(raw_key: &str) -> bool {
             | "credentials"
             | "credential"
             | "cred"
+            | "creds"
             | "key"
             | "apikey"
             | "accesskey"
@@ -1470,12 +1746,16 @@ fn is_sensitive_query_key(raw_key: &str) -> bool {
             | "encryptionkey"
             | "sig"
             | "signature"
+            | "hmac"
+            | "oauth"
             | "login"
             | "userinfo"
+            | "userpass"
             | "session"
             | "sessionid"
             | "sid"
             | "cookie"
+            | "community"
     ) || norm.ends_with("password")
         || norm.ends_with("passwd")
         || norm.ends_with("pwd")
@@ -1484,15 +1764,36 @@ fn is_sensitive_query_key(raw_key: &str) -> bool {
         || norm.ends_with("token")
         || norm.ends_with("key")
         || norm.ends_with("passphrase")
+        || norm.ends_with("passcode")
         || norm.ends_with("sig")
         || norm.ends_with("signature")
         || norm.ends_with("auth")
         || norm.ends_with("cred")
         || norm.ends_with("credential")
         || norm.ends_with("credentials")
+        || norm.ends_with("login")
+        || norm.ends_with("userinfo")
         || norm.ends_with("cookie")
         || norm.ends_with("session")
         || norm.ends_with("sessionid")
+        || norm.ends_with("community")
+}
+
+fn is_sensitive_query_key(raw_key: &str) -> bool {
+    let decoded = percent_decode_lossy(raw_key);
+    let norm: String = decoded
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    if norm.is_empty() {
+        return false;
+    }
+    if matches_sensitive_norm(&norm) {
+        return true;
+    }
+    let trimmed = norm.trim_end_matches(|c: char| c.is_ascii_digit());
+    !trimmed.is_empty() && matches_sensitive_norm(trimmed)
 }
 
 /// High-level scheduler logger combining `error_log`, `access_log`, `page_log`,
@@ -1613,17 +1914,29 @@ impl Logger {
         target.write_audit(event, self.format)
     }
 
-    /// Reopen all file-backed sinks (for `SIGHUP`).
+    /// Reopen all file-backed sinks (for `SIGHUP`), attempting every sink
+    /// without short-circuiting on the first error (`BUG-39`).
     pub fn reopen_all(&self) -> io::Result<()> {
-        self.error.reopen()?;
-        self.access.reopen()?;
+        let mut first_err: Option<io::Error> = None;
+        let mut record = |res: io::Result<()>| {
+            if let Err(e) = res {
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
+        };
+        record(self.error.reopen());
+        record(self.access.reopen());
         if let Some(p) = &self.page {
-            p.reopen()?;
+            record(p.reopen());
         }
         if let Some(a) = &self.audit {
-            a.reopen()?;
+            record(a.reopen());
         }
-        Ok(())
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 }
 
@@ -2299,5 +2612,390 @@ mod tests {
         assert!(!is_valid_host_port("[not-v6]"));
         assert!(!is_valid_host_port("a:b:c"));
         assert!(!is_sensitive_query_key("___"));
+    }
+
+    #[test]
+    fn bug_37_redact_token_deep_nesting_does_not_overflow_stack() {
+        // Run with a modest 2 MiB stack to prove zero recursive stack growth.
+        let handle = std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(|| {
+                let depth = 50_000;
+                let mut nested_brackets = String::with_capacity(depth * 2 + 32);
+                for _ in 0..depth {
+                    nested_brackets.push('[');
+                }
+                nested_brackets.push_str("ipp://alice:pw99@host.local/ipp");
+                for _ in 0..depth {
+                    nested_brackets.push(']');
+                }
+                let out_brackets = redact_uris_in_text(&nested_brackets);
+                assert!(!out_brackets.contains("pw99"));
+                assert!(out_brackets.contains("ipp://***@host.local/ipp"));
+
+                let mut nested_kv = "a=".repeat(depth);
+                nested_kv.push_str("https://bob:topsecret@host.local/p?token=tok1");
+                let ev = AuditEvent {
+                    timestamp: None,
+                    actor: "anon",
+                    peer_ip: "127.0.0.1",
+                    auth_method: "none",
+                    operation: "Print-Job",
+                    target: &nested_kv,
+                    outcome: AuditOutcome::Denied,
+                    detail: &nested_brackets,
+                };
+                let txt = audit_event_text(&ev);
+                let js = audit_event_json(&ev);
+                for out in [txt, js] {
+                    assert!(!out.contains("topsecret"));
+                    assert!(!out.contains("tok1"));
+                    assert!(!out.contains("pw99"));
+                }
+            })
+            .unwrap();
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn crypto_22_redaction_access_error_numeric_prefix_single_slash_plus_community() {
+        let fixed = time::OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap();
+
+        // 1. access_line & access_json redact userinfo, query, fragment, and community.
+        let raw_uri =
+            "http://alice:pw123@host.local/printers/lp?token=tok9&community=priv_ro&copies=2#api_key=k77";
+        let acc_txt = access_line(
+            "127.0.0.1",
+            Some("alice"),
+            TimeFormat::Standard,
+            "POST",
+            raw_uri,
+            (1, 1),
+            200,
+            10,
+            "Print-Job",
+            "successful-ok",
+            Some(fixed),
+        );
+        let acc_js = access_json(
+            "127.0.0.1",
+            Some("alice"),
+            TimeFormat::Standard,
+            "POST",
+            raw_uri,
+            (1, 1),
+            200,
+            10,
+            "Print-Job",
+            "successful-ok",
+            Some(fixed),
+        );
+        for out in [acc_txt, acc_js] {
+            for secret in ["pw123", "tok9", "priv_ro", "k77"] {
+                assert!(!out.contains(secret), "leaked {secret:?} in {out}");
+            }
+            assert!(out.contains("copies=2"));
+        }
+
+        // 2. error_line & error_json redact embedded URIs.
+        let err_msg = "failed connecting to snmp://printer.local/?community=private123&version=2c and ipp://bob:hunter2@host/ipp";
+        for out in [
+            error_line(Level::Error, TimeFormat::Standard, err_msg),
+            error_json(Level::Error, TimeFormat::Standard, err_msg),
+        ] {
+            assert!(!out.contains("private123"));
+            assert!(!out.contains("hunter2"));
+            assert!(out.contains("version=2c"));
+        }
+
+        // 3. Numeric password prefix bypasses (`/`, `?`, `#`, IPv6).
+        assert_eq!(
+            redact_uri("ipp://alice:1234/secret@host/ipp"),
+            "ipp://***@host/ipp"
+        );
+        assert_eq!(
+            redact_uri("ipp://alice:1234?secret@host/ipp"),
+            "ipp://***@host/ipp"
+        );
+        assert_eq!(
+            redact_uri("ipp://alice:1234#secret@host/ipp"),
+            "ipp://***@host/ipp"
+        );
+        assert_eq!(redact_uri("ipp://alice:1234?secret@host"), "ipp://***@host");
+        assert_eq!(
+            redact_uri("ipp://user:1234/56@[::1]:631/ipp/print"),
+            "ipp://***@[::1]:631/ipp/print"
+        );
+        // Benign path/query email addresses stay intact.
+        assert_eq!(
+            redact_uri("ipp://host.local:631/users/alice@example.com"),
+            "ipp://host.local:631/users/alice@example.com"
+        );
+        assert_eq!(
+            redact_uri("ipp://host.local:631/p?email=alice@example.com"),
+            "ipp://host.local:631/p?email=alice@example.com"
+        );
+
+        // 4. Single-slash `scheme:/user:pass@host` bypass.
+        assert_eq!(redact_uri("ipp:/alice:secret@host/p"), "ipp:/***@host/p");
+        assert_eq!(
+            redact_uri("http:/alice:1234/secret@host/p"),
+            "http:/***@host/p"
+        );
+
+        // 5. `+`-delimited `serial:` params AND non-termination of sensitive values at `+`/`%2B`.
+        let serial_redacted = redact_uri("serial:/dev/ttyS0?baud=9600+password=secret+bits=8");
+        assert!(
+            !serial_redacted.contains("secret"),
+            "leaked in {serial_redacted}"
+        );
+        assert!(serial_redacted.starts_with("serial:/dev/ttyS0?baud=9600+password=***"));
+
+        assert_eq!(
+            redact_uri("https://host/p?token=abc+x=SECRET_SUFFIX&copies=2"),
+            "https://host/p?token=***&copies=2"
+        );
+        assert_eq!(
+            redact_uri("https://host/p?token=abc%2Bx=SECRET_SUFFIX&copies=2"),
+            "https://host/p?token=***&copies=2"
+        );
+
+        // 6. SNMP `community`, `*community`, and trailing-digit keys.
+        assert_eq!(
+            redact_uri("snmp://printer/?community=private123&version=2c"),
+            "snmp://printer/?community=***&version=2c"
+        );
+        assert_eq!(
+            redact_uri("snmp://printer/?snmp_community=ro_secret&password2=pw2"),
+            "snmp://printer/?snmp_community=***&password2=***"
+        );
+    }
+
+    #[test]
+    fn bug_38_log_injection_ansi_c1_unicode_and_clf_columns() {
+        // 1. Sink::write sanitizes ANSI escapes, C0, DEL, C1 (\u{0085}, \u{009b}),
+        //    and Unicode \u{2028}/\u{2029} even with no \r, \n, or \0 present.
+        let dir = temp_path("bug38");
+        let log_path = dir.join("err.log");
+        let sink = Sink::file(&log_path);
+        assert!(sink.write("ansi\x1b[31mred\x7fdel\u{0085}nel\u{009b}csi\u{2028}ls\u{2029}ps"));
+        let disk = std::fs::read_to_string(&log_path).unwrap();
+        assert!(!disk.contains('\x1b'));
+        assert!(!disk.contains('\x7f'));
+        assert!(!disk.contains('\u{0085}'));
+        assert!(!disk.contains('\u{009b}'));
+        assert!(!disk.contains('\u{2028}'));
+        assert!(!disk.contains('\u{2029}'));
+        assert!(disk.contains("\\x1b[31mred\\x7fdel\\u{0085}nel\\u{009b}csi\\u{2028}ls\\u{2029}ps"));
+
+        // 2. JSON output escapes C1 controls (\u{0080}..=\u{009f}).
+        let js = error_json(Level::Warn, TimeFormat::Standard, "x\u{0085}y\u{009b}z");
+        assert!(!js.contains('\u{0085}'));
+        assert!(!js.contains('\u{009b}'));
+        assert!(js.contains("x\\u0085y\\u009bz"));
+
+        // 3. access_line escapes spaces and quotes in CLF tokens so columns cannot be forged.
+        let fixed = time::OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap();
+        let acc = access_line(
+            "127.0.0.1 evil",
+            Some("alice \"admin\""),
+            TimeFormat::Standard,
+            "POST \"FAKE",
+            "/printers/lp",
+            (1, 1),
+            200,
+            10,
+            "Print-Job forged",
+            "ok \"status\"",
+            Some(fixed),
+        );
+        assert!(acc.starts_with("127.0.0.1%20evil - alice%20%22admin%22 ["));
+        assert!(acc.contains("\"POST%20%22FAKE /printers/lp HTTP/1.1\""));
+        assert!(acc.ends_with("Print-Job%20forged ok%20%22status%22"));
+
+        // 4. page_line escapes spaces and quotes in printer, user, and %{attr} tokens.
+        let attrs = vec![
+            Attribute::new(
+                "job-billing",
+                tags::TEXT,
+                vec![Value::Text(Text::from("acct \"forged\" col"))],
+            ),
+            Attribute::new(
+                "media",
+                tags::KEYWORD,
+                vec![Value::Keyword(Text::from("a4 extra"))],
+            ),
+        ];
+        let pg = page_line(
+            "%p %u %j %P %C %{job-billing} %{media}",
+            "my printer",
+            Some("bob \"root\""),
+            9,
+            "1 2",
+            &attrs,
+            TimeFormat::Standard,
+        );
+        assert_eq!(
+            pg,
+            "my%20printer bob%20%22root%22 9 1 2 acct%20%22forged%22%20col a4%20extra"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bug_39_fifo_no_deadlock_rotation_failure_copytruncate_and_reopen_all() {
+        let dir = temp_path("bug39");
+
+        // 1. FIFO at log path returns false immediately (never deadlocks under mutex).
+        #[cfg(unix)]
+        {
+            let fifo = dir.join("trap.fifo");
+            let status = std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .expect("mkfifo should exist on unix");
+            assert!(status.success());
+            let start = std::time::Instant::now();
+            assert!(!Sink::file(&fifo).write("never block"));
+            assert!(start.elapsed() < std::time::Duration::from_millis(500));
+        }
+
+        // 2. Failed rotation retains active file instead of blackholing logs permanently.
+        let log_path = dir.join("rot.log");
+        let backup_dir = dir.join("rot.log.O");
+        std::fs::create_dir_all(&backup_dir).unwrap();
+        std::fs::write(backup_dir.join("blocker"), b"non-empty").unwrap();
+        let sink = Sink::file(&log_path).with_max_size(40);
+        assert!(sink.write("first line twenty-five!!"));
+        // Second line exceeds max_size=40; rename to non-empty dir fails, but write MUST succeed!
+        assert!(sink.write("second line still logged!"));
+        assert!(sink.write("third line also logged!!"));
+        let text = std::fs::read_to_string(&log_path).unwrap();
+        assert!(text.contains("first line"));
+        assert!(text.contains("second line still logged!"));
+        assert!(text.contains("third line also logged!!"));
+
+        // 3. Reconciles st.size against external copytruncate so rotation is not spurious.
+        let trunc_path = dir.join("trunc.log");
+        let trunc_sink = Sink::file(&trunc_path).with_max_size(60);
+        assert!(trunc_sink.write("12345678901234567890123456789012345")); // 36 bytes
+        std::fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(&trunc_path)
+            .unwrap();
+        assert!(trunc_sink.write("abcdefghijklmnopqrstuvwxyz012345678")); // 36 bytes after truncate
+        assert!(
+            !dir.join("trunc.log.O").exists(),
+            "should not rotate after external copytruncate"
+        );
+
+        // 4. Logger::reopen_all attempts every sink even when the first sink fails.
+        let acc_path = dir.join("access.log");
+        let audit_path = dir.join("audit.log");
+        let bad_dir = dir.join("error_is_a_dir");
+        std::fs::create_dir_all(&bad_dir).unwrap();
+        let logger = Logger {
+            error: Sink::file(&bad_dir),
+            access: Sink::file(&acc_path),
+            page: None,
+            audit: Some(Sink::file(&audit_path)),
+            error_level: LogLevelFilter::Info,
+            access_level: AccessLogLevel::All,
+            time_format: TimeFormat::Standard,
+            format: LogFormat::Text,
+        };
+        assert!(logger.log_access(
+            AccessCategory::Query,
+            "127.0.0.1",
+            None,
+            "GET",
+            "/before",
+            (1, 1),
+            200,
+            1,
+            "-",
+            "-",
+            None,
+        ));
+        assert!(logger.log_audit(&AuditEvent {
+            timestamp: None,
+            actor: "root",
+            peer_ip: "unix",
+            auth_method: "peercred",
+            operation: "Test",
+            target: "before",
+            outcome: AuditOutcome::Success,
+            detail: "before",
+        }));
+        std::fs::rename(&acc_path, dir.join("access.log.1")).unwrap();
+        std::fs::rename(&audit_path, dir.join("audit.log.1")).unwrap();
+        // First sink (error -> directory) fails, yet access & audit MUST still be reopened!
+        assert!(logger.reopen_all().is_err());
+        assert!(acc_path.exists());
+        assert!(audit_path.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bug_95_tz_caching_parent_dir_rejection_nofollow_and_size_cap() {
+        let dir = temp_path("bug95");
+        // Distinct custom offset (+03:45 winter, +04:45 summer) that cannot match host TZ.
+        let tzif = build_minimal_tzif_v2(
+            &[(1_000_000, 1), (2_000_000, 0)],
+            &[(13_500, 0), (17_100, 1)],
+        );
+        let winter = time::UtcOffset::from_hms(3, 45, 0).unwrap();
+        let summer = time::UtcOffset::from_hms(4, 45, 0).unwrap();
+
+        // 1. Cached TZif survives deletion of the on-disk file and still evaluates DST transitions.
+        let tz_file = dir.join("cached.tzif");
+        std::fs::write(&tz_file, &tzif).unwrap();
+        let tz_key = format!(":{}", tz_file.display());
+        assert_eq!(local_offset_at_with_tz(500_000, Some(&tz_key)), winter);
+        std::fs::remove_file(&tz_file).unwrap();
+        assert_eq!(local_offset_at_with_tz(1_500_000, Some(&tz_key)), summer);
+
+        // 2. Path with `..` component is rejected (never reads the file).
+        let sub = dir.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let trav_target = dir.join("trav.tzif");
+        std::fs::write(&trav_target, &tzif).unwrap();
+        let trav_key = format!(":{}/../trav.tzif", sub.display());
+        assert_ne!(local_offset_at_with_tz(500_000, Some(&trav_key)), winter);
+
+        // 3. Symlink TZif path is rejected via O_NOFOLLOW.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let link = dir.join("link.tzif");
+            symlink(&trav_target, &link).unwrap();
+            let link_key = format!(":{}", link.display());
+            assert_ne!(local_offset_at_with_tz(500_000, Some(&link_key)), winter);
+
+            // 4. FIFO TZif path returns immediately without blocking.
+            let fifo = dir.join("tz.fifo");
+            let status = std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            let fifo_key = format!(":{}", fifo.display());
+            let start = std::time::Instant::now();
+            let _ = local_offset_at_with_tz(500_000, Some(&fifo_key));
+            assert!(start.elapsed() < std::time::Duration::from_millis(500));
+        }
+
+        // 5. File exceeding MAX_TZIF_BYTES (64 KiB) is rejected.
+        let oversized_path = dir.join("huge.tzif");
+        let mut huge = tzif;
+        huge.resize(usize::try_from(MAX_TZIF_BYTES).unwrap() + 1024, 0);
+        std::fs::write(&oversized_path, &huge).unwrap();
+        let huge_key = format!(":{}", oversized_path.display());
+        assert_ne!(local_offset_at_with_tz(500_000, Some(&huge_key)), winter);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

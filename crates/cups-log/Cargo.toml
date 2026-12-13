@@ -16,4 +16,5 @@ workspace = true
 
 [dependencies]
 ipp-codec = { path = "../ipp-codec", version = "0.1.2" }
+sys = { path = "../sys", package = "yindle-sys", version = "0.1.2" }
 time = { version = "0.3", features = ["local-offset", "formatting"] }

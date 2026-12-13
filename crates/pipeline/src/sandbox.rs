@@ -407,12 +407,18 @@ fn push_cups_landlock_rules(
     }
 
     // Writable scratch / temp / cache directories.
-    let temp_dir = ctx
-        .temp_dir
-        .clone()
-        .filter(|p| is_clean_abs_rule_path(p))
-        .unwrap_or_else(|| PathBuf::from("/tmp"));
-    push_clean_rule(rules, temp_dir, landlock_access::READ_WRITE);
+    // BUG-118: Fail closed when an explicit `temp_dir` is unclean (do NOT fall
+    // back to granting READ_WRITE on `/tmp`). Only default to `/tmp` when `None`.
+    match ctx.temp_dir {
+        Some(ref p) => {
+            if is_clean_abs_rule_path(p) {
+                push_clean_rule(rules, p.clone(), landlock_access::READ_WRITE);
+            }
+        }
+        None => {
+            push_clean_rule(rules, PathBuf::from("/tmp"), landlock_access::READ_WRITE);
+        }
+    }
     if let Some(ref cache_dir) = ctx.cache_dir {
         push_clean_rule(
             rules,
@@ -428,11 +434,10 @@ fn push_cups_landlock_rules(
         push_clean_rule(rules, p.clone(), landlock_access::READ_WRITE);
     }
 
-    // SBX-02: Narrow backend `/dev` write/ioctl access strictly to resolved,
-    // allowlisted target printer device node(s) — NEVER blanket `/dev`.
-    if is_backend
-        && (ctx.allow_device_write || ctx.device_uri.is_some() || !ctx.device_paths.is_empty())
-    {
+    // SBX-02 / BUG-118: Narrow backend `/dev` write/ioctl access strictly to
+    // resolved, allowlisted target printer device node(s) ONLY when
+    // `ctx.allow_device_write` is explicitly enabled — NEVER blanket `/dev`.
+    if is_backend && ctx.allow_device_write {
         let mut dev_targets: Vec<PathBuf> = Vec::new();
         if let Some(ref uri) = ctx.device_uri {
             dev_targets.extend(resolve_backend_device_paths(uri));
@@ -481,6 +486,88 @@ pub const fn sandbox_profile_name_for_stage(
         (Sandboxing::Strict, true, false) => "strict-backend",
         (Sandboxing::Strict, true, true) => "strict-net-backend",
     }
+}
+
+/// Return `true` if `cfg` specifies custom `cups-exec` profile overrides beyond
+/// built-in named profile defaults (`umask`, `rlimits`, `extra_read_paths`, or
+/// `extra_write_paths`).
+#[must_use]
+pub fn has_custom_cups_exec_profile_overrides(cfg: &SandboxConfig) -> bool {
+    cfg.umask != DEFAULT_FILTER_UMASK
+        || cfg.rlimits != Some(Rlimits::filter_default())
+        || !cfg.extra_read_paths.is_empty()
+        || !cfg.extra_write_paths.is_empty()
+}
+
+/// Render a `cups-exec` key=value profile file carrying all [`SandboxConfig`]
+/// overrides (`mode`, `require-landlock`, `umask`, `rlimit-*`, `allow-read`,
+/// `allow-write`) for `CRYPTO-13`.
+pub fn render_cups_exec_profile(
+    mode: Sandboxing,
+    is_backend: bool,
+    allow_network: bool,
+    cfg: &SandboxConfig,
+) -> io::Result<String> {
+    use std::fmt::Write as _;
+
+    let profile_name = sandbox_profile_name_for_stage(mode, is_backend, allow_network);
+    let mut out = String::new();
+    let _ = writeln!(out, "mode={profile_name}");
+    if cfg.require_landlock {
+        let _ = writeln!(out, "require-landlock=true");
+    }
+    let _ = writeln!(out, "umask=0o{:03o}", cfg.umask & 0o777);
+    if let Some(ref rl) = cfg.rlimits {
+        if let Some(v) = rl.cpu_secs {
+            let _ = writeln!(out, "rlimit-cpu={v}");
+        }
+        if let Some(v) = rl.address_space_bytes {
+            let _ = writeln!(out, "rlimit-as={v}");
+        }
+        if let Some(v) = rl.file_size_bytes {
+            let _ = writeln!(out, "rlimit-fsize={v}");
+        }
+        if let Some(v) = rl.nofile {
+            let _ = writeln!(out, "rlimit-nofile={v}");
+        }
+        if let Some(v) = rl.nproc {
+            let _ = writeln!(out, "rlimit-nproc={v}");
+        }
+        if let Some(v) = rl.core_bytes {
+            let _ = writeln!(out, "rlimit-core={v}");
+        }
+    }
+    for p in &cfg.extra_read_paths {
+        if !is_clean_abs_rule_path(p) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("unclean extra_read_paths entry: {}", p.display()),
+            ));
+        }
+        let s = p.to_str().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "non-UTF8 extra_read_paths entry",
+            )
+        })?;
+        let _ = writeln!(out, "allow-read={s}");
+    }
+    for p in &cfg.extra_write_paths {
+        if !is_clean_abs_rule_path(p) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("unclean extra_write_paths entry: {}", p.display()),
+            ));
+        }
+        let s = p.to_str().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "non-UTF8 extra_write_paths entry",
+            )
+        })?;
+        let _ = writeln!(out, "allow-write={s}");
+    }
+    Ok(out)
 }
 
 /// Build the `cups-exec` command-line argument vector:
@@ -655,6 +742,12 @@ pub fn apply_sandbox_with_ops<O: SandboxOps>(
             // degrade gracefully and still lock down NO_NEW_PRIVS + Landlock.
             privdrop_skipped_unprivileged = true;
         }
+    } else if eff_user == 0 && !is_backend && cfg.mode != Sandboxing::Off {
+        // CRYPTO-13: Never allow a sandboxed filter to remain uid 0 when `uid` is None.
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "refusing to execute sandboxed filter as uid 0 (root) without target uid",
+        ));
     }
 
     if !no_new_privs_applied && cfg.mode != Sandboxing::Off {
@@ -673,6 +766,16 @@ pub fn apply_sandbox_with_ops<O: SandboxOps>(
     let landlock_status = if cfg.mode == Sandboxing::Off {
         None
     } else {
+        // BUG-118: Fail closed if an explicit `temp_dir` is unclean rather than
+        // falling back to `/tmp`.
+        if let Some(ref td) = ctx.temp_dir {
+            if !is_clean_abs_rule_path(td) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("unclean temp_dir path: {}", td.display()),
+                ));
+            }
+        }
         let rules = build_landlock_rules(cfg.mode, is_backend, ctx);
         let status = ops.apply_landlock_with_net(&rules, net_policy)?;
         if status == LandlockStatus::Unsupported {

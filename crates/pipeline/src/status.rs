@@ -6,11 +6,15 @@
 //! per-line memory bound and delivers parsed [`StatusEvent`]s to callers.
 
 use std::io::{self, Read};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{mpsc, Arc};
 use std::thread::{self, JoinHandle};
 
 /// Hard maximum byte length of a single stderr status line (`CUPS_MAX_MESSAGE` protection).
 pub const MAX_STATBUF_LINE: usize = 8192;
+
+/// Default bounded capacity for internal pipeline stderr status channels (`BUG-15`).
+pub const DEFAULT_STATUS_CHANNEL_CAPACITY: usize = 1024;
 
 /// Severity level for CUPS stderr log lines.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -305,10 +309,12 @@ impl StatBuf {
         let mut count = 0usize;
 
         loop {
-            let n = reader.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
+            let n = match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            };
             for &b in &buf[..n] {
                 if b == b'\n' {
                     Self::emit_line(&mut line, &mut on_event);
@@ -344,7 +350,7 @@ impl StatBuf {
     }
 }
 
-/// Spawn a background reader thread pumping a child's stderr into `tx`.
+/// Spawn a background reader thread pumping a child's stderr into an unbounded `tx`.
 pub fn spawn_stderr_reader<R>(
     reader: R,
     stage: String,
@@ -364,5 +370,115 @@ where
                 raw,
             });
         });
+    })
+}
+
+/// Returns `true` for verbose `Debug`/`Debug2` log events that may be shed first
+/// under backpressure (`BUG-15`).
+#[must_use]
+const fn is_low_priority_event(event: &StatusEvent) -> bool {
+    matches!(
+        event,
+        StatusEvent::Log {
+            severity: LogSeverity::Debug | LogSeverity::Debug2,
+            ..
+        }
+    )
+}
+
+/// Returns `true` for structured control/accounting events (`STATE:`, `PAGE:`,
+/// `ATTR:`, `PPD:`) prioritized over verbose logs under backpressure (`BUG-15`).
+#[must_use]
+const fn is_structured_priority_event(event: &StatusEvent) -> bool {
+    matches!(
+        event,
+        StatusEvent::State(_) | StatusEvent::Page(_) | StatusEvent::Attr(_) | StatusEvent::Ppd(_)
+    )
+}
+
+/// Spawn a background reader thread pumping a child's stderr into a bounded
+/// [`mpsc::SyncSender`] without blocking (`BUG-15`).
+///
+/// Uses `try_send`, dropping excess `Debug`/`Debug2` lines immediately when the
+/// channel is full (incrementing `dropped`), while giving structured
+/// `STATE:`/`PAGE:`/`ATTR:`/`PPD:` events brief yield retries before shedding so
+/// active consumers can drain slots and un-drained `wait_all()` calls never deadlock.
+pub fn spawn_stderr_reader_bounded<R>(
+    reader: R,
+    stage: String,
+    is_backend: bool,
+    tx: mpsc::SyncSender<StatusMessage>,
+    dropped: Arc<AtomicU64>,
+) -> JoinHandle<()>
+where
+    R: Read + Send + 'static,
+{
+    thread::spawn(move || {
+        let sb = StatBuf::default();
+        let mut local_dropped_debug = 0u64;
+        let mut disconnected = false;
+        let _ = sb.read_all(reader, |event, raw| {
+            // Keep draining stderr even after receiver disconnect so children
+            // do not die unexpectedly from SIGPIPE on stderr writes.
+            if disconnected {
+                return;
+            }
+            let low_prio = is_low_priority_event(&event);
+            let high_prio = is_structured_priority_event(&event);
+            let msg = StatusMessage {
+                stage: stage.clone(),
+                is_backend,
+                event,
+                raw,
+            };
+
+            if low_prio {
+                match tx.try_send(msg) {
+                    Ok(()) => {}
+                    Err(mpsc::TrySendError::Full(_)) => {
+                        local_dropped_debug = local_dropped_debug.saturating_add(1);
+                        dropped.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Err(mpsc::TrySendError::Disconnected(_)) => {
+                        disconnected = true;
+                    }
+                }
+            } else {
+                let mut pending = msg;
+                let retries = if high_prio { 8 } else { 1 };
+                for attempt in 0..retries {
+                    match tx.try_send(pending) {
+                        Ok(()) => return,
+                        Err(mpsc::TrySendError::Full(returned)) => {
+                            pending = returned;
+                            if attempt + 1 < retries {
+                                thread::yield_now();
+                            } else {
+                                dropped.fetch_add(1, Ordering::Relaxed);
+                                return;
+                            }
+                        }
+                        Err(mpsc::TrySendError::Disconnected(_)) => {
+                            disconnected = true;
+                            return;
+                        }
+                    }
+                }
+            }
+        });
+        if !disconnected && local_dropped_debug > 0 {
+            let summary = format!(
+                "dropped {local_dropped_debug} verbose stderr status message(s) due to bounded queue"
+            );
+            let _ = tx.try_send(StatusMessage {
+                stage,
+                is_backend,
+                event: StatusEvent::Log {
+                    severity: LogSeverity::Debug,
+                    message: summary.clone(),
+                },
+                raw: format!("DEBUG: {summary}"),
+            });
+        }
     })
 }
