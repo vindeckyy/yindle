@@ -92,6 +92,14 @@ pub fn sd_notify(state: &str) -> io::Result<bool> {
 
 /// Like [`sd_notify`], optionally unsetting `NOTIFY_SOCKET` afterwards
 /// (matching `sd_notify(unset_environment, state)`).
+///
+/// # Concurrency / Thread-Safety Precondition
+/// Passing `unset_env = true` calls `std::env::remove_var("NOTIFY_SOCKET")`,
+/// which mutates the process-wide environment block and is NOT thread-safe on
+/// Unix if other threads are concurrently reading or modifying environment
+/// variables. Callers MUST ONLY pass `unset_env = true` during single-threaded
+/// process startup before spawning worker threads; after startup, call
+/// [`sd_notify`] or pass `unset_env = false`.
 pub fn sd_notify_unset_env(state: &str, unset_env: bool) -> io::Result<bool> {
     let sock_path = std::env::var("NOTIFY_SOCKET").ok();
     if unset_env && sock_path.is_some() {
@@ -118,10 +126,19 @@ pub fn sd_notify_to_socket(socket_path: &str, state: &str) -> io::Result<()> {
             "NOTIFY_SOCKET must start with '/' or '@' and be non-empty",
         ));
     }
+    // Reject interior NUL bytes on filesystem socket paths so `sun_path`
+    // lookup cannot be silently truncated at the first NUL (BUG-BINS-24).
+    // Linux abstract sockets (`@...`) legitimately permit embedded NUL bytes.
+    if is_fs && path_bytes.contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "filesystem NOTIFY_SOCKET path must not contain interior NUL bytes",
+        ));
+    }
 
     // SAFETY: `sockaddr_un` is a plain POD struct.
     let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
-    addr.sun_family = u16::try_from(libc::AF_UNIX).unwrap_or(1);
+    addr.sun_family = libc::sa_family_t::try_from(libc::AF_UNIX).unwrap_or(1);
 
     let max_path = addr.sun_path.len();
     // Filesystem paths need a trailing NUL byte; abstract names do not.
@@ -153,6 +170,20 @@ pub fn sd_notify_to_socket(socket_path: &str, state: &str) -> io::Result<()> {
     let socklen = libc::socklen_t::try_from(addr_len)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "socklen overflow"))?;
 
+    #[cfg(target_os = "macos")]
+    let raw_fd = {
+        // SAFETY: creates a fresh datagram Unix socket; `FD_CLOEXEC` is applied below.
+        let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_DGRAM, 0) };
+        if fd >= 0 && !set_cloexec(fd) {
+            // SAFETY: closing newly opened fd before returning error.
+            unsafe {
+                libc::close(fd);
+            }
+            return Err(io::Error::last_os_error());
+        }
+        fd
+    };
+    #[cfg(not(target_os = "macos"))]
     // SAFETY: creates a fresh datagram Unix socket with `SOCK_CLOEXEC`.
     let raw_fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
     if raw_fd < 0 {

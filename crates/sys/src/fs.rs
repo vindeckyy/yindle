@@ -1,19 +1,27 @@
-//! Hardened filesystem helpers: symlink-safe `O_NOFOLLOW | O_CLOEXEC` opens,
-//! directory-anchored `openat` and `openat2(RESOLVE_NO_SYMLINKS)` traversal,
-//! atomic secure file writes (`0600`/`0640`), non-replacing renames
-//! (`RENAME_NOREPLACE`), advisory file locking (`flock`), OS CSPRNG
-//! (`getrandom`), and character-device opens (`O_NOCTTY`).
+//! Hardened filesystem helpers: symlink-safe `O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK`
+//! opens, directory-anchored `openat` and `openat2(RESOLVE_NO_SYMLINKS)` traversal,
+//! bounded reads, atomic secure file writes (`0600`/`0640`), private directory and
+//! `TempDir` creation (`0700`), non-replacing renames (`RENAME_NOREPLACE`), advisory
+//! file locking (`flock`), OS CSPRNG (`getrandom` / `getentropy`), and
+//! character-device opens (`O_NOCTTY`).
 
 use std::ffi::CString;
-use std::fs::File;
+use std::fs::{DirBuilder, File};
 use std::io::{self, Read, Write};
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
-static ATOMIC_SEQ: AtomicU64 = AtomicU64::new(0);
+#[allow(clippy::cast_possible_truncation)]
+const fn to_mode_t(mode: u32) -> libc::mode_t {
+    (mode & 0o7777) as libc::mode_t
+}
+
+#[allow(clippy::unnecessary_cast, clippy::cast_lossless)]
+const fn stat_mode_u32(st: &libc::stat) -> u32 {
+    st.st_mode as u32
+}
 
 fn path_to_cstring(path: &Path) -> io::Result<CString> {
     CString::new(path.as_os_str().as_bytes())
@@ -30,7 +38,46 @@ fn fstat_fd(fd: &OwnedFd) -> io::Result<libc::stat> {
     Ok(st)
 }
 
-/// Open a regular file with `O_NOFOLLOW | O_CLOEXEC`.
+/// Clear `O_NONBLOCK` on an open file descriptor via `fcntl(F_GETFL/F_SETFL)`.
+///
+/// Useful after opening a regular file or serial character device with
+/// `O_NONBLOCK` to avoid blocking in `open(2)` on FIFOs or RS-232 ports lacking
+/// Carrier Detect before `fstat` / `CLOCAL` configuration.
+pub fn clear_nonblock(fd: impl AsFd) -> io::Result<()> {
+    let raw = fd.as_fd().as_raw_fd();
+    // SAFETY: `fcntl(F_GETFL)` on a live open fd returns status flags or -1.
+    let flags = unsafe { libc::fcntl(raw, libc::F_GETFL) };
+    if flags < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if (flags & libc::O_NONBLOCK) != 0 {
+        // SAFETY: `fcntl(F_SETFL)` with masked status flags on a live open fd.
+        if unsafe { libc::fcntl(raw, libc::F_SETFL, flags & !libc::O_NONBLOCK) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+/// Format random bytes as lowercase hexadecimal.
+fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(char::from(HEX[usize::from(b >> 4)]));
+        out.push(char::from(HEX[usize::from(b & 0x0f)]));
+    }
+    out
+}
+
+fn random_hex_128() -> io::Result<String> {
+    let mut rnd = [0u8; 16];
+    fill_random(&mut rnd)?;
+    Ok(hex_encode(&rnd))
+}
+
+/// Open a regular file with `O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK | O_NOCTTY`,
+/// verify `S_IFREG` via `fstat` (preventing FIFO hangs), and clear `O_NONBLOCK`.
 ///
 /// Rejects symlinks (`ELOOP`) and non-regular files (e.g. FIFOs, devices,
 /// directories). When `create` is `true`, passes `mode` to `open(2)` (subject
@@ -38,7 +85,7 @@ fn fstat_fd(fd: &OwnedFd) -> io::Result<libc::stat> {
 /// permissions are required.
 pub fn open_nofollow(path: &Path, write: bool, create: bool, mode: u32) -> io::Result<File> {
     let c_path = path_to_cstring(path)?;
-    let mut flags = libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    let mut flags = libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK | libc::O_NOCTTY;
     flags |= if write { libc::O_RDWR } else { libc::O_RDONLY };
     if create {
         flags |= libc::O_CREAT;
@@ -59,20 +106,63 @@ pub fn open_nofollow(path: &Path, write: bool, create: bool, mode: u32) -> io::R
             "target is not a regular file",
         ));
     }
+    clear_nonblock(&owned)?;
     Ok(File::from(owned))
 }
 
-/// Open an existing regular file read-only with `O_NOFOLLOW | O_CLOEXEC`.
+/// Open an existing regular file read-only with
+/// `O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK | O_NOCTTY`, verify `S_IFREG`
+/// via `fstat`, and clear `O_NONBLOCK`.
 pub fn open_readonly_nofollow(path: &Path) -> io::Result<File> {
     open_nofollow(path, false, false, 0)
 }
 
-/// Open a regular file for append with `O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC`
-/// and explicit permissions `mode` (e.g. `0o640` or `0o600`).
+/// Open a regular file write-only with
+/// `O_WRONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK | O_NOCTTY` (never passing
+/// `O_TRUNC` before `fstat`), verify `S_IFREG` via `fstat`, and clear `O_NONBLOCK`.
+///
+/// Callers needing truncation should invoke [`File::set_len(0)`](File::set_len)
+/// after this call succeeds.
+pub fn open_write_nofollow(path: &Path, create: bool, mode: u32) -> io::Result<File> {
+    let c_path = path_to_cstring(path)?;
+    let mut flags =
+        libc::O_WRONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK | libc::O_NOCTTY;
+    if create {
+        flags |= libc::O_CREAT;
+    }
+
+    // SAFETY: `c_path` is a valid NUL-terminated C string.
+    let raw = unsafe { libc::open(c_path.as_ptr(), flags, mode as libc::c_uint) };
+    if raw < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `raw` is a newly opened valid file descriptor.
+    let owned = unsafe { OwnedFd::from_raw_fd(raw) };
+
+    let st = fstat_fd(&owned)?;
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "write target is not a regular file",
+        ));
+    }
+    clear_nonblock(&owned)?;
+    Ok(File::from(owned))
+}
+
+/// Open a regular file for append with
+/// `O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK | O_NOCTTY`
+/// and explicit permissions `mode` (e.g. `0o640` or `0o600`), verifying `S_IFREG`
+/// via `fstat` and clearing `O_NONBLOCK`.
 pub fn open_append_nofollow(path: &Path, mode: u32) -> io::Result<File> {
     let c_path = path_to_cstring(path)?;
-    let flags =
-        libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    let flags = libc::O_WRONLY
+        | libc::O_CREAT
+        | libc::O_APPEND
+        | libc::O_NOFOLLOW
+        | libc::O_CLOEXEC
+        | libc::O_NONBLOCK
+        | libc::O_NOCTTY;
 
     // SAFETY: `c_path` is a valid NUL-terminated C string.
     let raw = unsafe { libc::open(c_path.as_ptr(), flags, mode as libc::c_uint) };
@@ -89,7 +179,60 @@ pub fn open_append_nofollow(path: &Path, mode: u32) -> io::Result<File> {
             "append target is not a regular file",
         ));
     }
+    clear_nonblock(&owned)?;
     Ok(File::from(owned))
+}
+
+/// Read an open regular `File` into memory, failing closed with
+/// `io::ErrorKind::InvalidData` if its size exceeds `max_bytes`.
+fn read_file_bounded_inner(file: File, max_bytes: u64) -> io::Result<Vec<u8>> {
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "target is not a regular file",
+        ));
+    }
+    if meta.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("file exceeds maximum permitted size ({max_bytes} bytes)"),
+        ));
+    }
+    let initial_cap = usize::try_from(meta.len().min(max_bytes).min(64 * 1024)).unwrap_or(0);
+    let mut buf = Vec::with_capacity(initial_cap);
+    let read_limit = max_bytes.saturating_add(1);
+    file.take(read_limit).read_to_end(&mut buf)?;
+    if u64::try_from(buf.len()).unwrap_or(u64::MAX) > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("file exceeds maximum permitted size ({max_bytes} bytes)"),
+        ));
+    }
+    Ok(buf)
+}
+
+/// Open a regular file read-only via [`open_readonly_nofollow`] (symlink-safe,
+/// non-blocking FIFO-safe, `S_IFREG`-verified) and read up to `max_bytes`.
+///
+/// Fails closed with `io::ErrorKind::InvalidData` if the file exceeds
+/// `max_bytes` (checked both via `fstat` metadata and dynamically while reading).
+pub fn read_file_nofollow_bounded(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
+    let file = open_readonly_nofollow(path)?;
+    read_file_bounded_inner(file, max_bytes)
+}
+
+/// Open a direct child regular file `name` inside directory descriptor `dir`
+/// read-only via [`openat_regular_nofollow`] and read up to `max_bytes`.
+///
+/// Works identically across Linux, macOS, and BSDs without requiring `/proc/self/fd`.
+pub fn read_file_at_nofollow_bounded(
+    dir: impl AsFd,
+    name: impl AsRef<Path>,
+    max_bytes: u64,
+) -> io::Result<Vec<u8>> {
+    let file = openat_regular_nofollow(dir, name, false, false, 0)?;
+    read_file_bounded_inner(file, max_bytes)
 }
 
 /// RAII cleanup guard removing a temporary file unless disarmed after rename.
@@ -103,35 +246,167 @@ impl Drop for TempCleanup {
     }
 }
 
-/// Atomically write `data` to `path` with explicit permission `mode` (e.g.
-/// `0o600` or `0o640`), impervious to symlink races and umask loosening.
-///
-/// Creates an unpredictable temporary file in `path`'s parent directory using
-/// `O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC`, sets exact `mode`
-/// via `fchmod`, writes all bytes, optionally `fsync`s the file and parent
-/// directory, and atomically renames into place. Cleans up the temporary file
-/// on any error.
-pub fn atomic_write_secure(path: &Path, data: &[u8], mode: u32, sync: bool) -> io::Result<()> {
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no filename"))?;
+/// RAII cleanup guard removing a directory-pinned temporary file via `unlinkat`
+/// unless disarmed after `renameat`.
+struct DirTempCleanup<'a> {
+    dir_fd: &'a OwnedFd,
+    name: Option<CString>,
+}
 
-    let pid = std::process::id();
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.subsec_nanos());
+impl Drop for DirTempCleanup<'_> {
+    fn drop(&mut self) {
+        if let Some(c_name) = self.name.take() {
+            // SAFETY: `dir_fd` is live and `c_name` is a valid NUL-terminated component.
+            unsafe {
+                libc::unlinkat(self.dir_fd.as_raw_fd(), c_name.as_ptr(), 0);
+            }
+        }
+    }
+}
 
+/// Open `parent` as a directory descriptor suitable for `openat`/`renameat`/`unlinkat`
+/// pinning. Uses `O_PATH | O_DIRECTORY | O_CLOEXEC` on Linux (so write/exec-only
+/// `0o333` parent directories still pin cleanly) and `O_SEARCH`/`O_RDONLY` on BSD/macOS.
+fn open_parent_dir_for_pinning(parent: &Path) -> io::Result<Option<OwnedFd>> {
+    let c_parent = path_to_cstring(parent)?;
+    #[cfg(target_os = "linux")]
+    let flags = libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC;
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    let flags = libc::O_SEARCH | libc::O_DIRECTORY | libc::O_CLOEXEC;
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    )))]
+    let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC;
+
+    // SAFETY: `c_parent` is a valid NUL-terminated path string.
+    let raw = unsafe { libc::open(c_parent.as_ptr(), flags) };
+    if raw >= 0 {
+        // SAFETY: `raw` is a newly opened valid directory descriptor.
+        return Ok(Some(unsafe { OwnedFd::from_raw_fd(raw) }));
+    }
+    let err = io::Error::last_os_error();
+    // On non-Linux Unix without `O_PATH` where a parent directory is write+exec only
+    // (`0o333`), opening the directory descriptor may return `EACCES`; fall back
+    // to path-based open/rename rather than failing a legitimate write.
+    if err.raw_os_error() == Some(libc::EACCES) {
+        return Ok(None);
+    }
+    Err(err)
+}
+
+fn atomic_write_pinned(
+    parent: &Path,
+    parent_fd: &OwnedFd,
+    file_name: &str,
+    c_target_name: &CString,
+    data: &[u8],
+    mode: u32,
+    sync: bool,
+) -> io::Result<()> {
+    let mut c_tmp_name = CString::new("").unwrap_or_default();
+    let mut created_fd: Option<OwnedFd> = None;
+
+    for _ in 0..32 {
+        let suffix = random_hex_128()?;
+        let tmp_name = format!(".{file_name}.tmp.{suffix}");
+        c_tmp_name = CString::new(tmp_name).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidInput, "temp filename contains NUL")
+        })?;
+        let flags =
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        // SAFETY: `parent_fd` is a valid directory descriptor and `c_tmp_name` is a
+        // valid single-component NUL-terminated filename.
+        let raw = unsafe {
+            libc::openat(
+                parent_fd.as_raw_fd(),
+                c_tmp_name.as_ptr(),
+                flags,
+                mode as libc::c_uint,
+            )
+        };
+        if raw >= 0 {
+            // SAFETY: `raw` is a newly created valid file descriptor.
+            created_fd = Some(unsafe { OwnedFd::from_raw_fd(raw) });
+            break;
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::EEXIST) {
+            return Err(err);
+        }
+    }
+
+    let owned = created_fd.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "failed to create unique temporary file",
+        )
+    })?;
+    let mut cleanup = DirTempCleanup {
+        dir_fd: parent_fd,
+        name: Some(c_tmp_name.clone()),
+    };
+
+    // Enforce exact permissions independent of process umask.
+    // SAFETY: `owned` is a valid open file descriptor.
+    if unsafe { libc::fchmod(owned.as_raw_fd(), to_mode_t(mode)) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    let mut file = File::from(owned);
+    file.write_all(data)?;
+    if sync {
+        file.sync_all()?;
+    }
+    drop(file);
+
+    // SAFETY: `parent_fd` is live and both names are valid NUL-terminated single components.
+    let rc = unsafe {
+        libc::renameat(
+            parent_fd.as_raw_fd(),
+            c_tmp_name.as_ptr(),
+            parent_fd.as_raw_fd(),
+            c_target_name.as_ptr(),
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    cleanup.name = None;
+
+    if sync {
+        // Best-effort directory fsync for rename durability.
+        if let Ok(dir) = File::open(parent) {
+            let _ = dir.sync_all();
+        }
+    }
+    Ok(())
+}
+
+fn atomic_write_unpinned(
+    parent: &Path,
+    path: &Path,
+    file_name: &str,
+    data: &[u8],
+    mode: u32,
+    sync: bool,
+) -> io::Result<()> {
     let mut tmp_path = PathBuf::new();
     let mut created_fd: Option<OwnedFd> = None;
 
     for _ in 0..32 {
-        let seq = ATOMIC_SEQ.fetch_add(1, Ordering::Relaxed);
-        tmp_path = parent.join(format!(".{file_name}.tmp.{pid}.{nanos}.{seq}"));
+        let suffix = random_hex_128()?;
+        tmp_path = parent.join(format!(".{file_name}.tmp.{suffix}"));
         let c_tmp = path_to_cstring(&tmp_path)?;
         let flags =
             libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
@@ -158,7 +433,7 @@ pub fn atomic_write_secure(path: &Path, data: &[u8], mode: u32, sync: bool) -> i
 
     // Enforce exact permissions independent of process umask.
     // SAFETY: `owned` is a valid open file descriptor.
-    if unsafe { libc::fchmod(owned.as_raw_fd(), mode as libc::mode_t) } != 0 {
+    if unsafe { libc::fchmod(owned.as_raw_fd(), to_mode_t(mode)) } != 0 {
         return Err(io::Error::last_os_error());
     }
 
@@ -173,7 +448,6 @@ pub fn atomic_write_secure(path: &Path, data: &[u8], mode: u32, sync: bool) -> i
     cleanup.0 = None;
 
     if sync {
-        // Best-effort directory fsync for rename durability.
         if let Ok(dir) = File::open(parent) {
             let _ = dir.sync_all();
         }
@@ -181,12 +455,138 @@ pub fn atomic_write_secure(path: &Path, data: &[u8], mode: u32, sync: bool) -> i
     Ok(())
 }
 
-/// Open a character device with `O_NOCTTY | O_NOFOLLOW | O_CLOEXEC`,
+/// Atomically write `data` to `path` with explicit permission `mode` (e.g.
+/// `0o600` or `0o640`), impervious to symlink races and umask loosening.
+///
+/// Pins `path`'s parent directory, creates a CSPRNG-named temporary file using
+/// `O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC` (128 bits of entropy
+/// from [`fill_random`]), sets exact `mode` via `fchmod`, writes all bytes,
+/// optionally `fsync`s the file and parent directory, and atomically renames
+/// into place (`renameat`). Cleans up the temporary file on any error.
+pub fn atomic_write_secure(path: &Path, data: &[u8], mode: u32, sync: bool) -> io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no filename"))?;
+    let c_target_name = CString::new(file_name)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "filename contains NUL"))?;
+
+    if let Some(parent_fd) = open_parent_dir_for_pinning(parent)? {
+        atomic_write_pinned(
+            parent,
+            &parent_fd,
+            file_name,
+            &c_target_name,
+            data,
+            mode,
+            sync,
+        )
+    } else {
+        atomic_write_unpinned(parent, path, file_name, data, mode, sync)
+    }
+}
+
+/// Recursively create directory `path` with restricted permission `mode`
+/// (instead of default `0o755` umask-derived permissions), refusing a trailing
+/// symlink and enforcing exact `mode` via `fchmod` when the directory is owned
+/// by the calling process's effective UID.
+pub fn create_dir_all_secure(path: &Path, mode: u32) -> io::Result<()> {
+    let masked_mode = mode & 0o7777;
+    DirBuilder::new()
+        .recursive(true)
+        .mode(masked_mode)
+        .create(path)?;
+    let dir_fd = open_dir_nofollow(path)?;
+    let st = fstat_fd(&dir_fd)?;
+    let cur_euid = crate::sandbox::euid();
+    #[allow(clippy::unnecessary_cast)]
+    if (st.st_uid as u32) == cur_euid && (stat_mode_u32(&st) & 0o7777) != masked_mode {
+        // SAFETY: `dir_fd` is a valid open directory fd owned by `euid()`.
+        if unsafe { libc::fchmod(dir_fd.as_raw_fd(), to_mode_t(masked_mode)) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+/// RAII private temporary directory created with mode `0o700` (independent of
+/// process umask) and an unpredictable 128-bit CSPRNG name via [`fill_random`].
+///
+/// Automatically removes the directory and its contents on [`Drop`].
+#[derive(Debug)]
+pub struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    /// Create a new private (`0o700`) temporary directory inside `std::env::temp_dir()`
+    /// with a CSPRNG suffix prefixed by `prefix`.
+    pub fn new(prefix: &str) -> io::Result<Self> {
+        Self::new_in(&std::env::temp_dir(), prefix)
+    }
+
+    /// Create a new private (`0o700`) temporary directory directly inside `parent`
+    /// with a CSPRNG suffix prefixed by `prefix`.
+    pub fn new_in(parent: &Path, prefix: &str) -> io::Result<Self> {
+        if prefix.contains('/') || prefix.contains('\0') || prefix == "." || prefix == ".." {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "TempDir prefix must be a single path component without '/' or NUL",
+            ));
+        }
+        for _ in 0..32 {
+            let suffix = random_hex_128()?;
+            let candidate = parent.join(format!("{prefix}{suffix}"));
+            let c_path = path_to_cstring(&candidate)?;
+            // SAFETY: `c_path` is a valid NUL-terminated path string; `mkdir` fails
+            // atomically with `EEXIST` if the entry already exists (including symlinks).
+            if unsafe { libc::mkdir(c_path.as_ptr(), 0o700 as libc::mode_t) } == 0 {
+                // Tighten via `fchmod` on a symlink-safe descriptor to guarantee exact
+                // `0o700` regardless of process umask.
+                let dir_fd = open_dir_nofollow(&candidate)?;
+                // SAFETY: `dir_fd` is a freshly created directory owned by us.
+                if unsafe { libc::fchmod(dir_fd.as_raw_fd(), 0o700 as libc::mode_t) } != 0 {
+                    let err = io::Error::last_os_error();
+                    let _ = std::fs::remove_dir(&candidate);
+                    return Err(err);
+                }
+                return Ok(Self { path: candidate });
+            }
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() != Some(libc::EEXIST) {
+                return Err(err);
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "failed to create unique temporary directory",
+        ))
+    }
+
+    /// Return the path of this temporary directory.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+/// Open a character device with `O_NOCTTY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK`,
 /// verifying via `fstat` that it is indeed a character special device
-/// (`S_ISCHR`). Intended for `serial`, `parallel`, and `usb` device backends.
+/// (`S_ISCHR`), then clearing `O_NONBLOCK`. Intended for `serial`, `parallel`,
+/// and `usb` device backends.
 pub fn open_char_device_noctty(path: &Path, write: bool) -> io::Result<File> {
     let c_path = path_to_cstring(path)?;
-    let mut flags = libc::O_NOCTTY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    let mut flags = libc::O_NOCTTY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK;
     flags |= if write { libc::O_RDWR } else { libc::O_RDONLY };
 
     // SAFETY: `c_path` is a valid NUL-terminated C string.
@@ -197,6 +597,26 @@ pub fn open_char_device_noctty(path: &Path, write: bool) -> io::Result<File> {
     // SAFETY: `raw` is a newly opened valid file descriptor.
     let owned = unsafe { OwnedFd::from_raw_fd(raw) };
 
+    let st = fstat_fd(&owned)?;
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFCHR {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "target is not a character device",
+        ));
+    }
+    clear_nonblock(&owned)?;
+    Ok(File::from(owned))
+}
+
+/// Open a character device refusing symlinks along every path component
+/// ([`open_no_symlinks`]) with `O_NOCTTY | O_NONBLOCK | O_CLOEXEC` and verifying
+/// `S_ISCHR` via `fstat`, leaving `O_NONBLOCK` enabled so callers (such as
+/// RS-232 serial setup) can configure `CLOCAL` before calling [`clear_nonblock`].
+pub fn open_char_device_nonblock(path: &Path, write: bool) -> io::Result<File> {
+    let mut flags = libc::O_NOCTTY | libc::O_NONBLOCK;
+    flags |= if write { libc::O_RDWR } else { libc::O_RDONLY };
+    let file = open_no_symlinks(path, flags)?;
+    let owned = OwnedFd::from(file);
     let st = fstat_fd(&owned)?;
     if (st.st_mode & libc::S_IFMT) != libc::S_IFCHR {
         return Err(io::Error::new(
@@ -235,12 +655,13 @@ pub(crate) fn try_lock_exclusive_fd(fd: libc::c_int) -> io::Result<bool> {
 }
 
 /// Open an existing directory without following a trailing symlink
-/// (`O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`).
+/// (`O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`).
 ///
 /// Fails with `ELOOP` if `path` is a symlink and `ENOTDIR` if it is not a directory.
 pub fn open_dir_nofollow(path: impl AsRef<Path>) -> io::Result<OwnedFd> {
     let c_path = path_to_cstring(path.as_ref())?;
-    let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    let flags =
+        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
     // SAFETY: `c_path` is a valid NUL-terminated path string.
     let raw = unsafe { libc::open(c_path.as_ptr(), flags) };
     if raw < 0 {
@@ -290,6 +711,37 @@ pub fn openat_nofollow(
     Ok(File::from(owned))
 }
 
+/// Open a direct child regular file `name` inside directory descriptor `dir`
+/// with `O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK | O_NOCTTY`, verify `S_IFREG` via
+/// `fstat` (preventing FIFO hangs and non-regular opens), and clear `O_NONBLOCK`.
+///
+/// Never passes `O_TRUNC` before `fstat`. Works on all Unix platforms without
+/// relying on Linux `/proc/self/fd`.
+pub fn openat_regular_nofollow(
+    dir: impl AsFd,
+    name: impl AsRef<Path>,
+    write: bool,
+    create: bool,
+    mode: u32,
+) -> io::Result<File> {
+    let mut flags = libc::O_NONBLOCK | libc::O_NOCTTY;
+    flags |= if write { libc::O_RDWR } else { libc::O_RDONLY };
+    if create {
+        flags |= libc::O_CREAT;
+    }
+    let file = openat_nofollow(dir, name, flags, mode)?;
+    let owned = OwnedFd::from(file);
+    let st = fstat_fd(&owned)?;
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "target is not a regular file",
+        ));
+    }
+    clear_nonblock(&owned)?;
+    Ok(File::from(owned))
+}
+
 #[cfg(target_os = "linux")]
 fn reject_opath_symlink(fd: &OwnedFd, flags: i32) -> io::Result<()> {
     if (flags & libc::O_PATH) == 0 {
@@ -318,8 +770,31 @@ struct OpenHow {
     resolve: u64,
 }
 
+/// Validate that `path` is non-empty, NUL-free, and contains no `..` traversal
+/// components so Linux `openat2` and the component-wise fallback share identical
+/// path semantics.
+fn validate_no_symlinks_path(path: &Path) -> io::Result<()> {
+    let raw_bytes = path.as_os_str().as_bytes();
+    if raw_bytes.is_empty() || raw_bytes.contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "empty or NUL path",
+        ));
+    }
+    for comp in path.components() {
+        if matches!(comp, Component::ParentDir | Component::Prefix(_)) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "path traversal ('..') is not allowed in open_no_symlinks",
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Open `path` with `flags | O_CLOEXEC`, refusing to traverse symlinks anywhere
-/// along the path (every intermediate directory AND the final component).
+/// along the path (every intermediate directory AND the final component) and
+/// rejecting `..` traversal components consistently across all kernels.
 ///
 /// Uses Linux `openat2(2)` with `RESOLVE_NO_SYMLINKS`, falling back to
 /// component-wise `openat(..., O_NOFOLLOW | O_CLOEXEC)` traversal if `openat2`
@@ -347,6 +822,8 @@ pub fn open_no_symlinks(path: impl AsRef<Path>, flags: i32) -> io::Result<File> 
             "open_no_symlinks does not accept O_CREAT or O_TMPFILE",
         ));
     }
+
+    validate_no_symlinks_path(path)?;
 
     #[cfg(target_os = "linux")]
     {
@@ -385,13 +862,9 @@ pub fn open_no_symlinks(path: impl AsRef<Path>, flags: i32) -> io::Result<File> 
 /// Component-wise `openat(..., O_NOFOLLOW | O_CLOEXEC)` traversal ensuring no
 /// intermediate directory or final component is a symlink.
 pub(crate) fn open_no_symlinks_fallback(path: &Path, flags: i32) -> io::Result<File> {
+    validate_no_symlinks_path(path)?;
     let raw_bytes = path.as_os_str().as_bytes();
-    if raw_bytes.is_empty() || raw_bytes.contains(&0) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "empty or NUL path",
-        ));
-    }
+    let has_trailing_slash = raw_bytes.ends_with(b"/");
 
     let mut is_abs = false;
     let mut segments: Vec<CString> = Vec::new();
@@ -418,7 +891,7 @@ pub(crate) fn open_no_symlinks_fallback(path: &Path, flags: i32) -> io::Result<F
     let root_raw = unsafe {
         libc::open(
             anchor.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NONBLOCK | libc::O_CLOEXEC,
         )
     };
     if root_raw < 0 {
@@ -436,7 +909,14 @@ pub(crate) fn open_no_symlinks_fallback(path: &Path, flags: i32) -> io::Result<F
     };
 
     for seg in parents {
+        #[cfg(target_os = "linux")]
         let dir_flags = libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        #[cfg(not(target_os = "linux"))]
+        let dir_flags = libc::O_RDONLY
+            | libc::O_DIRECTORY
+            | libc::O_NOFOLLOW
+            | libc::O_NONBLOCK
+            | libc::O_CLOEXEC;
         // SAFETY: `dir_fd` is a valid directory fd and `seg` is a NUL-terminated component.
         let next_raw = unsafe { libc::openat(dir_fd.as_raw_fd(), seg.as_ptr(), dir_flags, 0) };
         if next_raw < 0 {
@@ -446,7 +926,10 @@ pub(crate) fn open_no_symlinks_fallback(path: &Path, flags: i32) -> io::Result<F
         dir_fd = unsafe { OwnedFd::from_raw_fd(next_raw) };
     }
 
-    let leaf_flags = flags | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    let mut leaf_flags = flags | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    if has_trailing_slash {
+        leaf_flags |= libc::O_DIRECTORY;
+    }
     // SAFETY: `dir_fd` is a valid directory fd and `last` is a NUL-terminated component.
     let leaf_raw = unsafe { libc::openat(dir_fd.as_raw_fd(), last.as_ptr(), leaf_flags, 0) };
     if leaf_raw < 0 {
@@ -502,12 +985,20 @@ pub fn rename_noreplace(old: impl AsRef<Path>, new: impl AsRef<Path>) -> io::Res
 
 pub(crate) fn rename_noreplace_link_fallback(old: &Path, new: &Path) -> io::Result<()> {
     std::fs::hard_link(old, new)?;
-    std::fs::remove_file(old)
+    if let Err(err) = std::fs::remove_file(old) {
+        let _ = std::fs::remove_file(new);
+        return Err(err);
+    }
+    Ok(())
 }
 
-/// Fill `buf` with cryptographically secure random bytes from the OS CSPRNG
-/// (`getrandom(2)` on Linux, retrying `EINTR` and falling back to `/dev/urandom`
-/// only on `ENOSYS`). Fails closed if OS randomness is unavailable.
+/// Fill `buf` with cryptographically secure random bytes from the OS CSPRNG:
+/// - Linux: `getrandom(2)` (retrying `EINTR` and falling back to `/dev/urandom`
+///   only on `ENOSYS`).
+/// - macOS / iOS / FreeBSD / OpenBSD / NetBSD / `DragonFly`: `getentropy(2)` in
+///   256-byte chunks (zero per-call file descriptor opens).
+///
+/// Fails closed if OS randomness is unavailable.
 pub fn fill_random(buf: &mut [u8]) -> io::Result<()> {
     if buf.is_empty() {
         return Ok(());
@@ -543,12 +1034,41 @@ pub fn fill_random(buf: &mut [u8]) -> io::Result<()> {
         }
         Ok(())
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        // POSIX/Apple/BSD `getentropy(2)` caps each call at 256 bytes.
+        for chunk in buf.chunks_mut(256) {
+            // SAFETY: `chunk` is a valid writable buffer of at most 256 bytes.
+            if unsafe { libc::getentropy(chunk.as_mut_ptr().cast::<libc::c_void>(), chunk.len()) }
+                != 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok(())
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    )))]
     {
         fill_random_urandom(buf)
     }
 }
 
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
 pub(crate) fn fill_random_urandom(buf: &mut [u8]) -> io::Result<()> {
     let mut f = open_no_symlinks(Path::new("/dev/urandom"), libc::O_RDONLY)?;
     f.read_exact(buf)

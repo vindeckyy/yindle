@@ -126,6 +126,7 @@ pub fn local_interfaces() -> Vec<LocalInterface> {
 /// Validate a `SO_PEERCRED` `getsockopt` result, requiring both `rc == 0`
 /// and a full `size_of::<libc::ucred>()` payload so a short read can never
 /// fall back to zeroed `uid == 0` (PEER-01).
+#[cfg(target_os = "linux")]
 pub(crate) const fn parse_peer_cred_result(
     rc: libc::c_int,
     len: libc::socklen_t,
@@ -138,28 +139,84 @@ pub(crate) const fn parse_peer_cred_result(
     }
 }
 
-/// `SO_PEERCRED` on an `AF_UNIX` stream socket — the `(pid, uid, gid)` of
-/// the connected peer, the `cupsdAuthorize`/`PeerCred` path that lets local
-/// clients authenticate as their real user without a password.
-/// Returns `None` when the socket is not `AF_UNIX`, `getsockopt` fails, or
-/// the kernel returns a truncated `ucred` payload.
+/// `SO_PEERCRED` (Linux) / `getpeereid` + `LOCAL_PEERPID` (macOS/BSD) on an
+/// `AF_UNIX` stream socket — the `(pid, uid, gid)` of the connected peer, the
+/// `cupsdAuthorize`/`PeerCred` path that lets local clients authenticate as
+/// their real user without a password.
+/// Returns `None` when the socket is not `AF_UNIX`, `getsockopt`/`getpeereid`
+/// fails, or the kernel returns a truncated credential payload.
 #[must_use]
 pub fn peer_cred(fd: RawFd) -> Option<(i32, u32, u32)> {
-    // SAFETY: `ucred` is a plain POD; all-zero is a valid bit pattern.
-    let mut uc: libc::ucred = unsafe { std::mem::zeroed() };
-    let mut len = libc::socklen_t::try_from(std::mem::size_of::<libc::ucred>())
-        .unwrap_or(libc::socklen_t::MAX);
-    // SAFETY: `uc`/`len` are valid out-params; `fd` may be any fd.
-    let rc = unsafe {
-        libc::getsockopt(
-            fd,
-            libc::SOL_SOCKET,
-            libc::SO_PEERCRED,
-            (&raw mut uc).cast::<libc::c_void>(),
-            &raw mut len,
-        )
-    };
-    parse_peer_cred_result(rc, len, uc)
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: `ucred` is a plain POD; all-zero is a valid bit pattern.
+        let mut uc: libc::ucred = unsafe { std::mem::zeroed() };
+        let mut len = libc::socklen_t::try_from(std::mem::size_of::<libc::ucred>())
+            .unwrap_or(libc::socklen_t::MAX);
+        // SAFETY: `uc`/`len` are valid out-params; `fd` may be any fd.
+        let rc = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_PEERCRED,
+                (&raw mut uc).cast::<libc::c_void>(),
+                &raw mut len,
+            )
+        };
+        parse_peer_cred_result(rc, len, uc)
+    }
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        let mut uid: libc::uid_t = 0;
+        let mut gid: libc::gid_t = 0;
+        // SAFETY: `uid` and `gid` are valid writable out-parameters for `getpeereid`.
+        if unsafe { libc::getpeereid(fd, &raw mut uid, &raw mut gid) } != 0 {
+            return None;
+        }
+        #[cfg(target_os = "macos")]
+        let pid = {
+            let mut p: libc::pid_t = 0;
+            let mut len = libc::socklen_t::try_from(std::mem::size_of::<libc::pid_t>())
+                .unwrap_or(libc::socklen_t::MAX);
+            // SAFETY: `p` and `len` are valid out-parameters for `LOCAL_PEERPID`.
+            let rc = unsafe {
+                libc::getsockopt(
+                    fd,
+                    libc::SOL_LOCAL,
+                    libc::LOCAL_PEERPID,
+                    (&raw mut p).cast::<libc::c_void>(),
+                    &raw mut len,
+                )
+            };
+            if rc == 0 && (len as usize) == std::mem::size_of::<libc::pid_t>() {
+                p
+            } else {
+                0
+            }
+        };
+        #[cfg(not(target_os = "macos"))]
+        let pid: i32 = 0;
+        #[allow(clippy::unnecessary_cast)]
+        Some((pid as i32, uid as u32, gid as u32))
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    )))]
+    {
+        let _ = fd;
+        None
+    }
 }
 
 /// `getsockname(2)` `sa_family` for an fd — `AF_UNIX` vs `AF_INET`/`AF_INET6`.
