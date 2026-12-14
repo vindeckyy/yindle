@@ -3646,6 +3646,33 @@ mod tests {
         }
     }
 
+    /// `thread::spawn` panics on `EAGAIN` when the runner's nproc limit is
+    /// already saturated by the rest of `cargo test --workspace`. Recreate the
+    /// closure and back off until a slot frees up.
+    fn spawn_when_ready<T, F>(mut build: impl FnMut() -> F) -> std::thread::JoinHandle<T>
+    where
+        F: FnOnce() -> T + Send + 'static,
+        T: Send + 'static,
+    {
+        let mut delay = std::time::Duration::from_millis(20);
+        let mut last_err = None;
+        for _ in 0..20 {
+            match std::thread::Builder::new().spawn(build()) {
+                Ok(handle) => return handle,
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    last_err = Some(err);
+                    std::thread::sleep(delay);
+                    delay = (delay * 2).min(std::time::Duration::from_millis(400));
+                }
+                Err(err) => panic!("failed to spawn thread: {err}"),
+            }
+        }
+        panic!(
+            "failed to spawn thread: {}",
+            last_err.map_or_else(|| "unknown".to_string(), |err| err.to_string())
+        );
+    }
+
     #[test]
     #[allow(clippy::too_many_lines)]
     fn sandbox_pam_termios_net_and_systemd_edges() {
@@ -3804,31 +3831,47 @@ mod tests {
         let cache_ok = std::sync::Arc::new(pam::PamApiCache::new());
         let now = std::time::Instant::now();
         let ttl = std::time::Duration::from_secs(30);
-        let c1 = std::sync::Arc::clone(&cache_ok);
-        let (tx1, rx1) = std::sync::mpsc::channel();
-        let t1 = std::thread::spawn(move || {
-            c1.load_with(now, ttl, || {
-                tx1.send(()).unwrap();
-                std::thread::sleep(std::time::Duration::from_millis(30));
-                Ok(dummy_api)
-            })
-            .is_ok()
-        });
+        let (t1, rx1) = {
+            let cache_ok = std::sync::Arc::clone(&cache_ok);
+            let mut started = None;
+            let handle = spawn_when_ready(|| {
+                let c1 = std::sync::Arc::clone(&cache_ok);
+                let (tx1, rx1) = std::sync::mpsc::channel();
+                started = Some(rx1);
+                move || {
+                    c1.load_with(now, ttl, || {
+                        tx1.send(()).unwrap();
+                        std::thread::sleep(std::time::Duration::from_millis(30));
+                        Ok(dummy_api)
+                    })
+                    .is_ok()
+                }
+            });
+            (handle, started.take().expect("spawn recorded a receiver"))
+        };
         rx1.recv().unwrap();
         assert!(cache_ok.load_with(now, ttl, || Ok(dummy_api)).is_ok());
         assert!(t1.join().unwrap());
 
         let cache_abs = std::sync::Arc::new(pam::PamApiCache::new());
-        let c2 = std::sync::Arc::clone(&cache_abs);
-        let (tx2, rx2) = std::sync::mpsc::channel();
-        let t2 = std::thread::spawn(move || {
-            c2.load_with(now, ttl, || {
-                tx2.send(()).unwrap();
-                std::thread::sleep(std::time::Duration::from_millis(30));
-                Err(pam::PamLoadError::Absent)
-            })
-            .err()
-        });
+        let (t2, rx2) = {
+            let cache_abs = std::sync::Arc::clone(&cache_abs);
+            let mut started = None;
+            let handle = spawn_when_ready(|| {
+                let c2 = std::sync::Arc::clone(&cache_abs);
+                let (tx2, rx2) = std::sync::mpsc::channel();
+                started = Some(rx2);
+                move || {
+                    c2.load_with(now, ttl, || {
+                        tx2.send(()).unwrap();
+                        std::thread::sleep(std::time::Duration::from_millis(30));
+                        Err(pam::PamLoadError::Absent)
+                    })
+                    .err()
+                }
+            });
+            (handle, started.take().expect("spawn recorded a receiver"))
+        };
         rx2.recv().unwrap();
         let abs_res = cache_abs.load_with(now, ttl, || Err(pam::PamLoadError::Absent));
         assert_eq!(abs_res.err(), Some(pam::PamLoadError::Absent));
