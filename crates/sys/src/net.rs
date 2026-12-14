@@ -299,9 +299,13 @@ pub fn set_socket_timeouts(fd: RawFd, timeout: Duration) -> io::Result<()> {
             "socket timeout must be non-zero",
         ));
     }
+    // `time_t` / `suseconds_t` are deprecated aliases on musl until libc flips
+    // them to 64-bit (rust-lang/libc#1848). Release builds deny warnings, so
+    // silence just these names. Width is unchanged: `i64` on 64-bit Linux,
+    // `i32` `suseconds_t` on macOS and 32-bit.
+    #[allow(deprecated)]
     let secs = libc::time_t::try_from(timeout.as_secs()).unwrap_or(libc::time_t::MAX);
-    // `suseconds_t` is `i32` on macOS/32-bit and `i64` on 64-bit Linux (`subsec_micros() <= 999_999`).
-    #[allow(clippy::unnecessary_fallible_conversions)]
+    #[allow(deprecated, clippy::unnecessary_fallible_conversions)]
     let mut micros = libc::suseconds_t::try_from(timeout.subsec_micros()).unwrap_or(0);
     if secs == 0 && micros == 0 {
         micros = 1;
