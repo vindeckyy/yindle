@@ -1,5 +1,5 @@
 Name:           yindle
-Version:        0.1.2
+Version:        0.1.3
 Release:        1%{?dist}
 Summary:        Memory-safe CUPS-compatible print spooler and IPP scheduler
 License:        Apache-2.0 OR MIT
@@ -103,6 +103,8 @@ chown -R lp:lp /var/spool/cups /var/log/cups /var/cache/cups 2>/dev/null || :
 %{_sysusersdir}/yindle.conf
 
 %changelog
+* Mon Dec 14 2026 vindeckyy <35399491+vindeckyy@users.noreply.github.com> - 0.1.3-1
+- Cryptographic and bug audit fixes across the workspace, plus 95% line coverage
 * Mon Dec 07 2026 vindeckyy <35399491+vindeckyy@users.noreply.github.com> - 0.1.2-1
 - Enterprise hardening, async cupsd scheduler, 68 IPP ops, and 0.1.2 cryptographic/security audit fixes
 * Wed Nov 18 2026 vindeckyy <35399491+vindeckyy@users.noreply.github.com> - 0.1.1-1

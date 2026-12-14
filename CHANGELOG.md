@@ -6,6 +6,8 @@ to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.1.3] - 2026-12-14
+
 Comprehensive workspace-wide security and correctness audit remediation across
 all 32 workspace crates, `fuzz/`, `data/`, `etc/`, and `scripts/`, closing all
 168 canonical findings (`CRYPTO-01`..`CRYPTO-45` and `BUG-01`..`BUG-123`),

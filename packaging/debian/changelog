@@ -1,3 +1,13 @@
+yindle (0.1.3-1) unstable; urgency=medium
+
+  * Workspace-wide cryptographic and bug audit remediation (CRYPTO-01..45,
+    BUG-01..123): privilege isolation, TLS and mTLS, authz, IPP, spool, and
+    backend hardening across every crate.
+  * Rust 1.88 CI, fuzz, and ipptool conformance fixes, plus per-crate line
+    coverage above the 95% gate.
+
+ -- vindeckyy <35399491+vindeckyy@users.noreply.github.com>  Mon, 14 Dec 2026 00:00:00 +0000
+
 yindle (0.1.2-1) unstable; urgency=medium
 
   * Enterprise security audit remediations (H-1, M-1..M-5, L-1..L-14, I-1..I-18):

@@ -34,7 +34,7 @@ RUN cargo build --workspace --release --locked \
 
 FROM ${RUNTIME_IMAGE}
 
-ARG VERSION=0.1.2
+ARG VERSION=0.1.3
 ARG REVISION=unknown
 ARG CREATED=unknown
 # Set --build-arg INSTALL_CUPS_FILTERS=true to bundle OpenPrinting cups-filters
