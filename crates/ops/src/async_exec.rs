@@ -710,7 +710,7 @@ mod tests {
             main: main_thread,
         }));
         let mut short_timer = DeadlineTimer::new(Duration::from_millis(20));
-        let mut fut = Box::pin(short_timer.wait_notifier(&notifier, ver));
+        let mut fut = std::pin::pin!(short_timer.wait_notifier(&notifier, ver));
         let mut cx = Context::from_waker(&w);
         assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
         let wait_deadline = Instant::now() + Duration::from_secs(2);
@@ -800,7 +800,7 @@ mod tests {
 
         // 3. Second waiter queued then dropped BEFORE being granted.
         {
-            let mut fut_drop_pending = Box::pin(sem.acquire_async(Duration::from_secs(5)));
+            let mut fut_drop_pending = std::pin::pin!(sem.acquire_async(Duration::from_secs(5)));
             assert!(matches!(
                 fut_drop_pending.as_mut().poll(&mut cx),
                 Poll::Pending
@@ -810,7 +810,7 @@ mod tests {
         // 4. Third waiter queued; release transfers permit to fut1, then drop fut1
         //    WHILE granted (before polling it again) so PermitFuture::drop hands
         //    the permit to fut3!
-        let mut fut3 = Box::pin(sem.acquire_async(Duration::from_secs(5)));
+        let mut fut3 = std::pin::pin!(sem.acquire_async(Duration::from_secs(5)));
         assert!(matches!(fut3.as_mut().poll(&mut cx), Poll::Pending));
         drop(held); // grants fut1
         drop(fut1); // granted-but-unpolled drop forwards permit to fut3
@@ -820,7 +820,7 @@ mod tests {
 
         // 5. Waiter removed externally returns Ready(None) on next poll.
         {
-            let mut fut_gone = Box::pin(sem.acquire_async(Duration::from_secs(5)));
+            let mut fut_gone = std::pin::pin!(sem.acquire_async(Duration::from_secs(5)));
             assert!(matches!(fut_gone.as_mut().poll(&mut cx), Poll::Pending));
             sem.state
                 .lock()
