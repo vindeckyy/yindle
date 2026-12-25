@@ -976,13 +976,11 @@ fn stored_attrs(p: &Printer, ctx: &Ctx, ppd_caps: Option<&PpdCapabilities>) -> V
             let colorant = p
                 .marker_colors
                 .get(i)
-                .map_or_else(
-                    || {
-                        if p.marker_names.is_empty() {
-                            "unknown"
-                        } else {
-                            name.as_str()
-                        }
+                .map_or(
+                    if p.marker_names.is_empty() {
+                        "unknown"
+                    } else {
+                        name.as_str()
                     },
                     String::as_str,
                 );
